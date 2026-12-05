@@ -1,67 +1,108 @@
 <div align="center">
 
+<img src="crates/desktop/icons/128x128.png" width="96" height="96" alt="spacehound icon">
+
 # spacehound
 
-**See what is filling your Windows disk, find the culprit, and clear what is safe to clear, from the terminal or a desktop app.**
+**See what is filling your Windows disk, find the culprit, and clear what is safe to clear.**
+
+A terminal app and a desktop app for Windows 10 and 11, written in Rust.
 
 [![CI](https://github.com/mouabbi/spacehound/actions/workflows/ci.yml/badge.svg)](https://github.com/mouabbi/spacehound/actions/workflows/ci.yml)
-[![Latest release](https://img.shields.io/github/v/release/mouabbi/spacehound?include_prereleases)](https://github.com/mouabbi/spacehound/releases)
-![Windows 10 | 11](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-lightgrey)
+[![Latest release](https://img.shields.io/github/v/release/mouabbi/spacehound?include_prereleases&label=release)](https://github.com/mouabbi/spacehound/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![Written in Rust](https://img.shields.io/badge/written%20in-Rust-orange)
+![Platform: Windows 10 | 11](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6)
+![Built with Rust](https://img.shields.io/badge/built%20with-Rust-orange?logo=rust)
+
+[Download](#install) ·
+[Features](#features) ·
+[Safety](#safety) ·
+[Usage](#usage) ·
+[How it works](#how-it-works) ·
+[Contributing](#contributing)
 
 </div>
 
----
+<br>
+
+<p align="center">
+  <img src="docs/screenshots/desktop.png" alt="spacehound desktop app on the demo PC: C: is 84% full, 15.8 GB safe to clear, Documents open with a 41.2 GB unused folder" width="100%">
+</p>
+
+<p align="center"><sub>The desktop app on the built-in demo PC (<code>--demo</code>). No real files are shown.</sub></p>
 
 ## Why
 
-"C: is almost full" doesn't tell you what to do. spacehound measures your drive, sorts everything into categories, and then goes further:
+"C: is almost full" doesn't tell you what to do. spacehound measures your drive, sorts everything into categories, and then goes further. It shows you **which folder is really taking the space**, tells you **whether it is safe to remove and why**, and **clears it safely**, with the Recycle Bin as a safety net.
 
-- **Finds the culprit.** Under every big folder it prints where the space actually is, following the biggest subfolder down: `└ mostly in app\node_modules\  31.2 GB · 77%  junk`. Press `g` to jump straight there.
-- **Labels everything.** Each item is tagged `junk`, `unused`, `system` or left as yours, with a one-line reason: *rebuilds with npm install · not touched in 7 months*, *installer · not needed once installed*, *hibernation file · powercfg /h off removes it*.
-- **Shows when you last used it**, so a folder nobody has touched in two years stands out.
-- **Every drive.** C:, your data drives and USB drives each get their own scan. Press `v` or `1`–`9` to switch.
-- **Clears safely.** Caches and the Recycle Bin are cleared for good; everything else goes to the Recycle Bin so you can restore it. Nothing is removed without a second keypress.
-- **Fast and small.** One `.exe`, no runtime to install. Folders are measured in parallel.
-- **Terminal or window.** Use it in the terminal, or install the desktop app.
+## Features
+
+| Feature | What it does |
+| --- | --- |
+| **Finds the culprit** | Under every big folder it shows where the space actually is, following the biggest subfolder down: `└ mostly in app\node_modules\  31.2 GB · 77%  junk`. One key or click takes you there. |
+| **Labels with reasons** | Each item is tagged `junk`, `unused` or `system`, or left as yours, with a one-line reason: *rebuilds with npm install*, *installer · not needed once installed*, *hibernation file · powercfg /h off (as administrator) removes it*. |
+| **Last used** | Every item shows when it was last opened or changed, so a folder nobody has touched in two years stands out. |
+| **Every drive** | C:, your other internal drives and USB drives each get their own scan. |
+| **Clears safely** | Caches and the Recycle Bin are cleared for good. Everything else goes to the Recycle Bin, so you can restore it. Nothing is removed until you confirm: a second keypress in the terminal, a dialog in the desktop app. |
+| **Terminal or window** | A keyboard-and-mouse terminal app, and a desktop app with an installer. Both use the same core and the same safety rules. |
+| **Small and quick** | The terminal app is one `.exe` with no runtime to install. Folders are measured in parallel. |
+| **Scriptable** | `--plain` prints a text summary and `--json` prints it as JSON, for scripts and reports. |
+| **Try it without risk** | `--demo` opens a made-up PC; `--dry-run` scans your real disk but only pretends to clear. |
+
+## Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/terminal.png" width="100%" alt="The spacehound terminal app: a dot-matrix disk meter, the categories with dot bars, and the Documents list with junk and unused labels and a last used column.">
+</p>
+
+<p align="center"><sub><b>Terminal app.</b> Dot-matrix disk meter, categories, labels, last-used dates and key hints.</sub></p>
+
+<p align="center">
+  <img src="docs/screenshots/desktop-confirm.png" width="80%" alt="The spacehound desktop app asking: Move code to the Recycle Bin? with Cancel and Pretend buttons.">
+</p>
+
+<p align="center"><sub><b>Every removal asks first.</b> The dialog says what will happen and where it goes. In the demo and in dry-run mode the button says <i>Pretend</i>.</sub></p>
 
 ## Install
 
-Download from the [Releases page](https://github.com/mouabbi/spacehound/releases/latest):
+Every release has these files. Download them from the [latest release](https://github.com/mouabbi/spacehound/releases/latest).
 
 | File | What it is |
 | --- | --- |
-| `spacehound-desktop_<version>_x64-setup.exe` | **Desktop app** installer. Start it from the Start menu as *spacehound*. |
-| `spacehound-desktop_<version>_x64.msi` | The same desktop app, as an `.msi` (handy for managed PCs). |
-| `spacehound-<version>-windows-x64.zip` | **Terminal app**: unzip it and put `spacehound.exe` in a folder on your `PATH`. |
-| `SHA256SUMS.txt` | Checksums. Compare with `Get-FileHash .\<file>` in PowerShell. |
+| `spacehound-desktop_<version>_x64-setup.exe` | **Desktop app** installer. Most people want this one. |
+| `spacehound-desktop_<version>_x64.msi` | The same desktop app as an `.msi`, handy for managed PCs. |
+| `spacehound-<version>-windows-x64.zip` | **Terminal app**: `spacehound.exe`, plus the README and license. |
+| `SHA256SUMS.txt` | Checksums. Compare with `(Get-FileHash .\<file>).Hash.ToLower()` in PowerShell. |
+
+### Desktop app
+
+Run the setup `.exe` and open **spacehound** from the Start menu.
 
 > [!NOTE]
-> The downloads are not code-signed yet, so Windows SmartScreen may say "Windows protected your PC" the first time.
-> Click **More info**, then **Run anyway**.
+> The downloads are not code-signed yet, so Windows SmartScreen may say **"Windows protected your PC"** the first time.
+> Click **More info**, then **Run anyway**. You can check the file against `SHA256SUMS.txt` first.
 
-### With Cargo
+### Terminal app
 
-With [Rust](https://rustup.rs) installed, build and install the terminal app:
+Unzip `spacehound-<version>-windows-x64.zip` from the [latest release](https://github.com/mouabbi/spacehound/releases/latest) and put `spacehound.exe` in a folder on your `PATH`.
+
+Or build it with [Rust](https://rustup.rs) 1.88 or newer:
 
 ```powershell
 cargo install --locked --git https://github.com/mouabbi/spacehound spacehound
 ```
 
-Or from a clone:
+`spacehound.exe` lands in `%USERPROFILE%\.cargo\bin`. `--locked` uses the exact dependency versions that were tested.
 
-```powershell
-git clone https://github.com/mouabbi/spacehound.git
-cd spacehound
-cargo install --locked --path crates/cli
-```
+### Requirements
 
-Either way, `spacehound.exe` lands in `%USERPROFILE%\.cargo\bin`. `--locked` builds with the exact dependency versions that were tested. winget and Scoop packages are planned.
-
-**Requirements:** Windows 10 or 11, 64-bit. For the best look in the terminal, use [Windows Terminal](https://aka.ms/terminal). The desktop app uses the WebView2 runtime, which comes with Windows 11 and up-to-date Windows 10; the installer adds it if it is missing.
+- Windows 10 or 11, 64-bit.
+- For the terminal app, [Windows Terminal](https://aka.ms/terminal) gives the best look.
+- The desktop app uses the WebView2 runtime. It comes with Windows 11 and up-to-date Windows 10, and if it is missing the installer downloads it from Microsoft (this needs an internet connection).
 
 ## Usage
+
+### Terminal app
 
 ```powershell
 spacehound              # scan your system drive and open the interactive view
@@ -69,75 +110,145 @@ spacehound --dry-run    # same, but clearing only pretends: nothing is deleted
 spacehound --demo       # a made-up PC, to try the interface; reads and deletes nothing
 spacehound --plain      # print a text summary and exit
 spacehound --json       # print the summary as JSON and exit
-spacehound --drives     # list the drives
+spacehound --drives     # list the drives and exit
 spacehound --drive D    # start on drive D: (its number, letter, label or any path on it)
+spacehound --help       # show the options
+spacehound --version    # show the version
 ```
 
-> [!TIP]
-> Run it as yourself first. Folders only an administrator can read are counted under *System data*; run the terminal as administrator to include them.
+#### Keys
 
-### Keys
-
-| Key | In the category list | In a folder |
+| Key | In the category list | In the list |
 | --- | --- | --- |
-| `↑` `↓` / `j` `k` | pick a category | move |
-| `→` / `Enter` | look inside | open the folder |
-| `←` / `Esc` | | go up a level |
+| `↑` `↓` / `k` `j` | pick a category | move |
+| `PgUp` `PgDn` / `Home` `End` | | move faster / jump to the top or bottom |
+| `→` / `l` / `Enter` | look inside | open the folder |
+| `←` / `h` / `Esc` | | go up a level |
 | `g` | | jump to the culprit |
 | `f` | show only junk and unused | show only junk and unused |
 | `o` / `Space` | | show in Explorer |
-| `Del` / `Backspace` / `d` | | move to the Recycle Bin, or delete for caches and the Recycle Bin (press twice) |
-| `c` | clear all caches / empty the Recycle Bin (press twice) | |
-| `v` / `1`–`9` | next drive / that drive | next drive / that drive |
+| `Del` / `Backspace` / `d` | | move to the Recycle Bin, or delete for good in Caches and the Recycle Bin (press twice) |
+| `c` | clear Caches or empty the Recycle Bin (press twice) | the same, while the list shows Caches or the Recycle Bin itself (not a folder inside) |
+| `v` / `V` / `1`–`9` | next / previous / drive 1–9 | next / previous / drive 1–9 |
 | `Tab` | switch panes | switch panes |
-| `r` / `q` | rescan / quit | rescan / quit |
+| `r` | rescan | rescan |
+| `q` / `Ctrl+C` | quit | quit |
 
-The mouse works too: categories, the disk meter, rows, the breadcrumb, the drive names and every action are clickable.
+Drives are numbered as `spacehound --drives` lists them.
 
-The headline and meter use the drive's own usage figures. Category sizes are estimates from measuring files and folders; whatever the drive reports as used beyond what was measured (Windows itself, restore points, folders this account cannot read) is shown as System data.
+The mouse works too: the drive names, the disk meter, categories, rows, the breadcrumb and every action on screen are clickable, and the wheel scrolls.
 
-## Desktop app
+### Desktop app
 
-The desktop app shows the same scan in a window: the categories, the labels and reasons, the culprits and every drive, with the same safe clearing. It uses the same core as the terminal app, so it follows exactly the same rules below.
+The desktop app shows the same scan in a window. Click a drive on the left, then a category or a block of the disk bar. Click an item to see its details and actions; double-click a folder, or press **Open**, to look inside. Each item has **Show in Explorer**, folders also have **Open**, and when an item may be removed there is **Move to Recycle Bin** (or **Delete for good** in Caches and the Recycle Bin). The **Junk & unused** filter hides everything else, and the green button at the top clears everything that is safe to clear.
 
-Install it with the setup file from the [Releases page](https://github.com/mouabbi/spacehound/releases/latest) and open *spacehound* from the Start menu. To try it on the made-up demo PC, run `spacehound-desktop.exe --demo` from its install folder. Started with `--dry-run`, it only pretends for the whole session, as in the terminal; the **Dry run** switch in the window can turn pretending on, and off again, only when the app was started without it.
+- Every removal opens a confirmation dialog first. *Cancel* has the focus.
+- The **Dry run** checkbox makes removals only pretend. Started with `--dry-run`, dry run stays on for the whole session.
+- To try it on the demo PC, run `& "$env:LOCALAPPDATA\spacehound\spacehound-desktop.exe" --demo` in PowerShell (that is where the setup `.exe` installs it).
+- `Backspace` or `Alt+←` goes up one folder. (In the terminal app, `Backspace` removes instead; use `←` or `Esc` to go up there.)
 
-## How it decides
+## How it works
+
+### Sizes
+
+The headline and the disk meter use the drive's own usage figures. Category sizes come from measuring files and folders. Whatever the drive reports as used beyond what was measured (Windows itself, restore points, folders this account cannot read) is shown as *System data*.
 
 ### Categories
 
 | Category | What counts | Clearable |
 | --- | --- | --- |
-| Apps | Program Files, ProgramData, AppData | no, review first |
+| Apps | Program Files, ProgramData, AppData, game libraries at the top of the drive | no, review first |
 | Developer | `.cargo`, `.rustup`, `.nuget`, `.gradle`, Android SDK, Docker, npm globals, dot-folders in your home | no, review first |
 | Photos / Videos / Music | your Pictures, Videos and Music folders | no, yours |
 | Documents | Documents, Desktop, Downloads, OneDrive, the rest of your home and other top-level folders | no, review first |
-| System data | the page file, hibernation file, `Windows.old`, other accounts, and everything not measured | no, Windows manages it |
+| System data | the page file, hibernation file, `Windows.old`, other accounts, Store apps, and everything not measured | no, Windows manages it |
 | Caches | `%TEMP%`, npm, pip, Yarn and Go caches, browser caches, shader caches, crash dumps | **yes** |
-| Recycle Bin | this account's Recycle Bin on the drive, listed by original name | **yes** |
+| Recycle Bin | your own Recycle Bin on the drive, listed by original name | **yes** |
 
 ### Labels
 
 | Label | Meaning | Examples |
 | --- | --- | --- |
-| `junk` | Rebuilds by itself or is a leftover. Removing it loses nothing. | `node_modules`, `.next`, `__pycache__`, `.vs`, installers (`.msi`, `.iso`, `*setup*.exe` in Downloads), caches, the Recycle Bin |
-| `unused` | Probably not needed, but your call. | build output (`target`, `dist`, `build`, `out`, `obj`), `.venv`, archives in Downloads, old screen recordings, anything not touched in a year |
+| `junk` | Rebuilds by itself or is a leftover. Removing it loses nothing. | `node_modules`, `.next`, `__pycache__`, `.vs`, installers (`.msi`, `.iso` and similar anywhere, `*setup*.exe` or `*install*.exe` in Downloads), caches, the Recycle Bin |
+| `unused` | Probably not needed, but your call. | build output (`target`, `dist`, `build`, `out`, `obj`), `.venv`, archives in Downloads, screenshots and screen recordings older than two weeks, iPhone backups, anything not touched in a year |
 | `system` | A tool manages it; removing it by hand breaks the tool. The reason says what to use instead. | installed programs, Docker and WSL disks, Ollama models, Scoop, rustup toolchains, the page file |
 | *(none)* | Yours and in use. | everything else |
 
-The rules live in [`crates/core/src/classify.rs`](crates/core/src/classify.rs). They are deliberately conservative; pull requests with new patterns are welcome.
+The rules live in [`crates/core/src/classify.rs`](crates/core/src/classify.rs). They are deliberately conservative. Pull requests with new patterns are welcome.
 
 ### Culprits
 
-For a folder, spacehound measures every subfolder once, then follows the biggest child down for as long as that child holds more than half of its parent. It stops at things that are one unit to you, like `node_modules` or a virtual disk, and ends at a single file if one file is most of the folder. When no one thing dominates, it shows the three biggest instead. Sizes measured along the way are reused, so opening those folders afterwards is instant.
+For a folder, spacehound measures every subfolder once, then follows the biggest child down for as long as that child holds at least half of its parent. It stops at things that are one unit to you, like `node_modules` or a virtual disk, and ends at a single file if one file is most of the folder. When no one thing dominates, it shows the three biggest instead (*spread out*). Sizes measured along the way are reused, so opening those folders afterwards is instant.
 
-### What it will and won't remove
+## Safety
 
-- **Caches and Recycle Bin** items are deleted for good. Apps rebuild caches when they need them; files an app is still using are left alone.
-- **Everything else** goes to the Recycle Bin, the same way Explorer's Delete does, so you can restore it. If Windows would have to delete something for good (too big for the bin), it asks first.
-- **Never removed:** System data, anything in `C:\Windows`, installed programs in Program Files (uninstall them in Settings › Apps), Store app data, your AppData, Microsoft and browser profile folders, `.ssh`, the top-level folders the scan measures, and anything outside them.
-- Junctions and symbolic links are never followed, so nothing is counted twice or deleted through a link.
-- `--dry-run` and `--demo` never touch the disk.
+spacehound deletes files, so the rules are strict. Both apps share them, because they live in the core.
+
+**What it removes, and how**
+
+- **Caches and Recycle Bin items** are deleted for good. Apps rebuild caches when they need them. Files an app is still using are left alone.
+- **Everything else** goes to the Recycle Bin, the same way Explorer's Delete does, so you can restore it. If Windows would have to delete something for good (for example, too big for the bin), it asks first.
+- Every removal needs a second keypress or a click in a confirmation dialog, and every item is checked again right before it is removed.
+
+**What it never removes**
+
+- System data, and anything inside `C:\Windows`, `ProgramData\Microsoft` or Store app data (`AppData\Local\Packages`).
+- These folders themselves: your `AppData`, the `Microsoft` folders in it, browser profile folders, `.ssh` and `.gnupg`. Single items inside them can still be moved to the Recycle Bin after you confirm, so look before you remove.
+- Installed programs and Store apps: `Program Files`, `Program Files (x86)`, `WindowsApps` and similar folders, **on every drive**. Uninstall them in *Settings › Apps*.
+- Folders a tool manages: Docker's disk, Scoop apps, rustup toolchains and programs installed in `AppData\Local\Programs`. The reason says what to use instead.
+- The folders the scan starts from, such as Documents or Downloads themselves, and any folder above them or above a protected folder. It only removes items inside them.
+- Other accounts' Recycle Bins. Only your own is ever emptied, even when you run as administrator.
+- Anything reached through a junction or symbolic link. Links are never followed, so nothing is counted twice or deleted through a link.
+- Names ending in a dot or a space, which Windows would read as a different name.
+- Anything on a read-only drive, or on a drive that holds another Windows install.
+
+`--dry-run` and `--demo` never touch the disk.
+
+spacehound makes no network requests of its own: it sends no telemetry and does not check for updates. The desktop app's window is only allowed to talk to the app itself.
+
+## FAQ
+
+<details>
+<summary><b>Is it safe to use?</b></summary>
+
+It is built to be careful: only caches and the Recycle Bin are deleted for good, everything else goes to the Recycle Bin, and every removal asks first. See [Safety](#safety) for the full list of what it will not touch. If you want to look first, start with `--dry-run`.
+</details>
+
+<details>
+<summary><b>Why is System data so big?</b></summary>
+
+System data is everything the drive reports as used that spacehound did not measure or that Windows manages: Windows itself, the page file, the hibernation file, restore points, other accounts and folders your account cannot read. Open it to see the big known files, each with a reason that says what tool can shrink it, for example `powercfg /h off` for the hibernation file.
+</details>
+
+<details>
+<summary><b>Do I need to run it as administrator?</b></summary>
+
+No. Run it as yourself. Running as administrator only lets it measure folders your account cannot read, so less ends up in System data. The safety rules are the same either way.
+</details>
+
+<details>
+<summary><b>Does it work on other drives and USB sticks?</b></summary>
+
+Yes. Every internal drive, USB stick and memory card gets its own scan. In the terminal app, press `v` or `1`–`9`, or start with `--drive D`. In the desktop app, click the drive on the left. Read-only drives and drives that hold another Windows install are shown, but nothing on them can be removed.
+</details>
+
+<details>
+<summary><b>Why does Windows warn me when I install it?</b></summary>
+
+The installers are not code-signed yet, so SmartScreen does not recognize them. See [Install](#install) for what to click and how to check the checksum.
+</details>
+
+<details>
+<summary><b>How is the desktop app different from the terminal app?</b></summary>
+
+They show the same scan, categories, labels and culprits, and follow the same safety rules. The terminal app is a single `.exe` that runs in any terminal and adds `--plain`, `--json` and `--drives` for scripts. The desktop app has an installer, a window, and confirmation dialogs instead of a second keypress.
+</details>
+
+## Roadmap
+
+- Code-signed builds (later).
+
+Ideas are welcome in the [issues](https://github.com/mouabbi/spacehound/issues/new/choose).
 
 ## Development
 
@@ -148,6 +259,9 @@ cargo test --workspace
 ```
 
 Plain `cargo build` and `cargo test` skip the desktop app, which takes longer to build. [CONTRIBUTING.md](CONTRIBUTING.md) lists what to install first.
+
+<details>
+<summary><b>Project layout</b> (main files)</summary>
 
 ```
 crates/
@@ -162,7 +276,10 @@ crates/
     drives.rs      the drives
     sys.rs         the few Windows calls it needs
     demo.rs        the made-up demo PC
+    format.rs      sizes, percentages and paths as text
+    paths.rs       comparing Windows paths without regard to case
   cli/             the terminal app
+    main.rs        flags and start-up
     app.rs         state and actions
     ui.rs          the interface
     meter.rs       the dot-matrix disk meter
@@ -170,18 +287,27 @@ crates/
     plain.rs       --plain / --json / --drives
   desktop/         the desktop app (Tauri)
     src/           the Rust side, calling into core
+      main.rs      the commands the window may call
+      engine.rs    state and actions, mirroring the terminal app
     ui/            the window: plain HTML, CSS and JavaScript, no build step
 ```
 
-The `core` crate is kept free of any interface code, so the terminal and desktop apps share the same scanning and the same safety rules.
+The `core` crate has no interface code, so the terminal and desktop apps share the same scanning and the same safety rules.
+</details>
 
 ## Contributing
 
-Contributions are welcome: bug reports, ideas, new label rules, fixes and docs. Start with [CONTRIBUTING.md](CONTRIBUTING.md); issues labelled [good first issue](https://github.com/mouabbi/spacehound/labels/good%20first%20issue) are a good place to begin. Changes are listed in the [changelog](CHANGELOG.md). Please follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+Contributions are welcome: bug reports, ideas, new label rules, fixes and docs. You do not need to be a Rust expert to start.
+
+- Read [CONTRIBUTING.md](CONTRIBUTING.md) for setup, checks and how pull requests work.
+- Issues labeled [good first issue](https://github.com/mouabbi/spacehound/labels/good%20first%20issue) are a good place to begin.
+- Teaching spacehound a new cache or build folder is often a line or two in [`classify.rs`](crates/core/src/classify.rs).
+- Changes are listed in the [changelog](CHANGELOG.md).
+- Please follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Security
 
-If you find a way to make spacehound delete something it should not, please report it privately, as described in [SECURITY.md](SECURITY.md), rather than in a public issue.
+If you find a way to make spacehound delete something it should not, please report it privately as described in [SECURITY.md](SECURITY.md), not in a public issue.
 
 ## Credits
 
@@ -189,4 +315,4 @@ spacehound's design, labels and safety rules are adapted from [fix-storage](http
 
 ## License
 
-[MIT](LICENSE)
+spacehound is released under the [MIT License](LICENSE).
