@@ -1,0 +1,36 @@
+# Dependabot opens pull requests to keep dependencies up to date.
+# Minor and patch updates come grouped in one pull request a week;
+# major updates come one by one, since they may need code changes.
+# Crates still at 0.x (such as ratatui) can break things in a "minor" update
+# (0.30 to 0.31), so they are left out of the group and come one by one too.
+# Add any new 0.x dependency to exclude-patterns below.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: deps
+    groups:
+      cargo:
+        patterns:
+          - "*"
+        exclude-patterns:
+          - "ratatui"
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    commit-message:
+      prefix: ci
+    groups:
+      github-actions:
+        patterns:
+          - "*"

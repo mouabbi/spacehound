@@ -2,8 +2,10 @@
 
 # spacehound
 
-**See what is filling your Windows disk, find the culprit, and clear what is safe to clear, from the terminal.**
+**See what is filling your Windows disk, find the culprit, and clear what is safe to clear, from the terminal or a desktop app.**
 
+[![CI](https://github.com/mouabbi/spacehound/actions/workflows/ci.yml/badge.svg)](https://github.com/mouabbi/spacehound/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/mouabbi/spacehound?include_prereleases)](https://github.com/mouabbi/spacehound/releases)
 ![Windows 10 | 11](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-lightgrey)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Written in Rust](https://img.shields.io/badge/written%20in-Rust-orange)
@@ -22,20 +24,42 @@
 - **Every drive.** C:, your data drives and USB drives each get their own scan. Press `v` or `1`–`9` to switch.
 - **Clears safely.** Caches and the Recycle Bin are cleared for good; everything else goes to the Recycle Bin so you can restore it. Nothing is removed without a second keypress.
 - **Fast and small.** One `.exe`, no runtime to install. Folders are measured in parallel.
+- **Terminal or window.** Use it in the terminal, or install the desktop app.
 
 ## Install
 
-From source, with [Rust](https://rustup.rs) installed:
+Download from the [Releases page](https://github.com/mouabbi/spacehound/releases/latest):
+
+| File | What it is |
+| --- | --- |
+| `spacehound-desktop_<version>_x64-setup.exe` | **Desktop app** installer. Start it from the Start menu as *spacehound*. |
+| `spacehound-desktop_<version>_x64.msi` | The same desktop app, as an `.msi` (handy for managed PCs). |
+| `spacehound-<version>-windows-x64.zip` | **Terminal app**: unzip it and put `spacehound.exe` in a folder on your `PATH`. |
+| `SHA256SUMS.txt` | Checksums. Compare with `Get-FileHash .\<file>` in PowerShell. |
+
+> [!NOTE]
+> The downloads are not code-signed yet, so Windows SmartScreen may say "Windows protected your PC" the first time.
+> Click **More info**, then **Run anyway**.
+
+### With Cargo
+
+With [Rust](https://rustup.rs) installed, build and install the terminal app:
 
 ```powershell
-git clone <this repository> spacehound
-cd spacehound
-cargo install --path crates/cli
+cargo install --locked --git https://github.com/mouabbi/spacehound spacehound
 ```
 
-That puts `spacehound.exe` in `%USERPROFILE%\.cargo\bin`. Prebuilt releases (winget, scoop) are planned.
+Or from a clone:
 
-**Requirements:** Windows 10 or 11, 64-bit. For the best look, use [Windows Terminal](https://aka.ms/terminal).
+```powershell
+git clone https://github.com/mouabbi/spacehound.git
+cd spacehound
+cargo install --locked --path crates/cli
+```
+
+Either way, `spacehound.exe` lands in `%USERPROFILE%\.cargo\bin`. `--locked` builds with the exact dependency versions that were tested. winget and Scoop packages are planned.
+
+**Requirements:** Windows 10 or 11, 64-bit. For the best look in the terminal, use [Windows Terminal](https://aka.ms/terminal). The desktop app uses the WebView2 runtime, which comes with Windows 11 and up-to-date Windows 10; the installer adds it if it is missing.
 
 ## Usage
 
@@ -71,6 +95,12 @@ spacehound --drive D    # start on drive D: (its number, letter, label or any pa
 The mouse works too: categories, the disk meter, rows, the breadcrumb, the drive names and every action are clickable.
 
 The headline and meter use the drive's own usage figures. Category sizes are estimates from measuring files and folders; whatever the drive reports as used beyond what was measured (Windows itself, restore points, folders this account cannot read) is shown as System data.
+
+## Desktop app
+
+The desktop app shows the same scan in a window: the categories, the labels and reasons, the culprits and every drive, with the same safe clearing. It uses the same core as the terminal app, so it follows exactly the same rules below.
+
+Install it with the setup file from the [Releases page](https://github.com/mouabbi/spacehound/releases/latest) and open *spacehound* from the Start menu. To try it on the made-up demo PC, run `spacehound-desktop.exe --demo` from its install folder. Started with `--dry-run`, it only pretends for the whole session, as in the terminal; the **Dry run** switch in the window can turn pretending on, and off again, only when the app was started without it.
 
 ## How it decides
 
@@ -112,9 +142,12 @@ For a folder, spacehound measures every subfolder once, then follows the biggest
 ## Development
 
 ```powershell
-cargo run -p spacehound -- --demo     # open the demo PC
+cargo run -p spacehound -- --demo             # the terminal app on the demo PC
+cargo run -p spacehound-desktop -- --demo     # the desktop app on the demo PC
 cargo test --workspace
 ```
+
+Plain `cargo build` and `cargo test` skip the desktop app, which takes longer to build. [CONTRIBUTING.md](CONTRIBUTING.md) lists what to install first.
 
 ```
 crates/
@@ -135,9 +168,20 @@ crates/
     meter.rs       the dot-matrix disk meter
     input.rs       keys and mouse
     plain.rs       --plain / --json / --drives
+  desktop/         the desktop app (Tauri)
+    src/           the Rust side, calling into core
+    ui/            the window: plain HTML, CSS and JavaScript, no build step
 ```
 
-The `core` crate is kept free of any interface code so a desktop app can build on it later.
+The `core` crate is kept free of any interface code, so the terminal and desktop apps share the same scanning and the same safety rules.
+
+## Contributing
+
+Contributions are welcome: bug reports, ideas, new label rules, fixes and docs. Start with [CONTRIBUTING.md](CONTRIBUTING.md); issues labelled [good first issue](https://github.com/mouabbi/spacehound/labels/good%20first%20issue) are a good place to begin. Changes are listed in the [changelog](CHANGELOG.md). Please follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+
+## Security
+
+If you find a way to make spacehound delete something it should not, please report it privately, as described in [SECURITY.md](SECURITY.md), rather than in a public issue.
 
 ## Credits
 

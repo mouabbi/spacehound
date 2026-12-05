@@ -1,0 +1,51 @@
+name: Feature request
+description: An idea to make spacehound better, such as a new label rule or a new cache to clear.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the idea. Small, focused requests are the easiest to discuss and build.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+      description: For example, "a big folder on my disk is not labelled, so I cannot tell if it is safe to remove".
+    validations:
+      required: true
+
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like spacehound to do?
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Folder paths or examples
+      description: For a new label or cache, the folder path, which tool creates it, and how to rebuild it if it is removed.
+      render: text
+    validations:
+      required: false
+
+  - type: dropdown
+    id: app
+    attributes:
+      label: Which app?
+      options:
+        - Terminal app (spacehound)
+        - Desktop app (spacehound-desktop)
+        - Both
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Would you like to help?
+      options:
+        - label: I would like to open a pull request for this.
+          required: false

@@ -1,0 +1,165 @@
+# Builds and publishes a release when a version tag such as v0.2.0 is pushed.
+# Started by hand from the Actions tab instead, it is a trial run: it builds
+# everything for the version in Cargo.toml and keeps the files as a download
+# on the run's page, but publishes nothing.
+# The steps for the maintainer are in docs/RELEASING.md.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Check the tag is on main
+        if: github.event_name == 'push'
+        run: |
+          git merge-base --is-ancestor $env:GITHUB_SHA origin/main
+          if ($LASTEXITCODE -ne 0) {
+            Write-Output "::error::Tag $env:GITHUB_REF_NAME points to a commit that is not on main. Merge the release pull request first, then tag main."
+            exit 1
+          }
+
+      - name: Check the tag matches the version in Cargo.toml
+        id: meta
+        run: |
+          $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if ($env:GITHUB_EVENT_NAME -eq 'push') {
+            $tag = $env:GITHUB_REF_NAME
+          } else {
+            # A trial run: act as if the version in Cargo.toml were tagged.
+            $tag = 'v' + ($metadata.packages | Where-Object { $_.name -eq 'spacehound' }).version
+          }
+          $version = $tag -replace '^v', ''
+          # Only digits after the dash: the .msi installer refuses words like -beta.
+          if ($version -notmatch '^\d+\.\d+\.\d+(-\d+)?$') {
+            Write-Output "::error::Tag $tag is not a version tag like v1.2.3 or v1.2.3-1 (only digits after the dash; the .msi installer cannot handle words like -beta)."
+            exit 1
+          }
+          foreach ($name in 'spacehound-core', 'spacehound', 'spacehound-desktop') {
+            $package = $metadata.packages | Where-Object { $_.name -eq $name }
+            if (-not $package) {
+              Write-Output "::error::Package $name was not found in the workspace."
+              exit 1
+            }
+            if ($package.version -ne $version) {
+              Write-Output "::error::Tag $tag says $version, but Cargo.toml says $($package.version). Bump [workspace.package] version in Cargo.toml, merge that, and tag again."
+              exit 1
+            }
+          }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$version"
+          Write-Output "Releasing version $version"
+
+      - name: Read the release notes from CHANGELOG.md
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $version = $env:VERSION
+          $lines = @(Get-Content CHANGELOG.md)
+          $heading = '^## \[' + [regex]::Escape($version) + '\]'
+          $start = -1
+          for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -match $heading) { $start = $i; break }
+          }
+          if ($start -lt 0) {
+            Write-Output "::error::CHANGELOG.md has no '## [$version] - YYYY-MM-DD' section. Move the Unreleased entries into one, merge that, and tag again."
+            exit 1
+          }
+          $notes = @()
+          for ($i = $start + 1; $i -lt $lines.Count; $i++) {
+            if (($lines[$i] -match '^## ') -or ($lines[$i] -match '^\[[^\]]+\]:\s')) { break }
+            $notes += $lines[$i]
+          }
+          $text = ($notes -join "`n").Trim()
+          if (-not $text) {
+            Write-Output "::error::The [$version] section of CHANGELOG.md is empty."
+            exit 1
+          }
+          [IO.File]::WriteAllText((Join-Path $PWD 'release-notes.md'), $text + "`n")
+          Write-Output $text
+
+      - name: Build the terminal app
+        run: cargo build --release --locked -p spacehound
+
+      - name: Package the terminal app
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $version = $env:VERSION
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -Path target/release/spacehound.exe, README.md, LICENSE -DestinationPath "dist/spacehound-$($version)-windows-x64.zip"
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: lts/*
+
+      - name: Build the desktop installers
+        working-directory: crates/desktop
+        run: npx --yes @tauri-apps/cli@2 build
+
+      - name: Collect the installers
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $version = $env:VERSION
+          $setup = @(Get-ChildItem -Path target/release/bundle/nsis -Filter *-setup.exe -ErrorAction SilentlyContinue)
+          $msi = @(Get-ChildItem -Path target/release/bundle/msi -Filter *.msi -ErrorAction SilentlyContinue)
+          if ($setup.Count -ne 1 -or $msi.Count -ne 1) {
+            Write-Output "::error::Expected one setup .exe and one .msi under target/release/bundle, found $($setup.Count) and $($msi.Count)."
+            exit 1
+          }
+          Copy-Item $setup[0].FullName "dist/spacehound-desktop_$($version)_x64-setup.exe"
+          Copy-Item $msi[0].FullName "dist/spacehound-desktop_$($version)_x64.msi"
+
+      - name: Write checksums
+        working-directory: dist
+        run: |
+          $sums = Get-ChildItem -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | Sort-Object Name | ForEach-Object {
+            "$((Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+          }
+          [IO.File]::WriteAllText((Join-Path $PWD 'SHA256SUMS.txt'), ($sums -join "`n") + "`n")
+          Get-Content SHA256SUMS.txt
+
+      - name: Keep the files on the run's page (trial run)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: spacehound-${{ steps.meta.outputs.version }}-trial
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Publish the GitHub release
+        if: github.event_name == 'push'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: spacehound ${{ steps.meta.outputs.version }}
+          body_path: release-notes.md
+          prerelease: ${{ contains(steps.meta.outputs.version, '-') }}
+          fail_on_unmatched_files: true
+          files: dist/*
