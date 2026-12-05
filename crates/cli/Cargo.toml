@@ -1,0 +1,17 @@
+[package]
+name = "spacehound"
+description = "See what is filling your Windows disk, find the culprit, and clear what is safe to clear, from the terminal."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "spacehound"
+path = "src/main.rs"
+
+[dependencies]
+spacehound-core = { path = "../core" }
+ratatui = "0.30"
+serde_json = "1"

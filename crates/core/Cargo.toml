@@ -1,0 +1,12 @@
+[package]
+name = "spacehound-core"
+description = "Scanning, labelling and safe-clearing logic for spacehound"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rayon = "1.12"
+serde = { version = "1", features = ["derive"] }
