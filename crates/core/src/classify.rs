@@ -6,6 +6,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::categories::CategoryId;
+use crate::layout::DRIVE_MANAGED;
 use crate::paths::{key, name};
 use crate::scan::Item;
 
@@ -92,8 +93,20 @@ pub fn short_age(ms: i64) -> String {
 }
 
 const BUILD_CACHES: &[&str] = &[
-    ".next", ".nuxt", ".turbo", ".parcel-cache", ".svelte-kit", ".angular", ".expo", "__pycache__", ".pytest_cache",
-    ".mypy_cache", ".ruff_cache", ".gradle", ".dart_tool", ".vs",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".parcel-cache",
+    ".svelte-kit",
+    ".angular",
+    ".expo",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".gradle",
+    ".dart_tool",
+    ".vs",
 ];
 const INSTALLERS: &[&str] = &["msi", "msix", "msixbundle", "appx", "appxbundle", "iso", "dmg", "pkg", "deb", "rpm"];
 const ARCHIVES: &[&str] = &["zip", "tar", "gz", "tgz", "rar", "7z", "bz2", "xz"];
@@ -139,6 +152,20 @@ fn system_reason(p: &str) -> &'static str {
     }
 }
 
+/// Program Files and Store app folders at the top of any drive, and
+/// everything inside them: what they are and who to ask.
+fn drive_managed(p: &str) -> Option<&'static str> {
+    let rest = p.get(1..)?.strip_prefix(":\\")?;
+    let top = rest.split('\\').next()?;
+    // The first two are Program Files and Program Files (x86).
+    let i = DRIVE_MANAGED.iter().position(|d| d.eq_ignore_ascii_case(top))?;
+    Some(if i < 2 {
+        "installed program · uninstall it in settings › apps"
+    } else {
+        "store apps · windows manages them; move or uninstall them in settings › apps"
+    })
+}
+
 /// Decides what an item probably is.
 pub fn classify(item: &Item, category: CategoryId, usage: Option<&Usage>, now: i64) -> Label {
     let p = key(&item.path);
@@ -152,13 +179,16 @@ pub fn classify(item: &Item, category: CategoryId, usage: Option<&Usage>, now: i
     };
 
     match category {
-        CategoryId::System => return label(Verdict::System, system_reason(&p)),
+        CategoryId::System => return label(Verdict::System, drive_managed(&p).unwrap_or_else(|| system_reason(&p))),
         CategoryId::Trash => return label(Verdict::Junk, "already in the recycle bin"),
         CategoryId::Caches if p.contains("\\temp\\") || p.ends_with("\\temp") => {
             return label(Verdict::Junk, "temporary file · safe to delete when no app is using it");
         }
         CategoryId::Caches => return label(Verdict::Junk, "cache · apps rebuild it when they need it"),
         _ => {}
+    }
+    if let Some(reason) = drive_managed(&p) {
+        return label(Verdict::System, reason);
     }
 
     // Things that rebuild themselves.
@@ -225,10 +255,11 @@ pub fn classify(item: &Item, category: CategoryId, usage: Option<&Usage>, now: i
     if !item.dir && ARCHIVES.contains(&ext) && p.contains("\\downloads\\") {
         return label(Verdict::Unused, format!("downloaded archive{untouched}"));
     }
-    if let Some(s) = since {
-        if is_screen_capture(&lower) && s > 14 * DAY {
-            return label(Verdict::Unused, format!("screen capture from {}", ago(s)));
-        }
+    if let Some(s) = since
+        && is_screen_capture(&lower)
+        && s > 14 * DAY
+    {
+        return label(Verdict::Unused, format!("screen capture from {}", ago(s)));
     }
 
     // Nothing about the name says junk; fall back to how long it has sat there.
@@ -273,6 +304,17 @@ mod tests {
         assert_eq!(verdict("C:\\Program Files\\App", true, Apps), Verdict::System);
         assert_eq!(verdict("C:\\Users\\mo\\AppData\\Local\\Docker\\wsl\\disk\\docker_data.vhdx", false, Developer), Verdict::System);
         assert_eq!(verdict("C:\\pagefile.sys", false, System), Verdict::System);
+    }
+
+    #[test]
+    fn program_and_store_folders_are_system_on_every_drive() {
+        use CategoryId::*;
+        assert_eq!(verdict("D:\\Program Files", true, Apps), Verdict::System);
+        assert_eq!(verdict("D:\\Program Files (x86)\\Game\\node_modules", true, Apps), Verdict::System);
+        assert_eq!(verdict("E:\\WindowsApps", true, Documents), Verdict::System);
+        assert_eq!(verdict("E:\\WpSystem\\S-1-5-21\\AppData", true, Documents), Verdict::System);
+        assert_eq!(verdict("E:\\ModifiableWindowsApps", true, Documents), Verdict::System);
+        assert_eq!(verdict("E:\\Backups\\Program Files", true, Documents), Verdict::Yours);
     }
 
     #[test]

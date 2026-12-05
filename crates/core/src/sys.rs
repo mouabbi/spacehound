@@ -30,6 +30,12 @@ pub fn is_link(md: &Metadata) -> bool {
     md.file_type().is_symlink() || attributes(md) & ATTR_REPARSE_POINT != 0
 }
 
+/// True when the path itself is a junction or symbolic link, looked at
+/// without following it. False when it cannot be read.
+pub fn is_link_path(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|md| md.file_type().is_symlink())
+}
+
 /// Bytes a file takes on this disk. Online-only cloud files take none.
 pub fn file_bytes(md: &Metadata) -> u64 {
     let a = attributes(md);
@@ -55,12 +61,7 @@ mod ffi {
             fs_name: *mut u16,
             fs_name_len: u32,
         ) -> i32;
-        pub fn GetDiskFreeSpaceExW(
-            directory: *const u16,
-            free_to_caller: *mut u64,
-            total: *mut u64,
-            total_free: *mut u64,
-        ) -> i32;
+        pub fn GetDiskFreeSpaceExW(directory: *const u16, free_to_caller: *mut u64, total: *mut u64, total_free: *mut u64) -> i32;
     }
 }
 
@@ -68,8 +69,11 @@ mod ffi {
 mod shell {
     use std::ffi::c_void;
 
-    /// SHFILEOPSTRUCTW, naturally aligned on 64-bit Windows.
-    #[repr(C)]
+    /// SHFILEOPSTRUCTW: naturally aligned on 64-bit Windows, packed to one
+    /// byte on 32-bit Windows (shellapi.h uses pshpack1 there). Read its
+    /// fields by value only: a packed field may not be borrowed.
+    #[cfg_attr(target_pointer_width = "64", repr(C))]
+    #[cfg_attr(target_pointer_width = "32", repr(C, packed(1)))]
     pub struct FileOp {
         pub hwnd: *mut c_void,
         pub func: u32,
@@ -80,6 +84,11 @@ mod shell {
         pub mappings: *mut c_void,
         pub title: *const u16,
     }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(std::mem::size_of::<FileOp>() == 56);
+    #[cfg(target_pointer_width = "32")]
+    const _: () = assert!(std::mem::size_of::<FileOp>() == 30);
 
     #[link(name = "shell32")]
     unsafe extern "system" {
@@ -118,7 +127,8 @@ pub fn recycle(path: &std::path::Path) -> Result<(), String> {
         if code != 0 {
             return Err(format!("Windows refused (code {code:#x}); the file may be in use"));
         }
-        if op.aborted != 0 {
+        let aborted = op.aborted;
+        if aborted != 0 {
             return Err("cancelled".into());
         }
         Ok(())

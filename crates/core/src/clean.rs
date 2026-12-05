@@ -5,11 +5,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use crate::browse::remove_all;
+use crate::browse::{drop_record, has_odd_name, remove_all, risky, via_link};
 use crate::categories::CategoryId;
 use crate::layout::Layout;
 use crate::paths::{key, name};
-use crate::recycle;
 use crate::scan::{Item, dir_size};
 use crate::sys::{file_bytes, is_link};
 
@@ -38,7 +37,7 @@ pub fn plan(category: CategoryId, known: &[Item], layout: &Layout) -> Vec<Item> 
             items.push(Item { path, size, dir: md.is_dir() });
         }
     }
-    items.sort_by(|a, b| b.size.cmp(&a.size));
+    items.sort_by_key(|item| std::cmp::Reverse(item.size));
     items
 }
 
@@ -51,12 +50,41 @@ fn remaining(path: &Path) -> u64 {
     }
 }
 
+/// Why an item was left alone.
+pub const IN_USE: &str = "in use";
+pub const PROTECTED: &str = "protected";
+pub const ODD_NAME: &str = "name ends in a dot or a space";
+pub const LINKED: &str = "reached through a junction or link";
+
+#[derive(Debug)]
+pub struct Skipped {
+    pub path: PathBuf,
+    pub why: &'static str,
+}
+
 #[derive(Debug, Default)]
 pub struct CleanResult {
     pub freed: u64,
     pub removed: usize,
-    /// Things that could not be removed: in use, or protected.
-    pub skipped: Vec<PathBuf>,
+    /// Things that could not be removed, and why.
+    pub skipped: Vec<Skipped>,
+}
+
+/// Why an item must be left alone, checked right before it is deleted.
+fn refusal(category: CategoryId, item: &Item, layout: &Layout) -> Option<&'static str> {
+    if layout.look_only.is_some() || !category.clearable() || !layout.inside_category(category, &item.path) {
+        return Some(PROTECTED);
+    }
+    if has_odd_name(&item.path) {
+        return Some(ODD_NAME);
+    }
+    if risky(&item.path, layout).is_some() {
+        return Some(PROTECTED);
+    }
+    if via_link(&item.path) {
+        return Some(LINKED);
+    }
+    None
 }
 
 /// Removes each planned item for good, reporting every one as it goes.
@@ -64,9 +92,8 @@ pub struct CleanResult {
 pub fn clean(category: CategoryId, items: &[Item], layout: &Layout, dry_run: bool, mut progress: impl FnMut(&Path, u64)) -> CleanResult {
     let mut result = CleanResult::default();
     for item in items {
-        let allowed = layout.look_only.is_none() && category.clearable() && layout.inside_category(category, &item.path);
-        let freed = if !allowed {
-            result.skipped.push(item.path.clone());
+        let freed = if let Some(why) = refusal(category, item, layout) {
+            result.skipped.push(Skipped { path: item.path.clone(), why });
             0
         } else if dry_run {
             std::thread::sleep(std::time::Duration::from_millis(25 + (item.size / 20_000_000).min(120)));
@@ -74,15 +101,13 @@ pub fn clean(category: CategoryId, items: &[Item], layout: &Layout, dry_run: boo
         } else {
             let gone = remove_all(&item.path);
             if category == CategoryId::Trash {
-                if let Some(info) = recycle::info_path(&item.path) {
-                    let _ = fs::remove_file(info);
-                }
+                drop_record(&item.path, layout);
             }
             if gone {
                 item.size
             } else {
                 // Some of it is in use (a temp file an app holds open): count what went.
-                result.skipped.push(item.path.clone());
+                result.skipped.push(Skipped { path: item.path.clone(), why: IN_USE });
                 item.size.saturating_sub(remaining(&item.path))
             }
         };
@@ -93,4 +118,104 @@ pub fn clean(category: CategoryId, items: &[Item], layout: &Layout, dry_run: boo
         progress(&item.path, freed);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::Root;
+    use crate::test_util::{junction, layout, temp_folder, verbatim};
+
+    fn item(path: PathBuf) -> Item {
+        Item { path, size: 4, dir: false }
+    }
+
+    fn run(items: &[Item], layout: &Layout) -> CleanResult {
+        clean(CategoryId::Caches, items, layout, false, |_, _| {})
+    }
+
+    #[test]
+    fn skips_names_ending_in_a_dot_or_space() {
+        let base = temp_folder("clean-odd");
+        let cache = base.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join("backup"), b"keep").unwrap();
+        fs::write(verbatim(&cache.join("backup ")), b"odd").unwrap();
+        let l = layout(&base, vec![Root::new(cache.clone(), CategoryId::Caches)], vec![]);
+
+        let result = run(&[item(cache.join("backup "))], &l);
+        assert_eq!(result.removed, 0);
+        assert_eq!(result.skipped[0].why, ODD_NAME);
+        assert!(cache.join("backup").exists(), "the look-alike must stay");
+        fs::remove_file(verbatim(&cache.join("backup "))).unwrap();
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn skips_items_holding_protected_folders() {
+        let base = temp_folder("clean-protected");
+        let cache = base.join("cache");
+        fs::create_dir_all(cache.join("app").join("profile")).unwrap();
+        fs::write(cache.join("app").join("profile").join("login.db"), b"keep").unwrap();
+        let l = layout(&base, vec![Root::new(cache.clone(), CategoryId::Caches)], vec![cache.join("app").join("profile")]);
+
+        let result = run(&[Item { path: cache.join("app"), size: 4, dir: true }], &l);
+        assert_eq!(result.skipped[0].why, PROTECTED);
+        assert!(cache.join("app").join("profile").join("login.db").exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn skips_links_and_items_reached_through_them() {
+        let base = temp_folder("clean-links");
+        let outside = base.join("outside");
+        let cache = base.join("cache");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        fs::write(cache.join("old.tmp"), b"junk").unwrap();
+        let linked_root = base.join("linked-cache");
+        if !junction(&cache.join("link"), &outside) || !junction(&linked_root, &outside) {
+            eprintln!("skipped: could not make a junction");
+            let _ = fs::remove_dir(cache.join("link"));
+            fs::remove_dir_all(&base).unwrap();
+            return;
+        }
+
+        // A junction inside a cache folder.
+        let l = layout(&base, vec![Root::new(cache.clone(), CategoryId::Caches)], vec![]);
+        let result = run(&[item(cache.join("link")), item(cache.join("old.tmp"))], &l);
+        assert_eq!(result.removed, 1);
+        assert_eq!(result.skipped.len(), 1);
+        assert_eq!(result.skipped[0].why, LINKED);
+        assert!(!cache.join("old.tmp").exists());
+
+        // A cache folder that became a junction after the scan.
+        let l = layout(&base, vec![Root::new(linked_root.clone(), CategoryId::Caches)], vec![]);
+        let result = run(&[item(linked_root.join("keep.txt"))], &l);
+        assert_eq!(result.skipped[0].why, LINKED);
+        assert!(outside.join("keep.txt").exists());
+
+        fs::remove_dir(cache.join("link")).unwrap();
+        fs::remove_dir(&linked_root).unwrap();
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn clears_the_bin_with_its_records() {
+        let base = temp_folder("clean-bin");
+        let bin = base.join("bin");
+        fs::create_dir_all(bin.join("$RAB")).unwrap();
+        fs::write(bin.join("$RAB").join("a.txt"), b"data").unwrap();
+        fs::write(bin.join("$IAB"), b"record").unwrap();
+        let l = layout(&base, vec![Root::new(bin.clone(), CategoryId::Trash)], vec![]);
+
+        let items = plan(CategoryId::Trash, &[], &l);
+        assert_eq!(items.len(), 1, "only $R items are planned");
+        let result = clean(CategoryId::Trash, &items, &l, false, |_, _| {});
+        assert!(result.skipped.is_empty());
+        assert!(!bin.join("$RAB").exists());
+        assert!(!bin.join("$IAB").exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
 }

@@ -3,7 +3,7 @@
 //! during a scan and shrinks while something is cleared.
 
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Style};
 
 use spacehound_core::categories::CategoryId;
@@ -102,7 +102,7 @@ impl Meter {
                         if clearing.is_some() && id == clearing && hash(col as u32 + self.frame / 3, row as u32 * 7) > 0.6 {
                             level *= 0.35;
                         }
-                        if scanning && col + 1 == filled && (self.frame / 6) % 2 == 0 {
+                        if scanning && col + 1 == filled && (self.frame / 6).is_multiple_of(2) {
                             Style::default().fg(Color::Rgb(255, 255, 255))
                         } else if k > 0.93 && level >= 1.0 {
                             Style::default().fg(Color::Rgb(235, 235, 235))
@@ -116,16 +116,14 @@ impl Meter {
             }
         }
 
-        spans
-            .into_iter()
-            .filter_map(|(i, s, e)| CategoryId::ALL.get(i).map(|id| (*id, area.x + s, area.x + e)))
-            .collect()
+        spans.into_iter().filter_map(|(i, s, e)| CategoryId::ALL.get(i).map(|id| (*id, area.x + s, area.x + e))).collect()
     }
 }
 
 /// A small run of dots: lit ones in the given color with the odd bright one,
 /// unlit ones for the rest. The same look as the big meter.
-pub fn dots(buf: &mut Buffer, x: u16, y: u16, count: u16, fraction: f64, color: (u8, u8, u8), seed: u32, dim: bool) {
+pub fn dots(buf: &mut Buffer, at: Position, count: u16, fraction: f64, color: (u8, u8, u8), seed: u32, dim: bool) {
+    let Position { x, y } = at;
     let lit = if fraction > 0.0 { ((fraction * count as f64).round() as u16).max(1) } else { 0 };
     for i in 0..count {
         if x + i >= buf.area.right() {

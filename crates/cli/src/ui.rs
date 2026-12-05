@@ -5,7 +5,7 @@ use std::path::Path;
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 
 use spacehound_core::browse::deletes_for_good;
@@ -289,7 +289,13 @@ fn categories(buf: &mut Buffer, ui: &mut Ui, app: &App, area: Rect) {
         let focused = selected && app.pane == Pane::Sidebar;
         let dimmed = app.hover.is_some_and(|h| h != id) && !selected;
         let bytes = app.scan.size(id);
-        let marker = if focused { "›" } else if selected { "·" } else { " " };
+        let marker = if focused {
+            "›"
+        } else if selected {
+            "·"
+        } else {
+            " "
+        };
         put(buf, area.x, y, limit, marker, bold(if selected { rgb(info.color) } else { FAINT }));
         put(buf, area.x + 2, y, limit, "■", style(rgb(info.color)));
         let name_style = if selected {
@@ -301,16 +307,19 @@ fn categories(buf: &mut Buffer, ui: &mut Ui, app: &App, area: Rect) {
         };
         put(buf, area.x + 4, y, limit, info.name, name_style);
         put_right(buf, area.x + 26, y, &gb(bytes), style(if selected { FG } else { MUTED }));
-        meter::dots(buf, area.x + 28, y, 14, bytes as f64 / largest as f64, info.color, i as u32 * 7 + 3, dimmed);
+        meter::dots(buf, Position::new(area.x + 28, y), 14, bytes as f64 / largest as f64, info.color, i as u32 * 7 + 3, dimmed);
         ui.hits.push((Rect::new(area.x, y, area.width, 1), Hit::Category(id)));
     }
     quick_wins(buf, ui, app, area);
 }
 
+/// Draws one line of the quick wins at the given row.
+type DrawLine = Box<dyn Fn(&mut Buffer, &mut Ui, u16)>;
+
 /// At the bottom of the left column: what is safe to clear right now.
 fn quick_wins(buf: &mut Buffer, ui: &mut Ui, app: &App, area: Rect) {
     let limit = area.right();
-    let mut lines: Vec<Box<dyn Fn(&mut Buffer, &mut Ui, u16)>> = Vec::new();
+    let mut lines: Vec<DrawLine> = Vec::new();
     let x = area.x + 2;
 
     if let Some(why) = app.layout.as_ref().and_then(|l| l.look_only.clone()) {
@@ -324,8 +333,10 @@ fn quick_wins(buf: &mut Buffer, ui: &mut Ui, app: &App, area: Rect) {
             put(buf, x, y, limit, "looking for space you can get back…", style(FAINT));
         }));
     } else {
-        let ids: Vec<CategoryId> =
-            [CategoryId::Caches, CategoryId::Trash].into_iter().filter(|id| app.can_clear(*id) || app.action.as_ref().is_some_and(|a| a.id == *id)).collect();
+        let ids: Vec<CategoryId> = [CategoryId::Caches, CategoryId::Trash]
+            .into_iter()
+            .filter(|id| app.can_clear(*id) || app.action.as_ref().is_some_and(|a| a.id == *id))
+            .collect();
         if ids.is_empty() {
             lines.push(Box::new(move |buf, _, y| {
                 put(buf, x, y, limit, "nothing left that is safe to clear", style(FAINT));
@@ -374,7 +385,9 @@ fn quick_wins(buf: &mut Buffer, ui: &mut Ui, app: &App, area: Rect) {
 /// Is a culprit worth printing under its folder without being asked?
 fn telling(item: &Item, culprit: Option<&CulpritState>) -> bool {
     match culprit {
-        Some(CulpritState::Done(c)) => c.chain.last().is_some_and(|last| last.size >= 1_000_000_000 || last.size as f64 >= item.size as f64 * 0.6),
+        Some(CulpritState::Done(c)) => {
+            c.chain.last().is_some_and(|last| last.size >= 1_000_000_000 || last.size as f64 >= item.size as f64 * 0.6)
+        }
         _ => false,
     }
 }
@@ -400,7 +413,8 @@ fn inside(buf: &mut Buffer, ui: &mut Ui, app: &mut App, area: Rect) {
 
     // Breadcrumb, with the size of what is on screen at the right.
     let tier = info.tier.label().to_lowercase();
-    let capacity_text = if app.scan.space.total > 0 { format!("est. {} of capacity", pct(scope, app.scan.space.total)) } else { "estimated".into() };
+    let capacity_text =
+        if app.scan.space.total > 0 { format!("est. {} of capacity", pct(scope, app.scan.space.total)) } else { "estimated".into() };
     let right_len = width(&gb(scope)) + 2 + width(&capacity_text) + 2 + width(&tier);
     let rx = limit.saturating_sub(right_len);
     let mut x = put(buf, rx, y, limit, &gb(scope), bold(FG)) + 2;
@@ -535,7 +549,8 @@ fn inside(buf: &mut Buffer, ui: &mut Ui, app: &mut App, area: Rect) {
             Line::Reason(i) => {
                 let label = app.label(&entries[*i]);
                 let (color, _) = verdict_style(label.verdict);
-                let word = if label.verdict == Verdict::Unused { "probably unused".into() } else { format!("{:?}", label.verdict).to_lowercase() };
+                let word =
+                    if label.verdict == Verdict::Unused { "probably unused".into() } else { format!("{:?}", label.verdict).to_lowercase() };
                 let x = put(buf, area.x + 4, y, limit, &word, bold(color));
                 if !label.reason.is_empty() {
                     put(buf, x, y, limit, &format!(" · {}", label.reason), style(MUTED));
@@ -561,11 +576,7 @@ fn inside(buf: &mut Buffer, ui: &mut Ui, app: &mut App, area: Rect) {
 }
 
 fn app_name(app: &App, path: &Path, level: usize) -> String {
-    if level == 0 && app.selected == CategoryId::Trash {
-        spacehound_core::recycle::display_name(path)
-    } else {
-        name(path)
-    }
+    if level == 0 && app.selected == CategoryId::Trash { spacehound_core::recycle::display_name(path) } else { name(path) }
 }
 
 fn empty_text(app: &App) -> String {
@@ -602,7 +613,20 @@ fn item_line(buf: &mut Buffer, ui: &mut Ui, app: &App, item: &Item, index: usize
     let right_block = 6 + 1 + 8 + 1 + dot_count + 1 + 4 + 1 + 6;
     let block_x = limit.saturating_sub(right_block);
 
-    put(buf, area.x, y, limit, if focused { "›" } else if selected { "·" } else { " " }, bold(if focused { rgb(info.color) } else { FAINT }));
+    put(
+        buf,
+        area.x,
+        y,
+        limit,
+        if focused {
+            "›"
+        } else if selected {
+            "·"
+        } else {
+            " "
+        },
+        bold(if focused { rgb(info.color) } else { FAINT }),
+    );
     if item.dir {
         put(buf, area.x + 2, y, limit, "▸", style(rgb(info.color)));
     }
@@ -616,10 +640,11 @@ fn item_line(buf: &mut Buffer, ui: &mut Ui, app: &App, item: &Item, index: usize
     let name_limit = block_x.saturating_sub(1);
     let shown = app.display_name(&item.path) + if item.dir { "\\" } else { "" };
     let x = put(buf, area.x + 4, y, name_limit, &shown, name_style);
-    if app.stack.is_empty() && app.selected != CategoryId::Trash {
-        if let Some(parent) = item.path.parent() {
-            put(buf, x + 2, y, name_limit, &app.short(parent), style(FAINT));
-        }
+    if app.stack.is_empty()
+        && app.selected != CategoryId::Trash
+        && let Some(parent) = item.path.parent()
+    {
+        put(buf, x + 2, y, name_limit, &app.short(parent), style(FAINT));
     }
 
     let mut x = block_x;
@@ -635,7 +660,15 @@ fn item_line(buf: &mut Buffer, ui: &mut Ui, app: &App, item: &Item, index: usize
             _ => info.color,
         }
     };
-    meter::dots(buf, x, y, dot_count, item.size as f64 / max as f64, color, index as u32 + 3, label.verdict == Verdict::Yours && !selected);
+    meter::dots(
+        buf,
+        Position::new(x, y),
+        dot_count,
+        item.size as f64 / max as f64,
+        color,
+        index as u32 + 3,
+        label.verdict == Verdict::Yours && !selected,
+    );
     x += dot_count + 1;
     put_right(buf, x + 4, y, &pct(item.size, app.scope_size()), style(FAINT));
     x += 5;
@@ -706,6 +739,47 @@ fn actions_line(buf: &mut Buffer, ui: &mut Ui, app: &App, item: &Item, x: u16, y
     }
 }
 
+// ---- bottom line -----------------------------------------------------------------------
+
+fn bottom_line(buf: &mut Buffer, ui: &mut Ui, app: &App, x0: u16, right: u16, y: u16) {
+    let mut keys: Vec<(&'static str, &'static str, Cmd)> = if app.pane == Pane::List {
+        vec![
+            ("↑↓", "move", Cmd::Down),
+            ("→", "open", Cmd::Open),
+            ("←", "back", Cmd::Back),
+            ("g", "culprit", Cmd::Culprit),
+            ("f", "junk only", Cmd::Filter),
+            ("o", "reveal", Cmd::Reveal),
+            ("del", "remove", Cmd::Remove),
+            ("q", "quit", Cmd::Quit),
+        ]
+    } else {
+        vec![("↑↓", "category", Cmd::Down), ("→", "look inside", Cmd::Open), ("f", "junk only", Cmd::Filter), ("c", "clear", Cmd::Clear)]
+    };
+    if app.pane == Pane::Sidebar {
+        if app.drives.len() > 1 {
+            keys.push(("v", "drive", Cmd::NextDrive));
+        }
+        keys.push(("r", "rescan", Cmd::Rescan));
+        keys.push(("q", "quit", Cmd::Quit));
+    }
+    let hints: Vec<Hint> = keys.into_iter().map(|(k, l, c)| Hint { key_color: MUTED, color: FAINT, ..hint(k, l, c) }).collect();
+    let hints_len: u16 = hints.iter().map(|h| h.len() + 3).sum();
+    let note = app.note.clone().unwrap_or_default();
+    let show_hints = note.is_empty() || hints_len + width(&note) + 2 <= right - x0;
+    if show_hints {
+        let mut x = x0;
+        for h in &hints {
+            x = h.draw(buf, ui, x, y, right) + 3;
+        }
+    }
+    if !note.is_empty() {
+        let room = if show_hints { right - x0 - hints_len } else { right - x0 };
+        let text = fit(&note, room);
+        put_right(buf, right, y, &text, style(MUTED));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -768,46 +842,5 @@ mod tests {
 
         let small = render(&mut app, &mut ui, 60, 15);
         assert!(small.contains("make this window bigger"));
-    }
-}
-
-// ---- bottom line -----------------------------------------------------------------------
-
-fn bottom_line(buf: &mut Buffer, ui: &mut Ui, app: &App, x0: u16, right: u16, y: u16) {
-    let mut keys: Vec<(&'static str, &'static str, Cmd)> = if app.pane == Pane::List {
-        vec![
-            ("↑↓", "move", Cmd::Down),
-            ("→", "open", Cmd::Open),
-            ("←", "back", Cmd::Back),
-            ("g", "culprit", Cmd::Culprit),
-            ("f", "junk only", Cmd::Filter),
-            ("o", "reveal", Cmd::Reveal),
-            ("del", "remove", Cmd::Remove),
-            ("q", "quit", Cmd::Quit),
-        ]
-    } else {
-        vec![("↑↓", "category", Cmd::Down), ("→", "look inside", Cmd::Open), ("f", "junk only", Cmd::Filter), ("c", "clear", Cmd::Clear)]
-    };
-    if app.pane == Pane::Sidebar {
-        if app.drives.len() > 1 {
-            keys.push(("v", "drive", Cmd::NextDrive));
-        }
-        keys.push(("r", "rescan", Cmd::Rescan));
-        keys.push(("q", "quit", Cmd::Quit));
-    }
-    let hints: Vec<Hint> = keys.into_iter().map(|(k, l, c)| Hint { key_color: MUTED, color: FAINT, ..hint(k, l, c) }).collect();
-    let hints_len: u16 = hints.iter().map(|h| h.len() + 3).sum();
-    let note = app.note.clone().unwrap_or_default();
-    let show_hints = note.is_empty() || hints_len + width(&note) + 2 <= right - x0;
-    if show_hints {
-        let mut x = x0;
-        for h in &hints {
-            x = h.draw(buf, ui, x, y, right) + 3;
-        }
-    }
-    if !note.is_empty() {
-        let room = if show_hints { right - x0 - hints_len } else { right - x0 };
-        let text = fit(&note, room);
-        put_right(buf, right, y, &text, style(MUTED));
     }
 }

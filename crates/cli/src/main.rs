@@ -34,13 +34,11 @@ Usage: spacehound [options]
 
 /// The value given with --drive, as `--drive x` or `--drive=x`.
 fn drive_arg(args: &[String]) -> Option<String> {
-    args.iter().enumerate().find_map(|(i, a)| {
-        if a == "--drive" {
-            args.get(i + 1).cloned()
-        } else {
-            a.strip_prefix("--drive=").map(str::to_string)
-        }
-    })
+    args.iter().enumerate().find_map(
+        |(i, a)| {
+            if a == "--drive" { args.get(i + 1).cloned() } else { a.strip_prefix("--drive=").map(str::to_string) }
+        },
+    )
 }
 
 fn main() {

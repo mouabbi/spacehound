@@ -93,13 +93,7 @@ pub static CATEGORIES: [Category; 9] = [
         tier: Tier::Review,
         blurb: "Toolchains, SDKs, package stores, containers and tool folders.",
     },
-    Category {
-        id: CategoryId::Photos,
-        name: "Photos",
-        color: (236, 72, 153),
-        tier: Tier::Keep,
-        blurb: "Your pictures and screenshots.",
-    },
+    Category { id: CategoryId::Photos, name: "Photos", color: (236, 72, 153), tier: Tier::Keep, blurb: "Your pictures and screenshots." },
     Category {
         id: CategoryId::Videos,
         name: "Videos",
@@ -114,13 +108,7 @@ pub static CATEGORIES: [Category; 9] = [
         tier: Tier::Review,
         blurb: "Documents, Desktop, Downloads, OneDrive and other folders in your home.",
     },
-    Category {
-        id: CategoryId::Music,
-        name: "Music",
-        color: (234, 179, 8),
-        tier: Tier::Keep,
-        blurb: "Your music and audio projects.",
-    },
+    Category { id: CategoryId::Music, name: "Music", color: (234, 179, 8), tier: Tier::Keep, blurb: "Your music and audio projects." },
     Category {
         id: CategoryId::System,
         name: "System data",

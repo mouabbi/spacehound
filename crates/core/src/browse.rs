@@ -16,7 +16,7 @@ use crate::layout::Layout;
 use crate::paths::{at_or_inside, key};
 use crate::recycle;
 use crate::scan::{Item, dir_size};
-use crate::sys::{file_bytes, is_link};
+use crate::sys::{file_bytes, is_link, is_link_path};
 
 /// Folder sizes measured on the way to a culprit. Opening one of those
 /// folders later reuses them, so diving in is instant.
@@ -73,7 +73,7 @@ impl ListHandle {
     fn update(&self, change: impl FnOnce(&mut Listing)) {
         if let Ok(mut listing) = self.shared.lock() {
             change(&mut listing);
-            listing.items.sort_by(|a, b| b.size.cmp(&a.size));
+            listing.items.sort_by_key(|item| std::cmp::Reverse(item.size));
         }
         self.version.fetch_add(1, Ordering::Release);
     }
@@ -212,17 +212,17 @@ pub fn find_culprit(path: &Path, cancel: &AtomicBool) -> Culprit {
         }
     }
     // A single huge file at the bottom (a video, a disk image) is the real answer.
-    if !stopped_at_whole {
-        if let Some(file) = &current.biggest_file {
-            if file.size as f64 >= current.size as f64 * DOMINANT && file.size > 0 {
-                chain.push(file.clone());
-            }
-        }
+    if !stopped_at_whole
+        && let Some(file) = &current.biggest_file
+        && file.size as f64 >= current.size as f64 * DOMINANT
+        && file.size > 0
+    {
+        chain.push(file.clone());
     }
 
     let mut top: Vec<Item> = tree.kids.iter().map(|k| Item { path: k.path.clone(), size: k.size, dir: true }).collect();
     top.extend(loose_files(path));
-    top.sort_by(|a, b| b.size.cmp(&a.size));
+    top.sort_by_key(|item| std::cmp::Reverse(item.size));
     top.truncate(3);
     Culprit { chain, top }
 }
@@ -272,16 +272,58 @@ pub fn cannot_remove(path: &Path, layout: &Layout) -> Option<String> {
         return Some(capitalize(why) + ".");
     }
     let target = key(path);
-    if layout.is_protected(&target) {
-        return Some("Windows or your account needs this folder.".into());
-    }
     if let Some(why) = layout.managed_by(&target) {
+        return Some(why.into());
+    }
+    if let Some(why) = risky(path, layout) {
         return Some(why.into());
     }
     if !layout.is_known(&target) {
         return Some("Outside the folders spacehound looks at.".into());
     }
+    if layout.through_link(&target) {
+        return Some(LINK_REFUSAL.into());
+    }
     None
+}
+
+const LINK_REFUSAL: &str = "It is reached through a junction or link · spacehound leaves it alone.";
+
+/// Why removing this path could take more than the item itself, or None.
+/// Checked again right before anything is deleted.
+pub fn risky(path: &Path, layout: &Layout) -> Option<&'static str> {
+    let target = key(path);
+    if layout.is_protected(&target) {
+        return Some("Windows or your account needs this folder.");
+    }
+    if layout.holds_needed(&target) {
+        return Some("It holds folders Windows or your account needs.");
+    }
+    if layout.holds_root(&target) {
+        return Some("It holds folders spacehound measures on their own · remove things inside them instead.");
+    }
+    if has_odd_name(path) {
+        return Some("Its name ends in a dot or a space, which Windows reads as another name · spacehound leaves it alone.");
+    }
+    None
+}
+
+/// True when a part of the path ends in a dot or a space. Windows drops those
+/// when it reads a path, so `backup ` would act on `backup`.
+pub fn has_odd_name(path: &Path) -> bool {
+    path.components().any(|part| match part {
+        std::path::Component::Normal(name) => {
+            let name = name.to_string_lossy();
+            name.ends_with('.') || name.ends_with(' ')
+        }
+        _ => false,
+    })
+}
+
+/// True when the item, or any folder above it, is a junction or link: the
+/// path would then lead somewhere other than where the scan found it.
+pub fn via_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|md| is_link(&md)) || path.ancestors().skip(1).any(is_link_path)
 }
 
 fn capitalize(text: &str) -> String {
@@ -295,7 +337,14 @@ pub fn deletes_for_good(category: CategoryId) -> bool {
 }
 
 /// Moves a file or folder to the Recycle Bin, where it can be restored.
-pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
+/// Checks once more, right before moving, that it may be removed.
+pub fn move_to_recycle_bin(path: &Path, layout: &Layout) -> Result<(), String> {
+    if let Some(why) = cannot_remove(path, layout) {
+        return Err(why);
+    }
+    if via_link(path) {
+        return Err("it is reached through a junction or link".into());
+    }
     crate::sys::recycle(path)
 }
 
@@ -321,15 +370,39 @@ pub fn remove_all(path: &Path) -> bool {
     }
 }
 
-/// Deletes for good. Only used for caches and things already in the Recycle Bin.
-pub fn delete_for_good(path: &Path, category: CategoryId) -> Result<(), String> {
+/// Deletes for good. Only for things inside the folders of caches or the
+/// Recycle Bin; anything else is refused. Checks once more, right before
+/// deleting, that nothing else would go with it.
+pub fn delete_for_good(path: &Path, category: CategoryId, layout: &Layout) -> Result<(), String> {
+    if !deletes_for_good(category) || !layout.inside_category(category, path) {
+        return Err("only caches and things in the Recycle Bin are deleted for good".into());
+    }
+    if let Some(why) = cannot_remove(path, layout) {
+        return Err(why);
+    }
+    if via_link(path) {
+        return Err("it is reached through a junction or link".into());
+    }
     let gone = remove_all(path);
     if category == CategoryId::Trash {
-        if let Some(info) = recycle::info_path(path) {
-            let _ = fs::remove_file(info);
-        }
+        drop_record(path, layout);
     }
     if gone { Ok(()) } else { Err("some of it is in use".into()) }
+}
+
+/// Removes the `$I` record of a Recycle Bin item, but only once its `$R`
+/// data is really gone and only for items directly in a Recycle Bin folder.
+/// Also forgets the item's original path, as Windows may reuse its name.
+pub fn drop_record(path: &Path, layout: &Layout) {
+    let gone = matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    if !gone {
+        return;
+    }
+    recycle::forget(path);
+    let record = layout.roots_of(CategoryId::Trash).find_map(|bin| recycle::record_of(path, &bin.path));
+    if let Some(record) = record {
+        let _ = fs::remove_file(record);
+    }
 }
 
 /// Opens Explorer with the item selected.
@@ -377,5 +450,156 @@ mod tests {
         assert_eq!(crate::paths::name(&last.path), "film.mp4");
         assert!(!last.dir);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    use crate::layout::Root;
+    use crate::test_util::{junction, layout, temp_folder};
+
+    #[test]
+    fn refuses_folders_holding_protected_ones() {
+        let base = Path::new("C:\\sh-test");
+        let local = base.join("local");
+        let l = layout(
+            base,
+            vec![
+                Root::new(local.clone(), CategoryId::Apps),
+                Root::new(local.join("Google\\Chrome\\User Data\\Default\\Cache"), CategoryId::Caches),
+            ],
+            vec![local.join("Google\\Chrome\\User Data")],
+        );
+        // Removing Google as one item would take Chrome's profile with it.
+        assert!(cannot_remove(&local.join("Google"), &l).is_some());
+        assert!(cannot_remove(&local.join("Google\\Chrome"), &l).is_some());
+        assert!(cannot_remove(&local.join("Google\\Chrome\\User Data"), &l).is_some());
+        // A folder holding a scan root is refused too.
+        assert!(cannot_remove(&local.join("Google\\Chrome\\User Data\\Default"), &l).is_some());
+        assert!(cannot_remove(&local.join("Slack"), &l).is_none());
+        assert!(cannot_remove(&local.join("Google\\Chrome\\User Data\\Default\\Cache\\f_0001"), &l).is_none());
+    }
+
+    #[test]
+    fn refuses_names_ending_in_a_dot_or_space() {
+        let base = Path::new("C:\\sh-test");
+        let l = layout(base, vec![Root::new(base.join("docs"), CategoryId::Documents)], vec![]);
+        assert!(has_odd_name(Path::new("C:\\docs\\backup ")));
+        assert!(has_odd_name(Path::new("C:\\docs\\backup.")));
+        assert!(has_odd_name(Path::new("C:\\docs\\old.\\a.txt")));
+        assert!(!has_odd_name(Path::new("C:\\docs\\.git")));
+        assert!(!has_odd_name(Path::new("C:\\docs\\a b.txt")));
+        assert!(cannot_remove(&base.join("docs\\backup "), &l).is_some());
+        assert!(cannot_remove(&base.join("docs\\backup."), &l).is_some());
+        assert!(cannot_remove(&base.join("docs\\backup"), &l).is_none());
+        assert!(move_to_recycle_bin(&base.join("docs\\backup "), &l).is_err());
+    }
+
+    #[test]
+    fn says_why_a_folder_holding_a_root_stays() {
+        let base = Path::new("C:\\sh-test");
+        let cargo = base.join(".cargo");
+        let l = layout(
+            base,
+            vec![Root::new(cargo.clone(), CategoryId::Developer), Root::new(cargo.join("registry\\cache"), CategoryId::Caches)],
+            vec![],
+        );
+        let why = cannot_remove(&cargo.join("registry"), &l).unwrap();
+        assert!(why.contains("measures on their own"), "{why}");
+    }
+
+    #[test]
+    fn deletes_for_good_only_inside_caches_and_the_bin() {
+        let base = temp_folder("for-good");
+        let docs = base.join("docs");
+        let cache = base.join("cache");
+        fs::create_dir_all(&docs).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(docs.join("photo.jpg"), b"keep").unwrap();
+        let l = layout(&base, vec![Root::new(docs.clone(), CategoryId::Documents), Root::new(cache.clone(), CategoryId::Caches)], vec![]);
+        assert!(delete_for_good(&docs.join("photo.jpg"), CategoryId::Caches, &l).is_err());
+        assert!(delete_for_good(&docs.join("photo.jpg"), CategoryId::Documents, &l).is_err());
+        assert!(docs.join("photo.jpg").exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn refuses_up_front_below_a_linked_folder() {
+        let base = temp_folder("linked-root");
+        let real = base.join("real");
+        fs::create_dir_all(real.join("cache")).unwrap();
+        fs::write(real.join("cache").join("old.tmp"), b"junk").unwrap();
+        let link = base.join("link");
+        if !junction(&link, &real) {
+            eprintln!("skipped: could not make a junction");
+            fs::remove_dir_all(&base).unwrap();
+            return;
+        }
+        let l = layout(&base, vec![Root::new(link.join("cache"), CategoryId::Caches)], vec![]);
+        let why = cannot_remove(&link.join("cache").join("old.tmp"), &l).unwrap();
+        assert!(why.contains("junction"), "{why}");
+        assert!(real.join("cache").join("old.tmp").exists());
+        fs::remove_dir(&link).unwrap();
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn deletes_i_records_only_beside_gone_r_items() {
+        let base = temp_folder("pairs");
+        let bin = base.join("bin");
+        fs::create_dir_all(bin.join("$RAB")).unwrap();
+        fs::write(bin.join("$IAB"), b"record").unwrap();
+        // A deleted folder that held files named like bin entries.
+        fs::write(bin.join("$RAB").join("$RXY"), b"data").unwrap();
+        fs::write(bin.join("$RAB").join("$IXY"), b"your file").unwrap();
+        let l = layout(&base, vec![Root::new(bin.clone(), CategoryId::Trash)], vec![]);
+
+        delete_for_good(&bin.join("$RAB").join("$RXY"), CategoryId::Trash, &l).unwrap();
+        assert!(bin.join("$RAB").join("$IXY").exists(), "not a record: its parent is not the bin");
+
+        delete_for_good(&bin.join("$RAB"), CategoryId::Trash, &l).unwrap();
+        assert!(!bin.join("$RAB").exists());
+        assert!(!bin.join("$IAB").exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn keeps_the_record_while_the_item_is_in_use() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let base = temp_folder("in-use");
+        let bin = base.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("$RCD.txt"), b"data").unwrap();
+        fs::write(bin.join("$ICD.txt"), b"record").unwrap();
+        let l = layout(&base, vec![Root::new(bin.clone(), CategoryId::Trash)], vec![]);
+        // Opened without sharing: nobody may delete it while this is held.
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(bin.join("$RCD.txt")).unwrap();
+        assert!(delete_for_good(&bin.join("$RCD.txt"), CategoryId::Trash, &l).is_err());
+        assert!(bin.join("$ICD.txt").exists());
+        drop(held);
+        delete_for_good(&bin.join("$RCD.txt"), CategoryId::Trash, &l).unwrap();
+        assert!(!bin.join("$ICD.txt").exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn will_not_delete_through_a_junction() {
+        let base = temp_folder("via-link");
+        let outside = base.join("outside");
+        let cache = base.join("cache");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        if !junction(&cache.join("link"), &outside) {
+            eprintln!("skipped: could not make a junction");
+            fs::remove_dir_all(&base).unwrap();
+            return;
+        }
+        let l = layout(&base, vec![Root::new(cache.clone(), CategoryId::Caches)], vec![]);
+        assert!(via_link(&cache.join("link")));
+        assert!(via_link(&cache.join("link").join("keep.txt")));
+        assert!(!via_link(&cache));
+        assert!(delete_for_good(&cache.join("link").join("keep.txt"), CategoryId::Caches, &l).is_err());
+        assert!(outside.join("keep.txt").exists());
+        fs::remove_dir(cache.join("link")).unwrap();
+        fs::remove_dir_all(&base).unwrap();
     }
 }

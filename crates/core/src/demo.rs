@@ -24,10 +24,7 @@ pub fn demo_space(drive: &Drive) -> Space {
 
 pub fn demo_layout(drive: &Drive) -> Layout {
     let home = PathBuf::from(HOME);
-    let roots = vec![
-        Root { path: home.clone(), category: Documents, hidden: Some(Developer) },
-        Root::new(drive.root.clone(), Documents),
-    ];
+    let roots = vec![Root { path: home.clone(), category: Documents, hidden: Some(Developer) }, Root::new(drive.root.clone(), Documents)];
     Layout::new(LayoutParts { drive: drive.clone(), home, roots, look_only: None, skip: vec![], protected: vec![], managed: vec![] })
 }
 
@@ -153,7 +150,9 @@ fn pool(category: CategoryId) -> &'static [&'static str] {
         Caches => &["Cache_Data", "index-v5", "content-v2", "tmp", "blobs", "data_1"],
         Trash => &["exports", "renders", "build", "old", "backup.zip", "recording.mp4"],
         System => &["WinSxS", "System32", "Installer", "SoftwareDistribution", "Logs"],
-        Documents => &["node_modules", "renders", ".next", "target", "Screen Recording 2025-01-12 101500.mp4", "data", "Archive.zip", "notes.md"],
+        Documents => {
+            &["node_modules", "renders", ".next", "target", "Screen Recording 2025-01-12 101500.mp4", "data", "Archive.zip", "notes.md"]
+        }
     }
 }
 
@@ -181,7 +180,7 @@ pub fn demo_children(category: CategoryId, path: &Path, size: u64, depth: usize)
             dir: depth < 7 && !n.contains('.') || n.starts_with('.') || *n == "node_modules",
         })
         .collect();
-    items.sort_by(|a, b| b.size.cmp(&a.size));
+    items.sort_by_key(|item| std::cmp::Reverse(item.size));
     items
 }
 

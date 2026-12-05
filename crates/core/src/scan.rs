@@ -81,7 +81,7 @@ impl ScanSnapshot {
 
     pub fn sort(&mut self) {
         for list in &mut self.items {
-            list.sort_by(|a, b| b.size.cmp(&a.size));
+            list.sort_by_key(|item| std::cmp::Reverse(item.size));
         }
     }
 }

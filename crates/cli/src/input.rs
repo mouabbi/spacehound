@@ -82,11 +82,7 @@ fn list(app: &mut App, cmd: Cmd) {
         Cmd::Culprit => app.go_to_culprit(),
         Cmd::Reveal => app.reveal(),
         Cmd::Remove => app.remove_item(),
-        Cmd::Clear => {
-            if app.stack.is_empty() && app.can_clear(app.selected) {
-                app.press(app.selected);
-            }
-        }
+        Cmd::Clear if app.stack.is_empty() && app.can_clear(app.selected) => app.press(app.selected),
         _ => {}
     }
 }

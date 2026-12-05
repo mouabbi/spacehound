@@ -125,7 +125,11 @@ pub fn to_text(scan: &ScanSnapshot, layout: &Layout, drive_count: usize) -> Stri
     lines.push(format!("{} {}", d.name, d.detail()).trim().to_string());
     lines.push(format!("{} of {} used, {} available", gb(scan.space.used), capacity(scan.space.total), gb(scan.space.available)));
     if scan.space.total > 0 && scan.measured > scan.space.used {
-        lines.push(format!("{} measured across files and folders ({} above drive usage)", gb(scan.measured), size(scan.measured - scan.space.used)));
+        lines.push(format!(
+            "{} measured across files and folders ({} above drive usage)",
+            gb(scan.measured),
+            size(scan.measured - scan.space.used)
+        ));
     }
     if let Some(why) = &layout.look_only {
         lines.push(why.clone());

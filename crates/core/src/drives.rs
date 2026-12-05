@@ -88,11 +88,7 @@ pub struct Space {
 
 /// The letter of the drive Windows runs from.
 pub fn system_letter() -> char {
-    std::env::var("SystemDrive")
-        .ok()
-        .and_then(|d| d.chars().next())
-        .map(|c| c.to_ascii_uppercase())
-        .unwrap_or('C')
+    std::env::var("SystemDrive").ok().and_then(|d| d.chars().next()).map(|c| c.to_ascii_uppercase()).unwrap_or('C')
 }
 
 /// Internal and removable drives that are ready, the system drive first.
@@ -131,10 +127,10 @@ pub fn pick_drive<'a>(wanted: Option<&str>, drives: &'a [Drive]) -> Option<&'a D
     }
     let lower = wanted.to_lowercase();
     let first = lower.chars().next()?;
-    if lower.len() == 1 || lower.as_bytes().get(1) == Some(&b':') {
-        if let Some(drive) = drives.iter().find(|d| d.letter.to_ascii_lowercase() == first) {
-            return Some(drive);
-        }
+    if (lower.len() == 1 || lower.as_bytes().get(1) == Some(&b':'))
+        && let Some(drive) = drives.iter().find(|d| d.letter.to_ascii_lowercase() == first)
+    {
+        return Some(drive);
     }
     drives.iter().find(|d| !d.label.is_empty() && d.label.to_lowercase() == lower)
 }

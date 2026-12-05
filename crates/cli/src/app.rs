@@ -65,11 +65,22 @@ pub enum CulpritState {
     Done(Culprit),
 }
 
+/// Where a removed item ended up.
+enum Landed {
+    /// Deleted for good. In a dry run or the demo, nothing happened.
+    Gone,
+    /// In this account's Recycle Bin, at this path.
+    InBin(PathBuf),
+    /// Moved, but this account's Recycle Bin folder is unknown: it may be
+    /// there, or Windows may have deleted it for good.
+    Unsure,
+}
+
 enum Job {
-    Removed { item: Item, category: CategoryId, for_good: bool, result: Result<Option<PathBuf>, String>, space: Option<Space> },
+    Removed { item: Item, category: CategoryId, for_good: bool, result: Result<Landed, String>, space: Option<Space> },
     Planned { id: CategoryId, items: Vec<Item> },
     CleanProgress { path: PathBuf, freed: u64 },
-    CleanDone { id: CategoryId, skipped: usize, left: Option<u64>, space: Option<Space> },
+    CleanDone { id: CategoryId, skipped: Vec<&'static str>, left: Option<u64>, space: Option<Space> },
     Culprit { path: PathBuf, culprit: Culprit },
 }
 
@@ -189,11 +200,7 @@ impl App {
 
     /// The name to show for an item: its original name in the Recycle Bin.
     pub fn display_name(&self, path: &Path) -> String {
-        if self.selected == CategoryId::Trash && self.stack.is_empty() {
-            recycle::display_name(path)
-        } else {
-            name(path)
-        }
+        if self.selected == CategoryId::Trash && self.stack.is_empty() { recycle::display_name(path) } else { name(path) }
     }
 
     // ---- background work ------------------------------------------------------
@@ -258,12 +265,16 @@ impl App {
                 }
             }
             Job::Removed { item, category, for_good, result, space } => match result {
-                Ok(trashed) => self.removed(item, category, for_good, trashed, space),
+                Ok(landed) => self.removed(item, category, for_good, landed, space),
                 Err(error) => {
                     self.removing = None;
                     let short: String = error.lines().next().unwrap_or("").chars().take(120).collect();
                     let name = self.display_name(&item.path);
-                    self.note = Some(if short.is_empty() { format!("Could not remove {name}.") } else { format!("Could not remove {name}: {short}") });
+                    self.note = Some(if short.is_empty() {
+                        format!("Could not remove {name}.")
+                    } else {
+                        format!("Could not remove {name}: {short}")
+                    });
                 }
             },
             Job::Planned { id, items } => self.clean_queue_ready(id, items),
@@ -304,10 +315,8 @@ impl App {
         let mut wanted: Vec<Item> = entries.get(self.row).cloned().into_iter().collect();
         wanted.extend(entries.iter().filter(|i| i.dir).take(4).cloned());
         let mut seen = std::collections::HashSet::new();
-        self.culprit_queue = wanted
-            .into_iter()
-            .filter(|i| i.dir && !self.culprits.contains_key(&i.path) && seen.insert(i.path.clone()))
-            .collect();
+        self.culprit_queue =
+            wanted.into_iter().filter(|i| i.dir && !self.culprits.contains_key(&i.path) && seen.insert(i.path.clone())).collect();
         self.next_culprit();
     }
 
@@ -390,10 +399,10 @@ impl App {
             Some(index) => index,
             None if self.first_load => {
                 let asked = drives::pick_drive(self.opts.drive.as_deref(), &self.drives).map(|d| d.id.clone());
-                if asked.is_none() {
-                    if let Some(wanted) = &self.opts.drive {
-                        self.note = Some(format!("No drive matches {wanted}."));
-                    }
+                if asked.is_none()
+                    && let Some(wanted) = &self.opts.drive
+                {
+                    self.note = Some(format!("No drive matches {wanted}."));
                 }
                 asked.and_then(|id| self.drives.iter().position(|d| d.id == id)).unwrap_or(0)
             }
@@ -729,31 +738,41 @@ impl App {
         let category = self.selected;
         let for_good = browse::deletes_for_good(category);
         let pretend = self.pretend();
-        let drive = self.layout.as_ref().map(|l| l.drive.clone());
-        let bin = self.layout.as_ref().and_then(|l| l.roots_of(CategoryId::Trash).next().map(|r| r.path.clone()));
+        let Some(layout) = self.layout.clone() else { return };
         self.removing = Some(item.path.clone());
         self.note = None;
         let tx = self.jobs_tx.clone();
         std::thread::spawn(move || {
             let (result, space) = if pretend {
                 std::thread::sleep(Duration::from_millis(450));
-                (Ok(None), None)
+                (Ok(Landed::Gone), None)
             } else {
                 let result = if for_good {
-                    browse::delete_for_good(&item.path, category).map(|_| None)
+                    browse::delete_for_good(&item.path, category, &layout).map(|_| Landed::Gone)
                 } else {
-                    browse::move_to_recycle_bin(&item.path).map(|_| find_in_bin(&item.path, bin.as_deref()))
+                    browse::move_to_recycle_bin(&item.path, &layout).map(|_| {
+                        // The first thing moved on a drive creates its bin folder, so look again.
+                        let bin = layout.roots_of(CategoryId::Trash).next().map(|r| r.path.clone());
+                        match bin.or_else(|| recycle::bin_folder(&layout.drive.root)) {
+                            Some(bin) => find_in_bin(&item.path, &bin).map_or(Landed::Gone, Landed::InBin),
+                            None => Landed::Unsure,
+                        }
+                    })
                 };
-                (result, drive.map(|d| drives::disk_space(&d)))
+                (result, Some(drives::disk_space(&layout.drive)))
             };
             let _ = tx.send(Job::Removed { item, category, for_good, result, space });
         });
     }
 
     /// Takes a removed item out of every list that holds it, and shrinks the folders above it.
-    fn removed(&mut self, item: Item, category: CategoryId, for_good: bool, trashed: Option<PathBuf>, space: Option<Space>) {
+    fn removed(&mut self, item: Item, category: CategoryId, for_good: bool, landed: Landed, space: Option<Space>) {
         self.removing = None;
         let name = self.display_name(&item.path);
+        // Moved, but not found in this account's Recycle Bin afterwards:
+        // Windows deleted it for good (too big for the bin).
+        let lost = !for_good && !self.pretend() && matches!(landed, Landed::Gone);
+        let unsure = matches!(landed, Landed::Unsure);
         if self.opts.dry_run && !self.opts.demo {
             let verb = if for_good { "delete" } else { "move to the Recycle Bin" };
             self.note = Some(format!("Dry run: would {verb} {name} ({}).", size(item.size)));
@@ -782,17 +801,25 @@ impl App {
             level.size = level.size.saturating_sub(item.size);
         }
 
-        if for_good {
-            self.scan.measured = self.scan.measured.saturating_sub(taken);
-            self.freed += item.size;
-        } else {
+        // Where the item is in the Recycle Bin now; the demo makes one up.
+        let in_bin = match landed {
+            Landed::InBin(path) => Some(path),
+            Landed::Gone if !for_good && !lost => Some(PathBuf::from("$Recycle.Bin").join(paths_name(&item.path))),
+            _ => None,
+        };
+        if let Some(path) = in_bin {
             // Still on disk, in the Recycle Bin now.
             let trash = CategoryId::Trash.index();
             self.scan.sizes[trash] += item.size;
             self.scan.measured = self.scan.measured.saturating_sub(taken) + item.size;
-            let path = trashed.unwrap_or_else(|| PathBuf::from("$Recycle.Bin").join(paths_name(&item.path)));
             self.scan.items[trash].push(Item { path, size: item.size, dir: item.dir });
-            self.scan.items[trash].sort_by(|a, b| b.size.cmp(&a.size));
+            self.scan.items[trash].sort_by_key(|item| std::cmp::Reverse(item.size));
+        } else {
+            self.scan.measured = self.scan.measured.saturating_sub(taken);
+            // Where it went is unknown: the drive's free space tells the rest.
+            if !unsure {
+                self.freed += item.size;
+            }
         }
 
         if self.opts.demo && for_good {
@@ -812,6 +839,19 @@ impl App {
             self.children.retain(|c| c.path != item.path);
         }
         self.clamp_row();
+        if lost {
+            self.note = Some(format!("Deleted {name} ({}): Windows did not keep it in the Recycle Bin.", size(item.size)));
+            self.touch();
+            return;
+        }
+        if unsure {
+            self.note = Some(format!(
+                "Removed {name} ({}): it went to the Recycle Bin, or Windows deleted it for good if it was too big for it.",
+                size(item.size)
+            ));
+            self.touch();
+            return;
+        }
         let prefix = if self.pretend() {
             format!("Demo, nothing changed. Would have {}", if for_good { "deleted" } else { "moved to the Recycle Bin" })
         } else if for_good {
@@ -879,7 +919,7 @@ impl App {
         let demo = self.opts.demo;
         let dry_run = self.opts.dry_run;
         std::thread::spawn(move || {
-            let mut skipped = 0;
+            let mut skipped = Vec::new();
             if demo {
                 for item in &items {
                     std::thread::sleep(Duration::from_millis(70));
@@ -890,14 +930,11 @@ impl App {
                 let result = clean::clean(id, &items, &layout, dry_run, |path, freed| {
                     let _ = progress_tx.send(Job::CleanProgress { path: path.to_path_buf(), freed });
                 });
-                skipped = result.skipped.len();
+                skipped = result.skipped.iter().map(|s| s.why).collect();
             }
             // Replace the running estimate with what is actually on disk now.
-            let (left, space) = if demo || dry_run {
-                (None, None)
-            } else {
-                (Some(scan::measure(id, &layout)), Some(drives::disk_space(&layout.drive)))
-            };
+            let (left, space) =
+                if demo || dry_run { (None, None) } else { (Some(scan::measure(id, &layout)), Some(drives::disk_space(&layout.drive))) };
             let _ = tx.send(Job::CleanDone { id, skipped, left, space });
         });
     }
@@ -918,7 +955,7 @@ impl App {
         }
     }
 
-    fn clean_done(&mut self, id: CategoryId, skipped: usize, left: Option<u64>, space: Option<Space>) {
+    fn clean_done(&mut self, id: CategoryId, skipped: Vec<&'static str>, left: Option<u64>, space: Option<Space>) {
         let Some(action) = self.action.take() else { return };
         self.clean_queue = None;
         let dry_run = self.opts.dry_run && !self.opts.demo;
@@ -943,8 +980,13 @@ impl App {
         }
         let outcome = if dry_run { "would be cleared" } else { "cleared (estimated)" };
         let mut note = format!("{}: {} {outcome}.", id.name(), size(freed));
-        if skipped > 0 {
-            note += &format!(" {skipped} {} in use or protected and left alone.", if skipped == 1 { "item was" } else { "items were" });
+        if !skipped.is_empty() {
+            let count = skipped.len();
+            let mut whys = skipped;
+            whys.sort_unstable();
+            whys.dedup();
+            let items = if count == 1 { "item was" } else { "items were" };
+            note += &format!(" {count} {items} left alone ({}).", whys.join(", "));
         }
         if let Some(drive) = self.drives.get(self.drive) {
             self.scans.insert(drive.id.clone(), self.scan.clone());
@@ -965,14 +1007,27 @@ fn paths_name(path: &Path) -> String {
 }
 
 /// After moving something to the Recycle Bin, finds the `$R` item it became,
-/// so it can be listed (and removed for good) right away.
-fn find_in_bin(original: &Path, bin: Option<&Path>) -> Option<PathBuf> {
-    let bin = bin?;
+/// so it can be listed (and removed for good) right away. When several came
+/// from the same place, the newest is the one just moved.
+fn find_in_bin(original: &Path, bin: &Path) -> Option<PathBuf> {
     let target = key(original);
     std::fs::read_dir(bin)
         .ok()?
         .flatten()
         .map(|e| e.path())
         .filter(|p| name(p).starts_with("$R"))
-        .find(|p| recycle::original_path(p).is_some_and(|o| key(&o) == target))
+        // Read afresh: Windows may have reused the name of an item deleted earlier.
+        .filter(|p| recycle::read_original_path(p).is_some_and(|o| key(&o) == target))
+        .max_by_key(|p| deleted_at(p))
+}
+
+/// When an item went into the Recycle Bin, as a FILETIME: from its `$I`
+/// record, else from the item's own modification time.
+fn deleted_at(item: &Path) -> i64 {
+    recycle::deleted_at(item).unwrap_or_else(|| {
+        let modified = std::fs::symlink_metadata(item).and_then(|md| md.modified()).ok();
+        let since_1970 = modified.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).unwrap_or_default();
+        // FILETIME counts 100-nanosecond steps from 1601.
+        (since_1970.as_secs() as i64 + 11_644_473_600) * 10_000_000 + i64::from(since_1970.subsec_nanos() / 100)
+    })
 }

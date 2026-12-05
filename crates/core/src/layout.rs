@@ -8,6 +8,13 @@ use crate::categories::CategoryId::{self, *};
 use crate::drives::Drive;
 use crate::paths::{at_or_inside, inside, key};
 use crate::recycle;
+use crate::sys::is_link_path;
+
+/// Folders at the top of any drive that installers and the Store own. The
+/// first two hold installed programs, the rest Store apps.
+pub const DRIVE_MANAGED: [&str; 5] = ["Program Files", "Program Files (x86)", "WindowsApps", "ModifiableWindowsApps", "WpSystem"];
+const PROGRAM: &str = "Installed program · uninstall it in Settings › Apps.";
+const STORE: &str = "Store apps · Windows manages them; move or uninstall them in Settings › Apps.";
 
 #[derive(Clone, Debug)]
 pub struct Root {
@@ -76,7 +83,11 @@ pub struct Layout {
     trash_keys: Vec<String>,
     skip_keys: Vec<String>,
     protected: HashSet<String>,
+    /// Protected folders Windows or this account needs, roots or not.
+    needed_keys: Vec<String>,
     managed: Vec<(String, &'static str)>,
+    /// Roots with a junction or link somewhere above them.
+    linked_keys: Vec<String>,
 }
 
 pub struct LayoutParts {
@@ -96,16 +107,18 @@ impl Layout {
         roots.retain(|r| seen.insert(key(&r.path)));
         let root_keys: HashSet<String> = roots.iter().map(|r| key(&r.path)).collect();
         let drive_key = key(&drive.root);
-        let mut protected: HashSet<String> = protected.iter().map(|p| key(p)).collect();
+        let mut needed: Vec<String> = protected.iter().map(|p| key(p)).collect();
+        needed.extend([drive_key.clone(), key(&home)]);
+        let mut protected: HashSet<String> = needed.iter().cloned().collect();
         protected.extend(root_keys.iter().cloned());
-        protected.insert(drive_key.clone());
-        protected.insert(key(&home));
         Layout {
+            needed_keys: needed,
             users_key: key(&drive.root.join("Users")),
             home_key: key(&home),
             trash_keys: roots.iter().filter(|r| r.category == Trash).map(|r| key(&r.path)).collect(),
             skip_keys: skip.iter().map(|p| key(p)).collect(),
             managed: managed.iter().map(|(p, why)| (key(p), *why)).collect(),
+            linked_keys: roots.iter().filter(|r| r.path.ancestors().skip(1).any(is_link_path)).map(|r| key(&r.path)).collect(),
             protected,
             root_keys,
             drive_key,
@@ -144,13 +157,28 @@ impl Layout {
         }
         if parent == self.drive_key {
             match lower.as_str() {
-                "$recycle.bin" | "system volume information" | "recovery" | "$winreagent" | "$sysreset" | "config.msi"
-                | "documents and settings" | "msocache" | "onedrivetemp" => return None,
+                "$recycle.bin"
+                | "system volume information"
+                | "recovery"
+                | "$winreagent"
+                | "$sysreset"
+                | "config.msi"
+                | "documents and settings"
+                | "msocache"
+                | "onedrivetemp" => return None,
                 "windows" if self.drive.is_system() => return None,
                 "pagefile.sys" | "hiberfil.sys" | "swapfile.sys" | "dumpstack.log" | "dumpstack.log.tmp" | "windows.old"
                 | "$windows.~bt" | "$windows.~ws" | "$getcurrent" => return Some(System),
-                "program files" | "program files (x86)" | "steamlibrary" | "steam" | "games" | "epic games" | "xboxgames"
-                | "gog games" | "riot games" => return Some(Apps),
+                "windowsapps" | "modifiablewindowsapps" | "wpsystem" => return Some(System),
+                "program files"
+                | "program files (x86)"
+                | "steamlibrary"
+                | "steam"
+                | "games"
+                | "epic games"
+                | "xboxgames"
+                | "gog games"
+                | "riot games" => return Some(Apps),
                 _ => {}
             }
         }
@@ -164,10 +192,10 @@ impl Layout {
         if parent == self.home_key && lower.starts_with("ntuser") {
             return Some(System);
         }
-        if let Some(hidden) = hidden {
-            if name.starts_with('.') {
-                return Some(hidden);
-            }
+        if let Some(hidden) = hidden
+            && name.starts_with('.')
+        {
+            return Some(hidden);
         }
         Some(inherited)
     }
@@ -177,9 +205,26 @@ impl Layout {
         self.protected.contains(path_key)
     }
 
-    /// Why everything inside a folder must be left to the tool that owns it.
+    /// True when a protected folder, a root or a managed folder lies somewhere
+    /// inside this one: removing it would take that folder too.
+    pub fn holds_protected(&self, path_key: &str) -> bool {
+        self.holds_root(path_key) || self.holds_needed(path_key)
+    }
+
+    /// True when a folder Windows, this account or an installer needs lies
+    /// somewhere inside this one. Plain scan roots do not count.
+    pub fn holds_needed(&self, path_key: &str) -> bool {
+        self.needed_keys.iter().any(|p| inside(p, path_key)) || self.managed.iter().any(|(dir, _)| inside(dir, path_key))
+    }
+
+    /// True for a path inside a root that has a junction or link above it.
+    pub fn through_link(&self, path_key: &str) -> bool {
+        self.linked_keys.iter().any(|r| at_or_inside(path_key, r))
+    }
+
+    /// Why a folder, and everything inside it, must be left to the tool that owns it.
     pub fn managed_by(&self, path_key: &str) -> Option<&'static str> {
-        self.managed.iter().find(|(dir, _)| inside(path_key, dir)).map(|(_, why)| *why)
+        self.managed.iter().find(|(dir, _)| at_or_inside(path_key, dir)).map(|(_, why)| *why)
     }
 
     /// True for a path inside one of the folders the scan looks at.
@@ -295,7 +340,6 @@ pub fn layout_for(drive: &Drive) -> Layout {
             h(".gnupg"),
         ]);
 
-        const PROGRAM: &str = "Installed program · uninstall it in Settings › Apps.";
         managed.extend([
             (drive.root.join("Windows"), "Windows manages this."),
             (env.program_files.clone(), PROGRAM),
@@ -312,10 +356,15 @@ pub fn layout_for(drive: &Drive) -> Layout {
         roots.push(Root::new(drive.root.clone(), Documents));
     }
 
+    // On every drive: installed programs and Store apps belong to their installer.
+    for (i, folder) in DRIVE_MANAGED.iter().enumerate() {
+        managed.push((drive.root.join(folder), if i < 2 { PROGRAM } else { STORE }));
+    }
+
     if let Some(bin) = recycle::bin_folder(&drive.root) {
         roots.push(Root::new(bin, Trash));
     }
-    roots.retain(|r| r.path.exists());
+    keep_real_roots(&mut roots);
 
     let look_only = if drive.read_only {
         Some("read-only drive · nothing on it can be removed".to_string())
@@ -326,6 +375,12 @@ pub fn layout_for(drive: &Drive) -> Layout {
     };
 
     Layout::new(LayoutParts { drive: drive.clone(), home, roots, look_only, skip, protected, managed })
+}
+
+/// Keeps roots that exist and are real folders. A root that is a junction or
+/// link points somewhere else: measuring or clearing it would act on that place.
+fn keep_real_roots(roots: &mut Vec<Root>) {
+    roots.retain(|r| r.path.exists() && !is_link_path(&r.path));
 }
 
 #[cfg(test)]
@@ -371,7 +426,93 @@ mod tests {
         assert!(l.is_protected("c:\\users\\mo\\downloads"));
         assert!(!l.is_protected("c:\\users\\mo\\downloads\\setup.exe"));
         assert_eq!(l.managed_by("c:\\program files\\app"), Some("program"));
-        assert_eq!(l.managed_by("c:\\program files"), None);
+        assert_eq!(l.managed_by("c:\\program files"), Some("program"));
+        assert_eq!(l.managed_by("c:\\program files (x86)"), None);
         assert!(l.inside_category(Trash, Path::new("C:\\$Recycle.Bin\\S-1-5-21-1\\$RABC")));
+    }
+
+    #[test]
+    fn guards_folders_that_hold_protected_ones() {
+        let drive = Drive::new('C', "Windows", "NTFS", DriveKind::System);
+        let home = PathBuf::from("C:\\Users\\mo");
+        let local = home.join("AppData\\Local");
+        let l = Layout::new(LayoutParts {
+            roots: vec![Root::new(local.clone(), Apps), Root::new(local.join("Google\\Chrome\\User Data\\Default\\Cache"), Caches)],
+            drive,
+            home,
+            look_only: None,
+            skip: vec![],
+            protected: vec![local.join("Google\\Chrome\\User Data")],
+            managed: vec![(PathBuf::from("C:\\Users\\mo\\scoop\\apps"), "scoop")],
+        });
+        assert!(l.holds_protected("c:\\users\\mo\\appdata\\local\\google"));
+        assert!(l.holds_protected("c:\\users\\mo\\appdata\\local\\google\\chrome"));
+        assert!(l.holds_protected("c:\\users\\mo\\appdata\\local\\google\\chrome\\user data\\default"));
+        assert!(l.holds_protected("c:\\users\\mo\\scoop"));
+        assert!(!l.holds_protected("c:\\users\\mo\\appdata\\local\\slack"));
+        assert!(!l.holds_protected("c:\\users\\mo\\appdata\\local\\google\\chrome\\user data\\default\\cache\\x"));
+        // Holding only a cache root is not holding something Windows needs.
+        assert!(l.holds_needed("c:\\users\\mo\\appdata\\local\\google"));
+        assert!(!l.holds_needed("c:\\users\\mo\\appdata\\local\\google\\chrome\\user data\\default"));
+        assert!(l.holds_needed("c:\\users"), "home counts although it is a root");
+    }
+
+    #[test]
+    fn knows_roots_below_a_link() {
+        let base = crate::test_util::temp_folder("linked-above");
+        let real = base.join("real");
+        std::fs::create_dir_all(real.join("cache")).unwrap();
+        let link = base.join("link");
+        if !crate::test_util::junction(&link, &real) {
+            eprintln!("skipped: could not make a junction");
+            std::fs::remove_dir_all(&base).unwrap();
+            return;
+        }
+        let roots = vec![Root::new(link.join("cache"), Caches), Root::new(real.join("cache"), Caches)];
+        let l = crate::test_util::layout(&base, roots, vec![]);
+        assert!(l.through_link(&key(&link.join("cache"))));
+        assert!(l.through_link(&key(&link.join("cache\\old.tmp"))));
+        assert!(!l.through_link(&key(&real.join("cache\\old.tmp"))));
+        std::fs::remove_dir(&link).unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn program_and_store_folders_are_managed_on_every_drive() {
+        // Only reads: a drive letter that is almost never in use.
+        let l = layout_for(&Drive::new('Q', "Data", "NTFS", DriveKind::Data));
+        assert_eq!(l.managed_by("q:\\program files"), Some(PROGRAM));
+        assert_eq!(l.managed_by("q:\\program files (x86)\\game"), Some(PROGRAM));
+        assert_eq!(l.managed_by("q:\\windowsapps"), Some(STORE));
+        assert_eq!(l.managed_by("q:\\modifiablewindowsapps\\app"), Some(STORE));
+        assert_eq!(l.managed_by("q:\\wpsystem\\s-1-5-21"), Some(STORE));
+        assert_eq!(l.managed_by("q:\\games"), None);
+        assert!(l.holds_protected("q:\\"));
+    }
+
+    #[test]
+    fn places_store_folders_in_system() {
+        let l = layout();
+        assert_eq!(l.place("c:\\", "WindowsApps", Documents, None), Some(System));
+        assert_eq!(l.place("c:\\", "WpSystem", Documents, None), Some(System));
+    }
+
+    #[test]
+    fn drops_roots_that_are_links() {
+        let base = std::env::temp_dir().join(format!("spacehound-linkroot-{}", std::process::id()));
+        let real = base.join("real");
+        let link = base.join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        if !crate::test_util::junction(&link, &real) {
+            eprintln!("skipped: could not make a junction");
+            std::fs::remove_dir_all(&base).unwrap();
+            return;
+        }
+        let mut roots = vec![Root::new(real.clone(), Caches), Root::new(link.clone(), Caches), Root::new(base.join("missing"), Caches)];
+        keep_real_roots(&mut roots);
+        let kept: Vec<PathBuf> = roots.into_iter().map(|r| r.path).collect();
+        assert_eq!(kept, vec![real]);
+        std::fs::remove_dir(&link).unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

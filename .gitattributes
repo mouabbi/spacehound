@@ -1,0 +1,8 @@
+# Store text with LF line endings and check it out with LF everywhere,
+# so cargo fmt gives the same result on every machine.
+* text=auto eol=lf
+
+*.png binary
+*.ico binary
+*.icns binary
+*.jpg binary
