@@ -119,7 +119,11 @@ pub struct App {
     pub usage: HashMap<PathBuf, Usage>,
     pub culprits: HashMap<PathBuf, CulpritState>,
     pub junk_only: bool,
+    /// True while the list of keys is open over the view.
+    pub help: bool,
     pub quit: bool,
+    /// When the scan on screen started, for the time it has taken so far.
+    pub scan_started: Instant,
     /// First line of the detail list on screen.
     pub scroll: usize,
 
@@ -164,7 +168,9 @@ impl App {
             usage: HashMap::new(),
             culprits: HashMap::new(),
             junk_only: false,
+            help: false,
             quit: false,
+            scan_started: Instant::now(),
             scroll: 0,
             scans: HashMap::new(),
             scan_handle: None,
@@ -188,6 +194,18 @@ impl App {
     /// True when nothing is deleted for real.
     pub fn pretend(&self) -> bool {
         self.opts.demo || self.opts.dry_run
+    }
+
+    /// Added to what a key would delete when nothing is deleted for real:
+    /// the same words as usual, so the dry run shows what a real run does.
+    pub fn marker(&self) -> &'static str {
+        if self.opts.demo {
+            " (demo)"
+        } else if self.opts.dry_run {
+            " (dry run)"
+        } else {
+            ""
+        }
     }
 
     pub fn home(&self) -> PathBuf {
@@ -425,6 +443,9 @@ impl App {
         } else {
             Some(scan::start_scan(&layout))
         };
+        if handle.is_some() {
+            self.scan_started = Instant::now();
+        }
         self.layout = Some(layout);
         self.scan_version = 0;
         self.scan_handle = handle;

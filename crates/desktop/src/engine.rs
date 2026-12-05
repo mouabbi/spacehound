@@ -108,10 +108,24 @@ struct Pending {
 pub struct Confirmation {
     pub token: u64,
     pub title: String,
+    /// What goes, one per line, so the path is not lost inside a sentence.
+    pub targets: Vec<Target>,
+    /// What happens to it, said below the targets.
     pub body: String,
+    /// In the demo or a dry run, the line that says nothing really goes.
+    pub notice: Option<String>,
     pub button: String,
     /// True when the answer deletes for good rather than moving to the Recycle Bin.
     pub for_good: bool,
+}
+
+/// One thing a confirmation is about: a path, or a whole category.
+#[derive(Clone, Debug, Serialize)]
+pub struct Target {
+    pub text: String,
+    pub size: String,
+    /// The text is a path, shown in monospace.
+    pub path: bool,
 }
 
 /// One line about the last action.
@@ -146,6 +160,8 @@ pub struct Engine {
     scans: HashMap<String, ScanSnapshot>,
     scan_handle: Option<ScanHandle>,
     scan_version: u64,
+    /// When the scan on screen started, for the time it has taken so far.
+    scan_started: Instant,
     selected: CategoryId,
     /// Folders opened below the category, outermost first.
     stack: Vec<Level>,
@@ -199,6 +215,7 @@ impl Engine {
             scans: HashMap::new(),
             scan_handle: None,
             scan_version: 0,
+            scan_started: Instant::now(),
             selected: CategoryId::Apps,
             stack: Vec::new(),
             children: Vec::new(),
@@ -462,6 +479,9 @@ impl Engine {
         } else {
             Some(scan::start_scan(&layout))
         };
+        if handle.is_some() {
+            self.scan_started = Instant::now();
+        }
         self.layout = Some(layout);
         self.scan_version = 0;
         self.scan_handle = handle;
@@ -716,14 +736,27 @@ impl Engine {
         token
     }
 
-    /// The sentence a confirmation starts with when nothing will really go.
-    fn pretend_line(&self) -> &'static str {
-        if self.demo {
-            "This is the demo: nothing on this PC is touched. "
+    /// The line a confirmation adds when nothing will really go.
+    fn notice(&self) -> Option<String> {
+        let line = if self.demo {
+            "This is the demo: nothing on this PC is touched."
         } else if self.dry_run {
-            "Dry run is on: nothing is deleted, spacehound only shows what would happen. "
+            "Dry run is on: nothing is deleted, spacehound only shows what would happen."
         } else {
-            ""
+            return None;
+        };
+        Some(line.into())
+    }
+
+    /// A button's label, marked when pressing it only pretends:
+    /// "Delete for good (dry run)".
+    fn marked(&self, label: &str) -> String {
+        if self.demo {
+            format!("{label} (demo)")
+        } else if self.dry_run {
+            format!("{label} (dry run)")
+        } else {
+            label.to_string()
         }
     }
 
@@ -739,27 +772,23 @@ impl Engine {
         let category = self.selected;
         let for_good = browse::deletes_for_good(category);
         let name = self.display_name(&item.path);
-        let amount = size(item.size);
-        let place = self.short(&item.path);
-        let (title, what, button) = if for_good {
+        let target = Target { text: self.short(&item.path), size: size(item.size), path: true };
+        let (title, body, button) = if for_good {
             (
                 format!("Delete {name} for good?"),
-                format!("{place} ({amount}) is deleted for good. It does not go to the Recycle Bin and cannot be restored."),
+                "It is deleted for good. It does not go to the Recycle Bin and cannot be restored.",
                 "Delete for good",
             )
         } else {
             (
                 format!("Move {name} to the Recycle Bin?"),
-                format!(
-                    "{place} ({amount}) goes to the Recycle Bin. You can restore it from there; the space comes back once the Recycle Bin is emptied."
-                ),
+                "It goes to the Recycle Bin. You can restore it from there; the space comes back once the Recycle Bin is emptied.",
                 "Move to Recycle Bin",
             )
         };
-        let body = format!("{}{what}", self.pretend_line());
-        let button = if self.pretend() { "Pretend".to_string() } else { button.to_string() };
+        let (notice, button) = (self.notice(), self.marked(button));
         let token = self.hand_out(Ask::Remove { item, category });
-        Ok(Confirmation { token, title, body, button, for_good })
+        Ok(Confirmation { token, title, targets: vec![target], body: body.into(), notice, button, for_good })
     }
 
     /// Checks the categories can be cleared and hands out a confirmation for them.
@@ -783,16 +812,13 @@ impl Engine {
             return self.refuse("Only caches and the Recycle Bin are cleared as a whole.");
         }
         let total: u64 = wanted.iter().map(|id| self.scan.size(*id)).sum();
-        let parts: Vec<String> = wanted.iter().map(|id| format!("{} ({})", what_it_clears(*id), gb(self.scan.size(*id)))).collect();
+        let targets =
+            wanted.iter().map(|id| Target { text: capitalize(what_it_clears(*id)), size: gb(self.scan.size(*id)), path: false }).collect();
         let title = format!("Delete {} for good?", gb(total));
-        let body = format!(
-            "{}This deletes {} for good. Apps rebuild caches when they need them, and things in the Recycle Bin were already deleted. Nothing goes to the Recycle Bin and it cannot be undone. Things in use are left alone.",
-            self.pretend_line(),
-            parts.join(" and ")
-        );
-        let button = if self.pretend() { "Pretend" } else { "Delete for good" }.to_string();
+        let body = "This is deleted for good. Apps rebuild caches when they need them, and things in the Recycle Bin were already deleted. Nothing goes to the Recycle Bin and it cannot be undone. Things in use are left alone.";
+        let (notice, button) = (self.notice(), self.marked("Delete for good"));
         let token = self.hand_out(Ask::Clear(wanted));
-        Ok(Confirmation { token, title, body, button, for_good: true })
+        Ok(Confirmation { token, title, targets, body: body.into(), notice, button, for_good: true })
     }
 
     /// Carries out a confirmation handed out earlier, after checking everything again.
@@ -1178,7 +1204,7 @@ mod tests {
         let path = first_path(&engine);
         let ask = engine.ask_remove(&path).unwrap();
         assert!(!ask.for_good);
-        assert!(ask.body.contains("demo"), "{}", ask.body);
+        assert!(ask.notice.as_deref().is_some_and(|n| n.contains("demo")), "{:?}", ask.notice);
         assert!(engine.confirm(ask.token + 1).is_err(), "a wrong token is refused");
         assert!(engine.confirm(ask.token).is_err(), "a refused answer uses the confirmation up");
         assert!(engine.removing.is_none());
@@ -1221,6 +1247,79 @@ mod tests {
         engine.set_dry_run(true).unwrap();
         engine.set_dry_run(false).unwrap();
         assert!(!engine.dry_run && !engine.view().dry_run_forced);
+    }
+
+    #[test]
+    fn confirmations_list_what_goes_apart_from_the_sentence() {
+        let mut engine = demo();
+        engine.select(CategoryId::Documents);
+        let item = engine.entries()[0].clone();
+        let ask = engine.ask_remove(&item.path.to_string_lossy()).unwrap();
+        assert_eq!(ask.targets.len(), 1);
+        assert!(ask.targets[0].path);
+        assert_eq!(ask.targets[0].text, engine.short(&item.path));
+        assert_eq!(ask.targets[0].size, size(item.size));
+        assert!(!ask.body.contains(&ask.targets[0].text), "the path is not repeated in the sentence");
+        assert_eq!(ask.button, "Move to Recycle Bin (demo)");
+
+        let ask = engine.ask_clear(&[CategoryId::Caches, CategoryId::Trash]).unwrap();
+        let texts: Vec<&str> = ask.targets.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(texts, ["All caches", "Everything in the Recycle Bin"]);
+        assert!(ask.targets.iter().all(|t| !t.path && t.size.ends_with("GB")));
+        assert_eq!(ask.button, "Delete for good (demo)");
+        assert!(!ask.button.contains("Pretend"));
+    }
+
+    #[test]
+    fn says_how_much_of_the_disk_and_what_the_tier_means() {
+        let mut engine = demo();
+        engine.select(CategoryId::Documents);
+        let detail = engine.view().detail;
+        assert!(detail.share.starts_with("about ") && detail.share.ends_with("% of the disk"), "{}", detail.share);
+        assert!(detail.tier_about.contains("look before you remove"), "{}", detail.tier_about);
+    }
+
+    #[test]
+    fn an_open_item_says_its_date_once() {
+        let mut engine = demo();
+        engine.select(CategoryId::Documents);
+        engine.tick();
+        let items = engine.view().detail.items;
+        assert!(items.iter().any(|i| i.used.is_some()), "the demo dates its items");
+        for item in items {
+            assert!(!item.reason.contains(" ago") && !item.reason.contains(" in "), "{} · {:?}", item.reason, item.used);
+        }
+    }
+
+    #[test]
+    fn a_dry_run_says_so_across_the_top() {
+        let mut engine = demo();
+        engine.set_dry_run(true).unwrap();
+        assert!(engine.view().dry_run_text.is_none(), "the demo has its own note");
+        engine.demo = false;
+        let text = engine.view().dry_run_text.unwrap();
+        assert!(text.starts_with("Dry run · nothing is deleted or moved.") && text.contains("sidebar"), "{text}");
+        engine.dry_run_forced = true;
+        assert!(engine.view().dry_run_text.unwrap().contains("restarted without --dry-run"));
+        engine.dry_run_forced = false;
+        engine.set_dry_run(false).unwrap();
+        assert!(engine.view().dry_run_text.is_none());
+    }
+
+    #[test]
+    fn scan_progress_counts_from_when_the_scan_started() {
+        let mut engine = Engine::new(Options { demo: true, dry_run: false });
+        engine.tick();
+        let view = engine.view();
+        assert!(view.scanning);
+        assert!(view.progress.starts_with("Measuring · ") && view.progress.ends_with('s'), "{}", view.progress);
+        let first = engine.scan_started;
+        std::thread::sleep(Duration::from_millis(5));
+        engine.rescan().unwrap();
+        assert!(engine.scan_started > first, "a rescan starts the clock again");
+        // Once measured, there is no clock.
+        wait(&mut engine, |e| e.scan.phase == Phase::Done);
+        assert!(engine.view().progress.is_empty());
     }
 
     /// Puts items with these names first in Documents and returns the paths as the window gets them.
@@ -1294,13 +1393,16 @@ mod tests {
         assert!(engine.ask_remove(&base.join("keep.txt").to_string_lossy()).is_err());
 
         let ask = engine.ask_remove(&old).unwrap();
-        assert!(ask.for_good && ask.body.contains("Dry run"), "{}", ask.body);
+        assert!(ask.for_good && ask.notice.as_deref().is_some_and(|n| n.contains("Dry run")), "{:?}", ask.notice);
+        assert_eq!(ask.button, "Delete for good (dry run)");
         engine.confirm(ask.token).unwrap();
         wait(&mut engine, |e| e.removing.is_none());
         assert!(base.join("cache").join("old.tmp").exists(), "a dry run deletes nothing");
 
         engine.set_dry_run(false).unwrap();
         let ask = engine.ask_remove(&old).unwrap();
+        assert_eq!(ask.button, "Delete for good");
+        assert!(ask.notice.is_none());
         engine.confirm(ask.token).unwrap();
         wait(&mut engine, |e| e.removing.is_none());
         assert!(!base.join("cache").join("old.tmp").exists());

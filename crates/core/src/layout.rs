@@ -85,6 +85,8 @@ pub struct Layout {
     protected: HashSet<String>,
     /// Protected folders Windows or this account needs, roots or not.
     needed_keys: Vec<String>,
+    /// Protected folders whose contents are off-limits too. See [`Layout::seal`].
+    sealed_keys: Vec<String>,
     managed: Vec<(String, &'static str)>,
     /// Roots with a junction or link somewhere above them.
     linked_keys: Vec<String>,
@@ -113,6 +115,7 @@ impl Layout {
         protected.extend(root_keys.iter().cloned());
         Layout {
             needed_keys: needed,
+            sealed_keys: Vec::new(),
             users_key: key(&drive.root.join("Users")),
             home_key: key(&home),
             trash_keys: roots.iter().filter(|r| r.category == Trash).map(|r| key(&r.path)).collect(),
@@ -200,6 +203,30 @@ impl Layout {
         Some(inherited)
     }
 
+    /// Marks folders whose contents are off-limits too, not only the folder
+    /// itself: one file in ~\.ssh is a private key, one file in a browser
+    /// profile is its saved passwords. Sealed folders are also protected.
+    /// Plain protection (Users, AppData) covers only the folder: leftover app
+    /// folders inside AppData\Local and Roaming are what people come to clear.
+    pub fn seal(mut self, folders: Vec<PathBuf>) -> Layout {
+        for folder in folders {
+            let folder = key(&folder);
+            self.protected.insert(folder.clone());
+            self.needed_keys.push(folder.clone());
+            self.sealed_keys.push(folder);
+        }
+        self
+    }
+
+    /// True for a path strictly inside a sealed folder. A scan root that lies
+    /// strictly inside that folder (a browser's Cache) keeps its contents
+    /// clearable: those roots are there to be cleared.
+    pub fn is_sealed_in(&self, path_key: &str) -> bool {
+        self.sealed_keys.iter().any(|sealed| {
+            inside(path_key, sealed) && !self.root_keys.iter().any(|root| inside(root, sealed) && at_or_inside(path_key, root))
+        })
+    }
+
     /// Folders whose removal would break Windows or this account, whatever is inside.
     pub fn is_protected(&self, path_key: &str) -> bool {
         self.protected.contains(path_key)
@@ -245,11 +272,29 @@ impl Layout {
 
 /// How to measure a drive.
 pub fn layout_for(drive: &Drive) -> Layout {
-    let env = Env::current();
+    let (mut parts, sealed) = parts_for(drive, &Env::current());
+    if let Some(bin) = recycle::bin_folder(&drive.root) {
+        parts.roots.push(Root::new(bin, Trash));
+    }
+    keep_real_roots(&mut parts.roots);
+    parts.look_only = if drive.read_only {
+        Some("read-only drive · nothing on it can be removed".to_string())
+    } else if !drive.is_system() && drive.root.join("Windows\\System32").exists() {
+        Some("another windows install · clean it up from that windows".to_string())
+    } else {
+        None
+    };
+    Layout::new(parts).seal(sealed)
+}
+
+/// The folders to measure and guard on a drive, before checking which of
+/// them exist, and the folders to seal.
+pub(crate) fn parts_for(drive: &Drive, env: &Env) -> (LayoutParts, Vec<PathBuf>) {
     let home = env.home.clone();
     let mut roots = Vec::new();
     let mut skip = Vec::new();
     let mut protected = Vec::new();
+    let mut sealed = Vec::new();
     let mut managed: Vec<(PathBuf, &'static str)> = Vec::new();
 
     if drive.is_system() {
@@ -324,20 +369,36 @@ pub fn layout_for(drive: &Drive) -> Layout {
             l("Microsoft\\WindowsApps"),
         ]);
 
-        protected.extend([
-            drive.root.join("Users"),
-            h("AppData"),
+        // Only the folder itself is guarded: what is inside Users and AppData
+        // stays removable after a confirm, as leftovers of uninstalled apps in
+        // AppData\Local and Roaming are worth clearing. Packages and
+        // ProgramData\Microsoft are also managed, which covers their contents.
+        // Local\Mozilla holds only caches Firefox rebuilds (its profile names
+        // are random, so no cache root can reach them); its passwords and
+        // cookies are in Roaming\Mozilla, which is sealed below.
+        protected.extend([drive.root.join("Users"), h("AppData"), l("Packages"), env.program_data.join("Microsoft"), l("Mozilla")]);
+
+        // The folder and everything inside it: keys, browser profiles (saved
+        // passwords, cookies) and the settings and credentials Windows keeps
+        // for this account. The cache roots above that lie inside them stay clearable.
+        sealed.extend([
             l("Microsoft"),
             a("Microsoft"),
-            l("Packages"),
-            env.program_data.join("Microsoft"),
             l("Google\\Chrome\\User Data"),
+            l("Google\\Chrome Beta\\User Data"),
+            l("Google\\Chrome SxS\\User Data"),
             l("Microsoft\\Edge\\User Data"),
             l("BraveSoftware\\Brave-Browser\\User Data"),
+            l("Chromium\\User Data"),
+            l("Vivaldi\\User Data"),
+            // Opera keeps its profiles (Opera Stable, Opera GX Stable) in
+            // Roaming; Local\Opera Software holds only its caches.
+            a("Opera Software"),
             a("Mozilla"),
-            l("Mozilla"),
             h(".ssh"),
             h(".gnupg"),
+            // Native GnuPG (Gpg4win, winget GnuPG) keeps its keys here; ~\.gnupg is Git for Windows' gpg.
+            a("gnupg"),
         ]);
 
         managed.extend([
@@ -361,20 +422,7 @@ pub fn layout_for(drive: &Drive) -> Layout {
         managed.push((drive.root.join(folder), if i < 2 { PROGRAM } else { STORE }));
     }
 
-    if let Some(bin) = recycle::bin_folder(&drive.root) {
-        roots.push(Root::new(bin, Trash));
-    }
-    keep_real_roots(&mut roots);
-
-    let look_only = if drive.read_only {
-        Some("read-only drive · nothing on it can be removed".to_string())
-    } else if !drive.is_system() && drive.root.join("Windows\\System32").exists() {
-        Some("another windows install · clean it up from that windows".to_string())
-    } else {
-        None
-    };
-
-    Layout::new(LayoutParts { drive: drive.clone(), home, roots, look_only, skip, protected, managed })
+    (LayoutParts { drive: drive.clone(), home, roots, look_only: None, skip, protected, managed }, sealed)
 }
 
 /// Keeps roots that exist and are real folders. A root that is a junction or
@@ -455,6 +503,76 @@ mod tests {
         assert!(l.holds_needed("c:\\users\\mo\\appdata\\local\\google"));
         assert!(!l.holds_needed("c:\\users\\mo\\appdata\\local\\google\\chrome\\user data\\default"));
         assert!(l.holds_needed("c:\\users"), "home counts although it is a root");
+    }
+
+    #[test]
+    fn sealed_folders_keep_their_contents_but_not_their_cache_roots() {
+        let l = layout().seal(vec![PathBuf::from("C:\\Users\\mo\\.ssh"), PathBuf::from("C:\\Users\\mo\\profile")]);
+        assert!(l.is_sealed_in("c:\\users\\mo\\.ssh\\id_ed25519"));
+        assert!(l.is_sealed_in("c:\\users\\mo\\.ssh\\old\\id_rsa"));
+        assert!(!l.is_sealed_in("c:\\users\\mo\\.ssh"), "the folder itself is protected, not sealed in");
+        assert!(l.is_protected("c:\\users\\mo\\.ssh"));
+        assert!(l.holds_needed("c:\\users\\mo"));
+        assert!(!l.is_sealed_in("c:\\users\\mo\\.ssh-backup\\id_rsa"));
+        assert!(!l.is_sealed_in("c:\\users\\mo\\.sshx"));
+        assert!(!l.is_sealed_in("c:\\users\\mo\\downloads\\id_rsa"));
+
+        // A root strictly inside a sealed folder opens it up, but only below that root.
+        let l = Layout::new(LayoutParts {
+            roots: vec![Root::new(PathBuf::from("C:\\Users\\mo\\profile\\Cache"), Caches)],
+            drive: Drive::new('C', "Windows", "NTFS", DriveKind::System),
+            home: PathBuf::from("C:\\Users\\mo"),
+            look_only: None,
+            skip: vec![],
+            protected: vec![],
+            managed: vec![],
+        })
+        .seal(vec![PathBuf::from("C:\\Users\\mo\\profile")]);
+        assert!(!l.is_sealed_in("c:\\users\\mo\\profile\\cache\\f_0001"));
+        assert!(!l.is_sealed_in("c:\\users\\mo\\profile\\cache"));
+        assert!(l.is_sealed_in("c:\\users\\mo\\profile\\cookies"));
+        assert!(l.is_sealed_in("c:\\users\\mo\\profile\\cache2\\x"), "a look-alike of the root stays sealed");
+    }
+
+    #[test]
+    fn no_root_on_the_system_drive_is_sealed_inside() {
+        let l = crate::test_util::system_layout();
+        for root in &l.roots {
+            let inside_root = key(&root.path.join("f_0001"));
+            assert!(!l.is_sealed_in(&inside_root), "{} would be unclearable", root.path.display());
+        }
+        // What the sealed folders keep outside those roots stays sealed.
+        for path in [
+            "c:\\users\\mo\\.ssh\\id_ed25519",
+            "c:\\users\\mo\\.gnupg\\private-keys-v1.d\\a.key",
+            "c:\\users\\mo\\appdata\\roaming\\gnupg\\private-keys-v1.d\\a.key",
+            "c:\\users\\mo\\appdata\\local\\google\\chrome\\user data\\default\\login data",
+            "c:\\users\\mo\\appdata\\local\\google\\chrome beta\\user data\\default\\login data",
+            "c:\\users\\mo\\appdata\\local\\microsoft\\edge\\user data\\local state",
+            "c:\\users\\mo\\appdata\\local\\bravesoftware\\brave-browser\\user data\\default\\cookies",
+            "c:\\users\\mo\\appdata\\local\\chromium\\user data\\default\\cookies",
+            "c:\\users\\mo\\appdata\\local\\vivaldi\\user data\\default\\login data",
+            "c:\\users\\mo\\appdata\\roaming\\opera software\\opera stable\\login data",
+            "c:\\users\\mo\\appdata\\roaming\\mozilla\\firefox\\profiles\\x.default\\logins.json",
+            "c:\\users\\mo\\appdata\\local\\microsoft\\credentials\\abc",
+            "c:\\users\\mo\\appdata\\roaming\\microsoft\\protect\\s-1-5-21\\key",
+        ] {
+            assert!(l.is_sealed_in(path), "{path}");
+        }
+        // The sealed folders themselves cannot be removed either.
+        assert!(l.is_protected("c:\\users\\mo\\appdata\\roaming\\gnupg"));
+        assert!(l.is_protected("c:\\users\\mo\\appdata\\local\\vivaldi\\user data"));
+        assert!(l.is_protected("c:\\users\\mo\\appdata\\roaming\\opera software"));
+        // Leftovers of uninstalled apps are not.
+        assert!(!l.is_sealed_in("c:\\users\\mo\\appdata\\local\\oldapp"));
+        assert!(!l.is_sealed_in("c:\\users\\mo\\appdata\\roaming\\oldapp\\settings.json"));
+        assert!(!l.is_sealed_in("c:\\users\\mo\\appdata\\local\\google\\chrome\\application"));
+        // Local\Mozilla holds only caches Firefox rebuilds: the folder is
+        // guarded, but what is inside it can be cleared.
+        assert!(!l.is_sealed_in("c:\\users\\mo\\appdata\\local\\mozilla\\firefox\\profiles\\x.default\\cache2"));
+        assert!(l.is_protected("c:\\users\\mo\\appdata\\local\\mozilla"));
+        assert!(!l.is_protected("c:\\users\\mo\\appdata\\local\\mozilla\\firefox\\profiles\\x.default\\cache2"));
+        assert!(!l.is_sealed_in("c:\\users\\mo\\appdata\\local\\opera software\\opera stable\\cache"));
     }
 
     #[test]

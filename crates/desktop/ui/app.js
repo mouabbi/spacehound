@@ -19,6 +19,8 @@ let hover = null;        // category under the mouse in the usage bar
 let hiddenNote = "";     // note the user closed
 let localError = "";     // error that never reached the Rust side
 let pendingToken = null; // confirmation on screen
+let wantFocus = null;    // data-key of the element to keep focused across redraws
+let listId = "";         // which list the item list shows, to scroll a new one to the top
 
 const $ = (id) => document.getElementById(id);
 
@@ -27,6 +29,12 @@ function el(tag, cls, text) {
   const node = document.createElement(tag);
   if (cls) node.className = cls;
   if (text !== undefined && text !== null) node.textContent = text;
+  return node;
+}
+
+/** Names a control so the focus can find it again after a redraw. */
+function keyed(node, key) {
+  node.dataset.key = key;
   return node;
 }
 
@@ -115,6 +123,57 @@ function render() {
   renderBar();
   renderCategories();
   renderDetail();
+  restoreFocus();
+}
+
+// ---- focus across redraws --------------------------------------------------------
+// The page is redrawn whenever the Rust side's view changes, several times a
+// second while scanning. Redrawing replaces the controls, so the one that had
+// the focus is put back by its key; without this, the arrow keys and Tab would
+// start over from the top after every poll.
+
+document.addEventListener("focusin", (event) => {
+  // The dialog is outside the app; focus comes back from it to where it was.
+  if (!$("app").contains(event.target)) return;
+  wantFocus = (event.target.dataset && event.target.dataset.key) || null;
+});
+// Focus left a control that is still on the page: the user moved on, so a
+// redraw must not pull it back. A control a redraw removed is no longer on the
+// page, and the window losing the focus to another app keeps it too.
+document.addEventListener("focusout", (event) => {
+  const from = event.target;
+  if (event.relatedTarget || !$("app").contains(from)) return;
+  setTimeout(() => {
+    if (from.isConnected && document.hasFocus() && document.activeElement === document.body && wantFocus === from.dataset.key) {
+      wantFocus = null;
+    }
+  }, 0);
+});
+
+function byKey(key) {
+  for (const node of document.querySelectorAll("[data-key]")) {
+    if (node.dataset.key === key) return node;
+  }
+  return null;
+}
+
+function restoreFocus() {
+  if (!wantFocus || !$("dialog").hidden) return;
+  const active = document.activeElement;
+  if (active && active !== document.body && active.isConnected) return;
+  const node = byKey(wantFocus);
+  if (node) {
+    node.focus({ preventScroll: true });
+    return;
+  }
+  // The item is gone (removed, or a folder was opened): stay in the list, on the open item.
+  if (wantFocus.startsWith("item")) {
+    const open = $("detail-list").querySelector(".card.open");
+    if (open) {
+      open.focus({ preventScroll: true });
+      open.scrollIntoView({ block: "nearest" });
+    }
+  }
 }
 
 function meterColor(share) {
@@ -128,6 +187,7 @@ function renderSidebar() {
   list.replaceChildren();
   for (const drive of view.drives) {
     const item = button("drive" + (drive.current ? " current" : ""), null, () => call("open_drive", { id: drive.id }));
+    keyed(item, "drive:" + drive.id);
     item.disabled = !!view.busy && !drive.current;
     if (drive.current) item.setAttribute("aria-current", "true");
     const top = el("span", "drive-top");
@@ -144,7 +204,9 @@ function renderSidebar() {
   const toggle = $("dry-run");
   toggle.checked = view.dry_run;
   toggle.disabled = !!view.busy || view.dry_run_forced;
-  toggle.parentElement.title = view.dry_run_forced ? "Started with --dry-run: stays on until spacehound is restarted without it" : "";
+  const label = $("dry-run-toggle");
+  label.classList.toggle("on", view.dry_run);
+  label.title = view.dry_run_forced ? "Started with --dry-run: stays on until spacehound is restarted without it" : "";
   $("rescan").disabled = !!view.busy;
   $("rescan-label").textContent = view.drive ? "Rescan " + view.drive : "Rescan";
   $("version").textContent = "spacehound " + view.version;
@@ -163,7 +225,7 @@ function renderHeader() {
     safe.className = "safe-box";
     const words = el("span");
     words.append(el("span", "safe-size", view.safe.total), el("span", "safe-word", " safe to clear"));
-    const go = button("btn-green", view.safe.label, () => askClear(view.safe.ids));
+    const go = keyed(button("btn-green", view.safe.label, () => askClear(view.safe.ids)), "safe");
     go.disabled = !view.can_act;
     safe.append(words, go);
   } else if (view.safe_text) {
@@ -178,16 +240,21 @@ function banner(kind, text, path, closable) {
   grow.appendChild(el("span", null, text));
   if (path) grow.appendChild(el("span", "path", path));
   box.appendChild(grow);
-  if (closable) box.appendChild(button("close", "×", closable));
+  if (closable) {
+    const close = keyed(button("close", "×", closable), "close:" + kind);
+    close.setAttribute("aria-label", "Close");
+    box.appendChild(close);
+  }
   return box;
 }
 
 function renderBanners() {
   const box = $("banners");
   box.replaceChildren();
+  if (view.dry_run_text) box.appendChild(banner("dry", view.dry_run_text, null));
   if (view.look_only) box.appendChild(banner("warn", "Look only: " + view.look_only, null));
   if (view.busy) box.appendChild(banner("work", view.busy, view.busy_path));
-  else if (view.scanning) box.appendChild(banner("work", "Measuring · " + view.progress, view.current));
+  else if (view.scanning) box.appendChild(banner("work", view.progress, view.current));
   if (localError) {
     box.appendChild(banner("error", localError, null, () => { localError = ""; render(); }));
   } else if (view.note && view.note.text !== hiddenNote) {
@@ -204,6 +271,7 @@ function renderBar() {
   for (const cat of view.categories) {
     if (cat.share < 0.0005) continue;
     const seg = button("seg" + (cat.selected ? " selected" : ""), null, () => call("select", { category: cat.id }));
+    keyed(seg, "seg:" + cat.id);
     seg.style.width = (cat.share * 100).toFixed(2) + "%";
     seg.style.background = cat.color;
     seg.title = cat.name + " " + cat.size;
@@ -228,6 +296,7 @@ function renderCategories() {
   for (const cat of view.categories) {
     if (cat.id === "caches") box.appendChild(el("div", "divider"));
     const row = button("cat" + (cat.selected ? " selected" : ""), null, () => call("select", { category: cat.id }));
+    keyed(row, "cat:" + cat.id);
     if (cat.selected) row.setAttribute("aria-current", "true");
     const swatch = el("span", "swatch");
     swatch.style.background = cat.color;
@@ -240,19 +309,19 @@ function renderCategories() {
 
 function renderDetail() {
   const d = view.detail;
-  const box = $("detail");
+  $("detail").setAttribute("aria-label", d.name);
+  const box = $("detail-head");
   box.replaceChildren();
-  box.setAttribute("aria-label", d.name);
 
   // Breadcrumb, title and filter.
   const head = el("div", "detail-head");
   const left = el("div");
   if (d.crumbs.length > 0) {
     const crumbs = el("div", "crumbs");
-    crumbs.appendChild(button("link", d.name, () => call("crumb", { level: null })));
+    crumbs.appendChild(keyed(button("link", d.name, () => call("crumb", { level: null })), "crumb:top"));
     d.crumbs.forEach((name, i) => {
       crumbs.appendChild(el("span", null, "›"));
-      if (i + 1 < d.crumbs.length) crumbs.appendChild(button("link", name, () => call("crumb", { level: i })));
+      if (i + 1 < d.crumbs.length) crumbs.appendChild(keyed(button("link", name, () => call("crumb", { level: i })), "crumb:" + i));
       else crumbs.appendChild(el("span", null, name));
     });
     left.appendChild(crumbs);
@@ -262,20 +331,24 @@ function renderDetail() {
   if (d.junk) rest += " · " + d.junk + " junk";
   if (d.unused) rest += " · " + d.unused + " probably unused";
   title.appendChild(el("span", "rest", rest));
-  if (!d.crumbs.length) title.appendChild(el("span", "tier " + d.tier_kind, d.tier));
+  if (!d.crumbs.length) {
+    const tier = el("span", "tier " + d.tier_kind, d.tier);
+    tier.title = d.tier_about;
+    title.appendChild(tier);
+  }
   left.appendChild(title);
 
   const actions = el("div", "head-actions");
   if (d.clear && !view.look_only) {
-    const clear = button("btn danger", d.clear, () => askClear([d.category]));
+    const clear = keyed(button("btn danger", d.clear, () => askClear([d.category])), "clear");
     clear.disabled = !view.can_act;
     actions.appendChild(clear);
   }
   const filter = el("div", "filter");
   filter.setAttribute("role", "group");
   filter.setAttribute("aria-label", "Filter");
-  const all = button(d.junk_only ? "" : "on", "All", () => call("filter", { junk: false }));
-  const junk = button(d.junk_only ? "on" : "", "Junk & unused", () => call("filter", { junk: true }));
+  const all = keyed(button(d.junk_only ? "" : "on", "All", () => call("filter", { junk: false })), "filter:all");
+  const junk = keyed(button(d.junk_only ? "on" : "", "Junk & unused", () => call("filter", { junk: true })), "filter:junk");
   all.setAttribute("aria-pressed", String(!d.junk_only));
   junk.setAttribute("aria-pressed", String(d.junk_only));
   filter.append(all, junk);
@@ -283,32 +356,38 @@ function renderDetail() {
   head.append(left, actions);
   box.append(head, el("div", "about", d.about + " · " + d.share));
 
-  // The list.
   const count = el("div", "count");
   count.append(el("span", null, d.count), el("span", null, "last used"));
   box.appendChild(count);
+
+  // The list, in its own scrolling box. A different list starts at the top.
+  const list = $("detail-list");
+  const id = JSON.stringify([view.drive, d.category, d.junk_only, d.crumbs]);
+  if (id !== listId) {
+    listId = id;
+    list.scrollTop = 0;
+  }
   if (d.empty) {
-    box.appendChild(el("div", "empty", d.empty));
+    list.replaceChildren(el("div", "empty", d.empty));
     return;
   }
-  const list = el("div", "items");
-  for (const item of d.items) list.appendChild(card(item, item.path === d.focus, d.color));
-  if (d.more) list.appendChild(el("div", "more", d.more));
-  box.appendChild(list);
+  const items = el("div", "items");
+  for (const item of d.items) items.appendChild(card(item, item.path === d.focus, d.color));
+  if (d.more) items.appendChild(el("div", "more", d.more));
+  list.replaceChildren(items);
 }
 
 function card(item, open, color) {
   const box = el("div", "card" + (open ? " open" : "") + (item.removing ? " gone" : ""));
-  if (!open) {
-    box.tabIndex = 0;
-    box.addEventListener("click", () => call("focus", { path: item.path }));
-    box.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" || event.key === " ") {
-        event.preventDefault();
-        call("focus", { path: item.path });
-      }
-    });
-  }
+  // Every card takes the focus, the open one too, so the arrow keys can walk the list.
+  keyed(box, "item:" + item.path);
+  box.tabIndex = 0;
+  if (!open) box.addEventListener("click", () => call("focus", { path: item.path }));
+  box.addEventListener("keydown", (event) => {
+    if (event.target !== box || (event.key !== "Enter" && event.key !== " ")) return;
+    event.preventDefault();
+    if (!open) call("focus", { path: item.path });
+  });
   if (item.dir) box.addEventListener("dblclick", () => call("open", { path: item.path }));
 
   const top = el("div", "row");
@@ -322,7 +401,8 @@ function card(item, open, color) {
   box.appendChild(top);
 
   if (open) {
-    if (item.reason && item.reason !== item.used) box.appendChild(el("div", "small", item.reason));
+    // The reason leaves out the date; the usage line gives it.
+    if (item.reason) box.appendChild(el("div", "small", item.reason));
     if (item.used) box.appendChild(el("div", "small" + (item.stale ? " stale" : ""), item.used));
   }
   if (item.culprit && (open || item.telling)) box.appendChild(culpritLine(item, open));
@@ -347,7 +427,7 @@ function culpritLine(item, open) {
   line.appendChild(el("span", null, c.path));
   line.appendChild(el("span", null, c.size + " · " + c.pct));
   if (c.tag) line.appendChild(el("span", c.tag, c.tag));
-  if (open) line.appendChild(button("link", "Go there", () => call("culprit", { path: item.path })));
+  if (open) line.appendChild(keyed(button("link", "Go there", () => call("culprit", { path: item.path })), "item-act:culprit:" + item.path));
   return line;
 }
 
@@ -357,11 +437,12 @@ function actionRow(item) {
     row.appendChild(el("span", "why", item.for_good ? "Deleting…" : "Moving to the Recycle Bin…"));
     return row;
   }
-  if (item.dir) row.appendChild(button("btn", "Open", () => call("open", { path: item.path })));
-  row.appendChild(button("btn", "Show in Explorer", () => call("reveal", { path: item.path })));
+  if (item.dir) row.appendChild(keyed(button("btn", "Open", () => call("open", { path: item.path })), "item-act:open:" + item.path));
+  row.appendChild(keyed(button("btn", "Show in Explorer", () => call("reveal", { path: item.path })), "item-act:reveal:" + item.path));
   if (view.look_only) return row;
   if (item.removable) {
     const remove = button("btn " + (item.for_good ? "danger" : "warn"), item.remove_label, () => askRemove(item.path));
+    keyed(remove, "item-act:remove:" + item.path);
     remove.disabled = !view.can_act;
     if (!view.can_act) remove.title = view.scanning ? "Available once the scan finishes" : "Wait for the current removal to finish";
     row.appendChild(remove);
@@ -386,7 +467,18 @@ async function askClear(ids) {
 function showDialog(confirmation) {
   pendingToken = confirmation.token;
   $("dialog-title").textContent = confirmation.title;
+  // What goes, one per line: a path in monospace, or a category, with its size.
+  const targets = $("dialog-targets");
+  targets.replaceChildren();
+  for (const target of confirmation.targets) {
+    const line = el("li", "target");
+    line.append(el("span", "target-text" + (target.path ? " mono" : ""), target.text), el("span", "target-size", target.size));
+    targets.appendChild(line);
+  }
   $("dialog-body").textContent = confirmation.body;
+  const notice = $("dialog-notice");
+  notice.textContent = confirmation.notice || "";
+  notice.hidden = !confirmation.notice;
   const ok = $("dialog-ok");
   ok.textContent = confirmation.button;
   ok.className = "btn " + (confirmation.for_good ? "danger" : "warn");
@@ -399,8 +491,12 @@ function showDialog(confirmation) {
 
 function closeDialog() {
   pendingToken = null;
+  // Let go of the dialog's button first, or the focus would stay on a hidden button.
+  if ($("dialog").contains(document.activeElement)) document.activeElement.blur();
   $("dialog").hidden = true;
   $("app").inert = false;
+  // Back to the button that asked, or the open item if that is gone.
+  restoreFocus();
 }
 
 $("dialog-cancel").addEventListener("click", closeDialog);
@@ -418,18 +514,49 @@ $("dialog").addEventListener("click", (event) => {
 $("dry-run").addEventListener("change", (event) => call("set_dry_run", { on: event.target.checked }));
 $("rescan").addEventListener("click", () => call("rescan"));
 
+/** The card the focus is on or in, if any. */
+function cardOf(node) {
+  const card = node && node.closest ? node.closest(".card") : null;
+  return card && $("detail-list").contains(card) ? card : null;
+}
+
+/** Up and Down walk the item list, Home and End jump to its ends. */
+function walkList(event) {
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+  const cards = [...$("detail-list").querySelectorAll(".card")];
+  if (!cards.length) return;
+  const here = cardOf(event.target);
+  let next;
+  if (here) {
+    const i = cards.indexOf(here);
+    next = { ArrowDown: i + 1, ArrowUp: i - 1, Home: 0, End: cards.length - 1 }[event.key];
+  } else if (event.target === document.body && event.key.startsWith("Arrow")) {
+    // Nothing focused yet: start at the open item.
+    next = Math.max(0, cards.findIndex((c) => c.classList.contains("open")));
+  } else {
+    return;
+  }
+  event.preventDefault();
+  const target = cards[Math.min(Math.max(next, 0), cards.length - 1)];
+  target.focus({ preventScroll: true });
+  target.scrollIntoView({ block: "nearest" });
+}
+
 document.addEventListener("keydown", (event) => {
   if (!$("dialog").hidden) {
     if (event.key === "Escape") closeDialog();
     return;
   }
   // Backspace or Alt+Left goes up one folder.
-  const up = (event.key === "Backspace" && event.target === document.body) || (event.altKey && event.key === "ArrowLeft");
+  const up = (event.key === "Backspace" && (event.target === document.body || cardOf(event.target))) || (event.altKey && event.key === "ArrowLeft");
   if (up && view && view.detail.crumbs.length) {
     event.preventDefault();
     const depth = view.detail.crumbs.length;
     call("crumb", { level: depth >= 2 ? depth - 2 : null });
+    return;
   }
+  walkList(event);
 });
 
 loop();

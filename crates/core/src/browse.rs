@@ -288,13 +288,19 @@ pub fn cannot_remove(path: &Path, layout: &Layout) -> Option<String> {
 }
 
 const LINK_REFUSAL: &str = "It is reached through a junction or link · spacehound leaves it alone.";
+const SEALED_REFUSAL: &str =
+    "It is inside a folder that keeps your keys, browser profiles or Windows settings · spacehound leaves what is inside alone.";
 
-/// Why removing this path could take more than the item itself, or None.
-/// Checked again right before anything is deleted.
+/// Why removing this path could take more than the item itself, or reach
+/// into a sealed folder (keys, browser profiles), or None. Checked again
+/// right before anything is deleted or moved to the Recycle Bin.
 pub fn risky(path: &Path, layout: &Layout) -> Option<&'static str> {
     let target = key(path);
     if layout.is_protected(&target) {
         return Some("Windows or your account needs this folder.");
+    }
+    if layout.is_sealed_in(&target) {
+        return Some(SEALED_REFUSAL);
     }
     if layout.holds_needed(&target) {
         return Some("It holds folders Windows or your account needs.");
@@ -475,6 +481,50 @@ mod tests {
         assert!(cannot_remove(&local.join("Google\\Chrome\\User Data\\Default"), &l).is_some());
         assert!(cannot_remove(&local.join("Slack"), &l).is_none());
         assert!(cannot_remove(&local.join("Google\\Chrome\\User Data\\Default\\Cache\\f_0001"), &l).is_none());
+    }
+
+    #[test]
+    fn refuses_what_sealed_folders_keep() {
+        let base = Path::new("C:\\sh-test");
+        let home = base.join("home");
+        let local = home.join("AppData\\Local");
+        let chrome = local.join("Google\\Chrome\\User Data");
+        let l = layout(
+            base,
+            vec![
+                Root { path: home.clone(), category: CategoryId::Documents, hidden: Some(CategoryId::Developer) },
+                Root::new(local.clone(), CategoryId::Apps),
+                Root::new(chrome.join("Default\\Cache"), CategoryId::Caches),
+                Root::new(local.join("Microsoft\\Windows\\INetCache"), CategoryId::Caches),
+            ],
+            vec![home.join("AppData")],
+        )
+        .seal(vec![home.join(".ssh"), home.join(".gnupg"), chrome.clone(), local.join("Microsoft")]);
+        let refused = |path: PathBuf| {
+            let why = cannot_remove(&path, &l).unwrap_or_else(|| panic!("{} should be refused", path.display()));
+            assert_eq!(why, SEALED_REFUSAL, "{}", path.display());
+        };
+        refused(home.join(".ssh\\id_ed25519"));
+        refused(home.join(".gnupg\\private-keys-v1.d\\ABC.key"));
+        refused(chrome.join("Default\\Login Data"));
+        refused(chrome.join("Default\\Network"));
+        refused(local.join("Microsoft\\Credentials\\DFBE70A7"));
+        refused(local.join("Microsoft\\Windows"));
+        // Case and separators do not matter.
+        refused(PathBuf::from("c:/SH-TEST/Home/.SSH/id_rsa"));
+        assert!(move_to_recycle_bin(&home.join(".ssh\\id_ed25519"), &l).is_err());
+
+        // The sealed folders themselves stay protected.
+        assert!(cannot_remove(&home.join(".ssh"), &l).is_some());
+        // Cache roots inside a sealed folder stay clearable.
+        assert!(cannot_remove(&chrome.join("Default\\Cache\\f_0001"), &l).is_none());
+        assert!(cannot_remove(&chrome.join("Default\\Cache\\Cache_Data\\data_1"), &l).is_none());
+        assert!(cannot_remove(&local.join("Microsoft\\Windows\\INetCache\\IE\\x.dat"), &l).is_none());
+        // Look-alikes and leftovers are not sealed.
+        assert!(cannot_remove(&home.join(".ssh-backup\\id_rsa"), &l).is_none());
+        assert!(cannot_remove(&home.join(".ssh-backup"), &l).is_none());
+        assert!(cannot_remove(&local.join("OldApp"), &l).is_none());
+        assert!(cannot_remove(&home.join("AppData\\Roaming\\OldApp\\settings.json"), &l).is_none());
     }
 
     #[test]

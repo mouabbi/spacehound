@@ -10,11 +10,11 @@ use spacehound_core::categories::CategoryId;
 use spacehound_core::scan::{Phase, ScanSnapshot};
 
 use crate::app::App;
+use crate::console;
 
 pub const ROWS: u16 = 3;
 const UNMEASURED: (u8, u8, u8) = (90, 90, 90);
 pub const UNLIT: Color = Color::Rgb(38, 38, 38);
-pub const DOT: &str = "●";
 pub const OFF: &str = "·";
 
 /// Stable pseudo-random number in [0, 1) for a grid position.
@@ -111,7 +111,7 @@ impl Meter {
                         }
                     }
                 };
-                let symbol = if segment.is_some() { DOT } else { OFF };
+                let symbol = if segment.is_some() { console::dot() } else { OFF };
                 buf[cell].set_symbol(symbol).set_style(style);
             }
         }
@@ -133,9 +133,9 @@ pub fn dots(buf: &mut Buffer, at: Position, count: u16, fraction: f64, color: (u
         let (symbol, style) = if i >= lit {
             (OFF, Style::default().fg(UNLIT))
         } else if k > 0.9 && !dim {
-            (DOT, Style::default().fg(Color::Rgb(255, 255, 255)))
+            (console::dot(), Style::default().fg(Color::Rgb(255, 255, 255)))
         } else {
-            (DOT, Style::default().fg(shade(color, if dim { 0.4 } else { 0.55 + k * 0.45 })))
+            (console::dot(), Style::default().fg(shade(color, if dim { 0.4 } else { 0.55 + k * 0.45 })))
         };
         buf[(x + i, y)].set_symbol(symbol).set_style(style);
     }

@@ -41,6 +41,26 @@ mod test_util {
         Layout::new(LayoutParts { drive, home, roots, look_only: None, skip: vec![], protected, managed: vec![] })
     }
 
+    /// The real system-drive layout for a made-up account at C:\Users\mo,
+    /// with a Recycle Bin, before checking which folders exist.
+    pub fn system_layout() -> Layout {
+        use crate::categories::CategoryId::Trash;
+        use crate::layout::{Env, parts_for};
+        let home = PathBuf::from("C:\\Users\\mo");
+        let env = Env {
+            local: home.join("AppData\\Local"),
+            roaming: home.join("AppData\\Roaming"),
+            home,
+            program_files: PathBuf::from("C:\\Program Files"),
+            program_files_x86: PathBuf::from("C:\\Program Files (x86)"),
+            program_data: PathBuf::from("C:\\ProgramData"),
+        };
+        let drive = Drive::new('C', "Windows", "NTFS", DriveKind::System);
+        let (mut parts, sealed) = parts_for(&drive, &env);
+        parts.roots.push(Root::new(PathBuf::from("C:\\$Recycle.Bin\\S-1-5-21-1"), Trash));
+        Layout::new(parts).seal(sealed)
+    }
+
     /// The same path with the `\\?\` prefix, so Windows keeps trailing dots and spaces.
     pub fn verbatim(path: &Path) -> PathBuf {
         PathBuf::from(format!("\\\\?\\{}", path.display()))

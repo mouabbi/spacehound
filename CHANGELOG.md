@@ -26,7 +26,9 @@ The first release.
 ### Added
 
 - **Terminal app** (`spacehound.exe`): scans a drive and opens an interactive
-  view in the terminal, with mouse support.
+  view in the terminal, with mouse support. Press `?` to see every key. It works in
+  Windows Terminal and in the classic console window, and when started with a
+  double-click it waits for Enter before its window closes.
 - **Categories**: Apps, Developer, Photos, Videos, Music, Documents, System data,
   Caches and Recycle Bin, with sizes and a dot-matrix disk meter that uses the
   drive's own usage figures.
@@ -43,6 +45,10 @@ The first release.
   PC that reads and deletes nothing) and `--dry-run` (clearing only pretends).
 - **Desktop app** (`spacehound-desktop`): the same scan, categories, labels and
   safe clearing in a window, with a Windows installer (`.exe` setup and `.msi`).
+  The confirmation dialog lists exactly what goes and its size, a banner shows
+  while dry run is on, and the arrow keys move through the list.
+- **Progress**: while a drive is scanned, both apps show how much of its used
+  space has been measured and how long it has taken.
 - **Safety rules**, shared by both apps:
   - Only caches and Recycle Bin items are deleted for good. Everything else goes
     to the Recycle Bin, where it can be restored, and spacehound asks first if
@@ -53,8 +59,11 @@ The first release.
   - Names ending in a dot or a space are left alone, so a look-alike file is
     never removed by mistake.
   - Only this account's Recycle Bin is ever emptied.
-  - System data, `C:\Windows`, installed programs, Store app data, AppData,
-    browser profiles, `.ssh` and the top-level folders of the scan are never removed.
+  - System data, `C:\Windows`, installed programs, Store app data and the
+    top-level folders of the scan are never removed.
+  - `.ssh`, `.gnupg`, browser profiles and the `Microsoft` folders in AppData are
+    sealed: nothing inside them is removed, except the browser and Windows cache
+    folders spacehound clears as caches.
   - `--dry-run` and `--demo` never touch the disk.
 
 [Unreleased]: https://github.com/mouabbi/spacehound/compare/v0.1.0...HEAD

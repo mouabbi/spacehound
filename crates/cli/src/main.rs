@@ -2,6 +2,7 @@
 //! clear what is safe to clear, from the terminal.
 
 mod app;
+mod console;
 mod input;
 mod meter;
 mod plain;
@@ -43,19 +44,31 @@ fn drive_arg(args: &[String]) -> Option<String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Something was printed, or went wrong: keep a console opened by a double-click on screen.
+    if let Some(code) = run(&args) {
+        console::hold();
+        if code != 0 {
+            std::process::exit(code);
+        }
+    }
+}
+
+/// Does what the arguments ask. None once the interactive view is closed,
+/// else the exit code after printing something.
+fn run(args: &[String]) -> Option<i32> {
     let has = |flag: &str| args.iter().any(|a| a == flag);
 
     if has("-h") || has("--help") {
         print!("{HELP}");
-        return;
+        return Some(0);
     }
     if has("-V") || has("--version") {
         println!("spacehound {}", env!("CARGO_PKG_VERSION"));
-        return;
+        return Some(0);
     }
     let known = ["--dry-run", "--demo", "--plain", "--json", "--drives", "--drive"];
     let mut skip_next = false;
-    for arg in &args {
+    for arg in args {
         if std::mem::take(&mut skip_next) {
             continue;
         }
@@ -63,32 +76,48 @@ fn main() {
             skip_next = true;
         } else if !known.contains(&arg.as_str()) && !arg.starts_with("--drive=") {
             eprintln!("spacehound: unknown option {arg}\n\n{HELP}");
-            std::process::exit(2);
+            return Some(2);
         }
     }
 
-    let opts = Options { demo: has("--demo"), dry_run: has("--dry-run"), drive: drive_arg(&args) };
+    let opts = Options { demo: has("--demo"), dry_run: has("--dry-run"), drive: drive_arg(args) };
 
     if has("--plain") || has("--json") || has("--drives") {
         if let Err(error) = plain::run(&opts, has("--json"), has("--drives")) {
             eprintln!("spacehound: {error}");
-            std::process::exit(1);
+            return Some(1);
         }
-        return;
+        return Some(0);
     }
 
     if !stdout().is_terminal() {
         eprintln!("spacehound: the interactive view needs a terminal; use --plain or --json for scripts");
-        std::process::exit(1);
+        return Some(1);
     }
     if let Err(error) = interactive(opts) {
         eprintln!("spacehound: {error}");
-        std::process::exit(1);
+        return Some(1);
     }
+    None
 }
 
 fn interactive(opts: Options) -> std::io::Result<()> {
-    let mut terminal = ratatui::init();
+    console::pick_glyphs();
+    // A crash prints its message once the terminal is restored; keep it readable.
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        report(info);
+        if std::thread::current().name() == Some("main") {
+            console::hold();
+        }
+    }));
+    let mut terminal = match ratatui::try_init() {
+        Ok(terminal) => terminal,
+        Err(error) => {
+            ratatui::restore();
+            return Err(error);
+        }
+    };
     let _ = execute!(stdout(), EnableMouseCapture, SetTitle("spacehound"));
     let mut app = App::new(opts);
     let mut ui = ui::Ui::default();

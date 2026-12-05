@@ -140,43 +140,85 @@ fn hash(text: &str) -> f64 {
     h as f64 / 4_294_967_296.0
 }
 
+/// Names for made-up children. Every pool holds at least one large file: a
+/// file never becomes part of a path, so it is never left out for repeating a
+/// name above it, and the deepest folders always have something to show.
 fn pool(category: CategoryId) -> &'static [&'static str] {
     match category {
         Apps => &["steamapps", "Resources", "locales", "Cache", "plugins", "bin", "resources.pak", "app.asar"],
-        Developer => &["wsl", "toolchains", "registry", "packages", "system-images", "node_modules", "target", "build.log"],
+        Developer => &["wsl", "toolchains", "registry", "packages", "system-images", "node_modules", "target", "build.log", "ext4.vhdx"],
         Photos => &["2024", "2023", "RAW", "Edits", "Exports", "IMG_2041.jpg", "Thumbnails"],
         Videos => &["Render Files", "Proxy Media", "Raw Footage", "Exports", "Final.mp4", "Draft 2.mp4"],
         Music => &["Projects", "Samples", "Bounces", "Plugins", "Presets", "mix-final.wav"],
-        Caches => &["Cache_Data", "index-v5", "content-v2", "tmp", "blobs", "data_1"],
+        Caches => &["Cache_Data", "index-v5", "content-v2", "tmp", "blobs", "data_1", "f_000a1c.bin"],
         Trash => &["exports", "renders", "build", "old", "backup.zip", "recording.mp4"],
-        System => &["WinSxS", "System32", "Installer", "SoftwareDistribution", "Logs"],
+        System => &["WinSxS", "System32", "Installer", "SoftwareDistribution", "Logs", "MEMORY.DMP"],
         Documents => {
             &["node_modules", "renders", ".next", "target", "Screen Recording 2025-01-12 101500.mp4", "data", "Archive.zip", "notes.md"]
         }
     }
 }
 
+/// Kinds of file that are small on a real disk: a notes.md of several GB
+/// gives the made-up PC away.
+fn is_small_kind(name: &str) -> bool {
+    let ext = Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    matches!(ext.as_str(), "md" | "txt" | "json" | "log" | "ini" | "cfg" | "xml" | "yml" | "yaml" | "toml" | "csv")
+}
+
 /// Made-up contents for a demo folder, so opening folders has something to show.
+/// No child is named like the folder or any folder above it, so paths never
+/// read `target\target`, and the sizes add up to the folder's size.
 pub fn demo_children(category: CategoryId, path: &Path, size: u64, depth: usize) -> Vec<Item> {
     let text = path.to_string_lossy();
-    let names = pool(category);
+    let above: Vec<String> = path.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
+    let names: Vec<&str> = pool(category).iter().copied().filter(|n| !above.contains(&n.to_lowercase())).collect();
+    // The pools always keep a file, so this only guards a future pool without
+    // one: a folder that shows a size must not open empty.
+    if names.is_empty() {
+        return vec![Item { path: path.join("data.bin"), size, dir: false }];
+    }
     let count = 4 + (hash(&text) * (names.len() as f64 - 3.0)) as usize;
     let start = (hash(&format!("{text}#")) * names.len() as f64) as usize;
     let picked: Vec<&str> = (0..count.min(names.len())).map(|i| names[(start + i) % names.len()]).collect();
     // About half the folders have one child holding most of the space, so there are culprits to find.
     let lopsided = hash(&format!("{text}!")) < 0.55;
+    let big = picked.iter().position(|n| !is_small_kind(n));
     let weights: Vec<f64> = picked
         .iter()
         .enumerate()
-        .map(|(i, n)| (1.0 / (i as f64 + 1.2)) * (0.6 + hash(&format!("{text}{n}"))) * if lopsided && i == 0 { 5.0 } else { 1.0 })
+        .map(|(i, n)| (1.0 / (i as f64 + 1.2)) * (0.6 + hash(&format!("{text}{n}"))) * if lopsided && Some(i) == big { 5.0 } else { 1.0 })
         .collect();
     let sum: f64 = weights.iter().sum();
-    let mut items: Vec<Item> = picked
+    // Small kinds get a few KB to a few MB, never more than their share; the rest goes to the others.
+    let capped: Vec<bool> = picked.iter().map(|n| big.is_some() && is_small_kind(n)).collect();
+    let mut sizes: Vec<u64> = picked
         .iter()
         .zip(&weights)
-        .map(|(n, w)| Item {
+        .zip(&capped)
+        .map(|((n, w), &cap)| {
+            let small = (4e3 + hash(&format!("{text}{n}~")).powi(3) * 6e6) as u64;
+            if cap { ((size as f64 * w / sum) as u64).min(small) } else { 0 }
+        })
+        .collect();
+    let left = size.saturating_sub(sizes.iter().sum::<u64>());
+    let rest_weight: f64 = weights.iter().zip(&capped).filter(|(_, cap)| !**cap).map(|(w, _)| w).sum();
+    for ((w, cap), s) in weights.iter().zip(&capped).zip(sizes.iter_mut()) {
+        if !cap {
+            *s = (left as f64 * w / rest_weight) as u64;
+        }
+    }
+    // Rounding leftovers go to the biggest, so the children add up exactly.
+    if let Some(top) = (0..sizes.len()).max_by_key(|&i| sizes[i]) {
+        let others: u64 = sizes.iter().enumerate().filter(|(i, _)| *i != top).map(|(_, s)| s).sum();
+        sizes[top] = size.saturating_sub(others);
+    }
+    let mut items: Vec<Item> = picked
+        .iter()
+        .zip(sizes)
+        .map(|(n, size)| Item {
             path: path.join(n),
-            size: (size as f64 * w / sum) as u64,
+            size,
             dir: depth < 7 && !n.contains('.') || n.starts_with('.') || *n == "node_modules",
         })
         .collect();
@@ -215,4 +257,80 @@ pub fn demo_usage(path: &Path) -> Usage {
     let days = (hash(&format!("{text}@")).powi(2) * 1100.0) as i64;
     let opened = [".exe", ".mp4", ".iso", ".mov"].iter().any(|e| text.to_lowercase().ends_with(e));
     Usage { at: now_ms() - days * 24 * 3600 * 1000, kind: if opened { UsageKind::Opened } else { UsageKind::Changed } }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::name;
+
+    const MB: u64 = 1_000_000;
+
+    /// Every made-up folder, with the depth it is opened at. Children are
+    /// folders only below depth 7, so this reaches the deepest ones.
+    fn every_folder() -> Vec<(CategoryId, Item, usize)> {
+        let mut todo: Vec<(CategoryId, Item, usize)> = Vec::new();
+        for drive in demo_drives() {
+            for (category, path, size, dir) in entries(&drive) {
+                todo.push((category, Item { path: PathBuf::from(path), size: (size * GB) as u64, dir }, 1));
+            }
+        }
+        let mut seen = Vec::new();
+        while let Some((category, item, depth)) = todo.pop() {
+            if item.dir && depth < 8 {
+                for kid in demo_children(category, &item.path, item.size, depth) {
+                    todo.push((category, kid, depth + 1));
+                }
+            }
+            seen.push((category, item, depth));
+        }
+        seen
+    }
+
+    #[test]
+    fn children_are_believable() {
+        let folders = every_folder();
+        assert!(folders.len() > 1000, "only {} items", folders.len());
+        for (category, item, depth) in folders.iter().filter(|(_, item, _)| item.dir) {
+            let kids = demo_children(*category, &item.path, item.size, *depth);
+            assert!(!kids.is_empty(), "{}", item.path.display());
+            assert_eq!(kids.iter().map(|k| k.size).sum::<u64>(), item.size, "{}", item.path.display());
+            let above: Vec<String> = item.path.iter().map(|p| p.to_string_lossy().to_lowercase()).collect();
+            for kid in &kids {
+                let kid_name = name(&kid.path).to_lowercase();
+                assert!(!above.contains(&kid_name), "{} repeats a name above it", kid.path.display());
+                assert_ne!(kid_name, "data.bin", "{} ran out of names", item.path.display());
+            }
+        }
+        for (_, item, _) in &folders {
+            if is_small_kind(&name(&item.path)) {
+                assert!(item.size <= 50 * MB, "{} is {} bytes", item.path.display(), item.size);
+            }
+        }
+    }
+
+    #[test]
+    fn culprit_chains_never_repeat_a_name() {
+        let mut checked = 0;
+        for (category, item, depth) in every_folder().into_iter().filter(|(_, item, depth)| item.dir && *depth < 3) {
+            let culprit = demo_culprit(category, &item.path, item.size, depth);
+            let mut names: Vec<String> = vec![name(&item.path).to_lowercase()];
+            for link in &culprit.chain {
+                let link_name = name(&link.path).to_lowercase();
+                assert!(!names.contains(&link_name), "{} in the chain of {}", link_name, item.path.display());
+                names.push(link_name);
+            }
+            checked += culprit.chain.len();
+        }
+        assert!(checked > 50, "only {checked} chain links checked");
+    }
+
+    #[test]
+    fn same_folder_same_children() {
+        let path = Path::new("C:\\Users\\you\\Documents\\code");
+        let size = 41_200_000_000;
+        let first: Vec<(PathBuf, u64)> = demo_children(Documents, path, size, 1).into_iter().map(|i| (i.path, i.size)).collect();
+        let again: Vec<(PathBuf, u64)> = demo_children(Documents, path, size, 1).into_iter().map(|i| (i.path, i.size)).collect();
+        assert_eq!(first, again);
+    }
 }

@@ -132,6 +132,7 @@ spacehound --version    # show the version
 | `v` / `V` / `1`–`9` | next / previous / drive 1–9 | next / previous / drive 1–9 |
 | `Tab` | switch panes | switch panes |
 | `r` | rescan | rescan |
+| `?` | show every key | show every key |
 | `q` / `Ctrl+C` | quit | quit |
 
 Drives are numbered as `spacehound --drives` lists them.
@@ -143,8 +144,9 @@ The mouse works too: the drive names, the disk meter, categories, rows, the brea
 The desktop app shows the same scan in a window. Click a drive on the left, then a category or a block of the disk bar. Click an item to see its details and actions; double-click a folder, or press **Open**, to look inside. Each item has **Show in Explorer**, folders also have **Open**, and when an item may be removed there is **Move to Recycle Bin** (or **Delete for good** in Caches and the Recycle Bin). The **Junk & unused** filter hides everything else, and the green button at the top clears everything that is safe to clear.
 
 - Every removal opens a confirmation dialog first. *Cancel* has the focus.
-- The **Dry run** checkbox makes removals only pretend. Started with `--dry-run`, dry run stays on for the whole session.
+- The **Dry run** checkbox makes removals only pretend, and a banner stays at the top while it is on. Started with `--dry-run`, dry run stays on for the whole session.
 - To try it on the demo PC, run `& "$env:LOCALAPPDATA\spacehound\spacehound-desktop.exe" --demo` in PowerShell (that is where the setup `.exe` installs it).
+- `↑` `↓` move through the list, `Home` `End` jump to the first or last item, and `Enter` opens one.
 - `Backspace` or `Alt+←` goes up one folder. (In the terminal app, `Backspace` removes instead; use `←` or `Esc` to go up there.)
 
 ## How it works
@@ -193,7 +195,8 @@ spacehound deletes files, so the rules are strict. Both apps share them, because
 **What it never removes**
 
 - System data, and anything inside `C:\Windows`, `ProgramData\Microsoft` or Store app data (`AppData\Local\Packages`).
-- These folders themselves: your `AppData`, the `Microsoft` folders in it, browser profile folders, `.ssh` and `.gnupg`. Single items inside them can still be moved to the Recycle Bin after you confirm, so look before you remove.
+- Anything inside these sealed folders, or the folders themselves: `.ssh` and `.gnupg` (also `%APPDATA%\gnupg`), the profile folders of Chrome, Edge, Brave, Vivaldi, Chromium and Opera, Firefox's `Mozilla` folder in `AppData\Roaming`, and the `Microsoft` folders in `AppData\Local` and `AppData\Roaming`. The one exception is a cache folder spacehound clears on its own inside them (the browsers' `Cache` and `Code Cache`, Windows' `INetCache`).
+- Your `AppData` folder itself. Leftover folders of uninstalled apps inside `AppData\Local` and `AppData\Roaming` can still be moved to the Recycle Bin after you confirm, so look before you remove.
 - Installed programs and Store apps: `Program Files`, `Program Files (x86)`, `WindowsApps` and similar folders, **on every drive**. Uninstall them in *Settings › Apps*.
 - Folders a tool manages: Docker's disk, Scoop apps, rustup toolchains and programs installed in `AppData\Local\Programs`. The reason says what to use instead.
 - The folders the scan starts from, such as Documents or Downloads themselves, and any folder above them or above a protected folder. It only removes items inside them.

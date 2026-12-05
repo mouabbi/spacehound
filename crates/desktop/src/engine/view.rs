@@ -2,11 +2,12 @@
 //! lays it out. Sizes and dates arrive as finished text.
 
 use std::path::Path;
+use std::time::Duration;
 
 use serde::Serialize;
 use spacehound_core::browse::deletes_for_good;
 use spacehound_core::categories::{CategoryId, Tier};
-use spacehound_core::classify::{UsageKind, Verdict, ago, classify, now_ms};
+use spacehound_core::classify::{Label, Usage, UsageKind, Verdict, age, ago, classify, now_ms};
 use spacehound_core::drives::{Drive, DriveKind, Space};
 use spacehound_core::format::{capacity, gb, pct, size};
 use spacehound_core::paths::{name, relative};
@@ -21,6 +22,8 @@ pub struct View {
     pub dry_run: bool,
     /// Started with `--dry-run`: dry run cannot be turned off.
     pub dry_run_forced: bool,
+    /// Said across the top while a dry run is on, so it is never forgotten.
+    pub dry_run_text: Option<String>,
     pub version: &'static str,
     pub drives: Vec<DriveView>,
     /// Id of the drive on screen.
@@ -30,7 +33,7 @@ pub struct View {
     /// "431.0 GB used of 512 GB · 81.0 GB free · NTFS · system drive".
     pub subtitle: String,
     pub scanning: bool,
-    /// "123.4 GB measured so far".
+    /// "Measuring · 45% · 1m 12s".
     pub progress: String,
     /// Path being measured right now.
     pub current: String,
@@ -99,12 +102,14 @@ pub struct Detail {
     /// "Review first".
     pub tier: &'static str,
     pub tier_kind: Tier,
+    /// What the tier means, for its tooltip.
+    pub tier_about: &'static str,
     /// Names of the opened folders, outermost first.
     pub crumbs: Vec<String>,
     /// The category's blurb, or the opened folder's path.
     pub about: String,
     pub size: String,
-    /// "est. 11% of capacity".
+    /// "about 11% of the disk".
     pub share: String,
     pub junk: Option<String>,
     pub unused: Option<String>,
@@ -136,6 +141,8 @@ pub struct ItemView {
     pub verdict: Verdict,
     /// "junk", "unused", "system" or empty.
     pub tag: &'static str,
+    /// Why it got its label, leaving out the date `used` already says;
+    /// empty when the date alone decided.
     pub reason: String,
     /// "opened 2 days ago".
     pub used: Option<String>,
@@ -185,6 +192,61 @@ fn tag(verdict: Verdict) -> &'static str {
     }
 }
 
+/// What a tier means, for the tooltip on its tag.
+fn tier_about(tier: Tier) -> &'static str {
+    match tier {
+        Tier::Safe => "Rebuilds itself or was already deleted · clearing it loses nothing",
+        Tier::Review => "Some of it can go, some you still need · look before you remove anything here",
+        Tier::Keep => "Usually worth keeping · remove something only when you are sure",
+    }
+}
+
+/// "12s", "1m 12s".
+fn elapsed(time: Duration) -> String {
+    let secs = time.as_secs();
+    if secs < 60 { format!("{secs}s") } else { format!("{}m {}s", secs / 60, secs % 60) }
+}
+
+/// "Measuring · 45% · 1m 12s": the share of the drive's used space measured
+/// so far. Folders the drive counts differently can push it past 100%, and
+/// the last folders take time too, so it stops at 99% until the scan ends.
+fn progress(measured: u64, used: u64, time: Duration) -> String {
+    let done = if used > 0 {
+        format!("{}%", ((measured as f64 / used as f64) * 100.0).round().min(99.0) as u64)
+    } else {
+        format!("{} measured", gb(measured))
+    };
+    format!("Measuring · {done} · {}", elapsed(time))
+}
+
+/// A label's reason without the date the usage line already gives: "not
+/// touched in 1 year" next to "changed 1 year ago" says the same thing twice.
+fn reason_beside(label: Label, bare: Label, usage: Option<&Usage>, now: i64) -> String {
+    let Some(u) = usage else { return label.reason };
+    // Named for what it is (node_modules, an installer): keep that, drop the date.
+    if !bare.reason.is_empty() && bare.verdict == label.verdict {
+        return bare.reason;
+    }
+    let since = now - u.at;
+    let opened = u.kind == UsageKind::Opened;
+    let dated = [
+        format!("{} {}", if opened { "opened" } else { "changed" }, ago(since)),
+        format!("{} in {}", if opened { "not opened" } else { "not touched" }, age(since)),
+    ];
+    // Only the date decided; anything else (a screen capture) still says something.
+    if dated.contains(&label.reason) { String::new() } else { label.reason }
+}
+
+/// The reason, or nothing when the "Can't remove" line under it says the same
+/// ("installed program · uninstall it in settings › apps").
+fn unless_said(reason: String, why_not: Option<&str>) -> String {
+    let plain = |text: &str| text.trim().trim_end_matches('.').to_lowercase();
+    match why_not {
+        Some(why) if plain(why) == plain(&reason) => String::new(),
+        _ => reason,
+    }
+}
+
 fn safe_label(ids: &[CategoryId]) -> &'static str {
     match ids {
         [CategoryId::Trash] => "Empty the Recycle Bin",
@@ -220,6 +282,14 @@ impl Engine {
             demo: self.demo,
             dry_run: self.dry_run,
             dry_run_forced: self.dry_run_forced,
+            dry_run_text: (self.dry_run && !self.demo).then(|| {
+                let off = if self.dry_run_forced {
+                    "It stays on until spacehound is restarted without --dry-run."
+                } else {
+                    "Turn it off in the sidebar to clean for real."
+                };
+                format!("Dry run · nothing is deleted or moved. {off}")
+            }),
             version: env!("CARGO_PKG_VERSION"),
             drives: self.drives.iter().enumerate().map(|(i, d)| self.drive_view(d, i == self.drive)).collect(),
             drive: current.map(|d| d.id.clone()),
@@ -236,7 +306,7 @@ impl Engine {
                 None => String::new(),
             },
             scanning,
-            progress: if scanning { format!("{} measured so far", gb(self.scan.measured)) } else { String::new() },
+            progress: if scanning { progress(self.scan.measured, space.used, self.scan_started.elapsed()) } else { String::new() },
             current: if scanning { self.short(Path::new(&self.scan.current)) } else { String::new() },
             unreadable: (!scanning && !self.scan.blocked.is_empty())
                 .then(|| format!("{} folders unreadable · run as administrator to include them", self.scan.blocked.len())),
@@ -336,10 +406,11 @@ impl Engine {
             color: hex(info.color),
             tier: info.tier.label(),
             tier_kind: info.tier,
+            tier_about: tier_about(info.tier),
             crumbs: self.stack.iter().enumerate().map(|(i, l)| self.crumb_name(i, &l.path)).collect(),
             about: self.stack.last().map(|l| self.short(&l.path)).unwrap_or_else(|| info.blurb.to_string()),
             size: gb(scope),
-            share: if total > 0 { format!("est. {} of capacity", pct(scope, total)) } else { "estimated".into() },
+            share: if total > 0 { format!("about {} of the disk", pct(scope, total)) } else { "size of the disk unknown".into() },
             junk: (junk >= 1_000_000).then(|| size(junk)),
             unused: (unused >= 1_000_000).then(|| size(unused)),
             junk_only: self.junk_only,
@@ -360,9 +431,10 @@ impl Engine {
     }
 
     fn item_view(&self, item: &Item, scope: u64) -> ItemView {
-        let label = self.label(item);
         let now = now_ms();
         let used = self.usage.get(&item.path);
+        let label = classify(item, self.selected, used, now);
+        let bare = classify(item, self.selected, None, now);
         let why_not = self.blocked(item);
         let for_good = deletes_for_good(self.selected);
         let culprit = self.culprit_view(item);
@@ -380,7 +452,7 @@ impl Engine {
             dir: item.dir,
             verdict: label.verdict,
             tag: tag(label.verdict),
-            reason: label.reason,
+            reason: unless_said(reason_beside(label, bare, used, now), why_not.as_deref()),
             used: used.map(|u| {
                 let verb = if u.kind == UsageKind::Opened { "opened" } else { "changed" };
                 format!("{verb} {}", ago(now - u.at))
@@ -450,5 +522,59 @@ impl Engine {
             "Nothing large enough to list."
         };
         text.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn progress_is_the_share_of_used_space_and_the_time_taken() {
+        let secs = Duration::from_secs;
+        assert_eq!(progress(45_000_000_000, 100_000_000_000, secs(72)), "Measuring · 45% · 1m 12s");
+        assert_eq!(progress(1, 100_000_000_000, secs(12)), "Measuring · 0% · 12s");
+        // Never done while still measuring, even when the scan counts more than the drive.
+        assert_eq!(progress(99_900_000_000, 100_000_000_000, secs(0)), "Measuring · 99% · 0s");
+        assert_eq!(progress(130_000_000_000, 100_000_000_000, secs(600)), "Measuring · 99% · 10m 0s");
+        assert_eq!(progress(12_300_000_000, 0, secs(5)), "Measuring · 12.3 GB measured · 5s");
+    }
+
+    #[test]
+    fn reasons_leave_the_date_to_the_usage_line() {
+        const DAY: i64 = 86_400_000;
+        let now = now_ms();
+        let reason = |path: &str, dir: bool, days: Option<i64>, kind: UsageKind| {
+            let item = Item { path: PathBuf::from(path), size: 1, dir };
+            let usage = days.map(|d| Usage { at: now - d * DAY, kind });
+            let label = classify(&item, CategoryId::Documents, usage.as_ref(), now);
+            let bare = classify(&item, CategoryId::Documents, None, now);
+            reason_beside(label, bare, usage.as_ref(), now)
+        };
+        let modules = r"C:\Users\mo\code\app\node_modules";
+        assert_eq!(reason(modules, true, Some(400), UsageKind::Changed), "rebuilds with npm install");
+        assert_eq!(reason(modules, true, None, UsageKind::Changed), "rebuilds with npm install");
+        let thesis = r"C:\Users\mo\Documents\thesis";
+        assert_eq!(reason(thesis, true, Some(400), UsageKind::Changed), "", "not touched in 1 year");
+        assert_eq!(reason(thesis, true, Some(400), UsageKind::Opened), "", "not opened in 1 year");
+        assert_eq!(reason(thesis, true, Some(2), UsageKind::Opened), "", "opened 2 days ago");
+        let shot = r"C:\Users\mo\Pictures\Screenshot 2024.png";
+        assert!(reason(shot, false, Some(90), UsageKind::Changed).starts_with("screen capture"));
+    }
+
+    #[test]
+    fn a_reason_is_not_repeated_by_the_refusal() {
+        let reason = "installed program · uninstall it in settings › apps".to_string();
+        assert_eq!(unless_said(reason.clone(), Some("Installed program · uninstall it in settings › apps.")), "");
+        assert_eq!(unless_said(reason.clone(), Some("Windows manages this.")), reason);
+        assert_eq!(unless_said(reason.clone(), None), reason);
+    }
+
+    #[test]
+    fn elapsed_time_reads_short() {
+        assert_eq!(elapsed(Duration::from_millis(12_900)), "12s");
+        assert_eq!(elapsed(Duration::from_secs(60)), "1m 0s");
+        assert_eq!(elapsed(Duration::from_secs(3725)), "62m 5s");
     }
 }
