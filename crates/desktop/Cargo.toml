@@ -1,0 +1,27 @@
+[package]
+name = "spacehound-desktop"
+description = "See what is filling your Windows disk, find the culprit, and clear what is safe to clear, in a window."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+# Shipped as an installer on GitHub Releases, not on crates.io.
+publish = false
+
+[[bin]]
+name = "spacehound-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+spacehound-core.workspace = true
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

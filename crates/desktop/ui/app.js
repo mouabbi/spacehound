@@ -1,0 +1,435 @@
+// spacehound's window. It only draws what the Rust side sends and asks it to
+// act. Every path it sends back is one the Rust side listed, and the Rust side
+// checks it again. Removing needs a token the Rust side handed out for that
+// confirmation, so an old dialog cannot act on something else.
+"use strict";
+
+// A script error shows up on the page instead of leaving it blank.
+window.addEventListener("error", (event) => {
+  const line = document.getElementById("subtitle");
+  if (line) line.textContent = "Something went wrong in the window: " + event.message;
+});
+
+const invoke = window.__TAURI__.core.invoke;
+const POLL_MS = 150;
+
+let view = null;
+let lastText = "";
+let hover = null;        // category under the mouse in the usage bar
+let hiddenNote = "";     // note the user closed
+let localError = "";     // error that never reached the Rust side
+let pendingToken = null; // confirmation on screen
+
+const $ = (id) => document.getElementById(id);
+
+/** An element with an optional class and text. */
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined && text !== null) node.textContent = text;
+  return node;
+}
+
+function button(cls, text, onClick) {
+  const node = el("button", cls, text);
+  node.type = "button";
+  node.addEventListener("click", (event) => {
+    event.stopPropagation();
+    onClick(event);
+  });
+  return node;
+}
+
+const SVG = "http://www.w3.org/2000/svg";
+const ICONS = {
+  folder: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
+  file: "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5",
+};
+
+function icon(name, color) {
+  const svg = document.createElementNS(SVG, "svg");
+  svg.setAttribute("width", "18");
+  svg.setAttribute("height", "18");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", color);
+  svg.setAttribute("stroke-width", "2");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(SVG, "path");
+  path.setAttribute("d", ICONS[name]);
+  svg.appendChild(path);
+  return svg;
+}
+
+// ---- talking to the Rust side ------------------------------------------------
+
+/** Runs a command; refusals come back as text and are shown inline. */
+async function call(command, args) {
+  hiddenNote = "";
+  try {
+    const result = await invoke(command, args || {});
+    localError = "";
+    return { ok: true, value: result };
+  } catch (error) {
+    localError = String(error);
+    return { ok: false, error: localError };
+  } finally {
+    refresh();
+  }
+}
+
+let polling = false;
+async function refresh() {
+  if (polling) return;
+  polling = true;
+  try {
+    const next = await invoke("poll");
+    const text = JSON.stringify(next);
+    if (text !== lastText) {
+      lastText = text;
+      view = next;
+      if (view.note && view.note.text === localError) localError = "";
+      render();
+    }
+  } catch (error) {
+    localError = "Lost touch with spacehound: " + String(error);
+    if (view) render();
+    else $("subtitle").textContent = localError;
+  } finally {
+    polling = false;
+  }
+}
+
+function loop() {
+  refresh().finally(() => setTimeout(loop, POLL_MS));
+}
+
+// ---- drawing -------------------------------------------------------------------
+
+function render() {
+  if (!view) return;
+  renderSidebar();
+  renderHeader();
+  renderBanners();
+  renderBar();
+  renderCategories();
+  renderDetail();
+}
+
+function meterColor(share) {
+  if (share >= 0.8) return "#f87171";
+  if (share >= 0.6) return "#fbbf24";
+  return "#4ade80";
+}
+
+function renderSidebar() {
+  const list = $("drives");
+  list.replaceChildren();
+  for (const drive of view.drives) {
+    const item = button("drive" + (drive.current ? " current" : ""), null, () => call("open_drive", { id: drive.id }));
+    item.disabled = !!view.busy && !drive.current;
+    if (drive.current) item.setAttribute("aria-current", "true");
+    const top = el("span", "drive-top");
+    top.append(el("span", "drive-name", drive.title), el("span", "drive-tag", drive.tag));
+    const meter = el("span", "meter");
+    const fill = el("span");
+    fill.style.width = (drive.share * 100).toFixed(1) + "%";
+    fill.style.background = meterColor(drive.share);
+    meter.appendChild(fill);
+    item.append(top, meter, el("span", "drive-usage", drive.usage));
+    list.appendChild(item);
+  }
+  $("demo").hidden = !view.demo;
+  const toggle = $("dry-run");
+  toggle.checked = view.dry_run;
+  toggle.disabled = !!view.busy || view.dry_run_forced;
+  toggle.parentElement.title = view.dry_run_forced ? "Started with --dry-run: stays on until spacehound is restarted without it" : "";
+  $("rescan").disabled = !!view.busy;
+  $("rescan-label").textContent = view.drive ? "Rescan " + view.drive : "Rescan";
+  $("version").textContent = "spacehound " + view.version;
+}
+
+function renderHeader() {
+  const title = $("title");
+  title.replaceChildren(document.createTextNode(view.title));
+  if (view.dry_run && !view.demo) title.appendChild(el("span", "badge dry", "Dry run"));
+  $("subtitle").textContent = view.subtitle;
+
+  const safe = $("safe");
+  safe.replaceChildren();
+  safe.className = "";
+  if (view.safe) {
+    safe.className = "safe-box";
+    const words = el("span");
+    words.append(el("span", "safe-size", view.safe.total), el("span", "safe-word", " safe to clear"));
+    const go = button("btn-green", view.safe.label, () => askClear(view.safe.ids));
+    go.disabled = !view.can_act;
+    safe.append(words, go);
+  } else if (view.safe_text) {
+    safe.appendChild(el("span", "safe-none", view.safe_text));
+  }
+}
+
+function banner(kind, text, path, closable) {
+  const box = el("div", "banner " + kind);
+  if (kind === "work") box.appendChild(el("span", "spinner"));
+  const grow = el("div", "grow");
+  grow.appendChild(el("span", null, text));
+  if (path) grow.appendChild(el("span", "path", path));
+  box.appendChild(grow);
+  if (closable) box.appendChild(button("close", "×", closable));
+  return box;
+}
+
+function renderBanners() {
+  const box = $("banners");
+  box.replaceChildren();
+  if (view.look_only) box.appendChild(banner("warn", "Look only: " + view.look_only, null));
+  if (view.busy) box.appendChild(banner("work", view.busy, view.busy_path));
+  else if (view.scanning) box.appendChild(banner("work", "Measuring · " + view.progress, view.current));
+  if (localError) {
+    box.appendChild(banner("error", localError, null, () => { localError = ""; render(); }));
+  } else if (view.note && view.note.text !== hiddenNote) {
+    const text = view.note.text;
+    box.appendChild(banner(view.note.error ? "error" : "info", text, null, () => { hiddenNote = text; render(); }));
+  }
+  if (view.unreadable) box.appendChild(banner("info", view.unreadable, null));
+  if (view.freed && !view.busy) box.appendChild(el("div", "hint", view.freed));
+}
+
+function renderBar() {
+  const bar = $("bar");
+  bar.replaceChildren();
+  for (const cat of view.categories) {
+    if (cat.share < 0.0005) continue;
+    const seg = button("seg" + (cat.selected ? " selected" : ""), null, () => call("select", { category: cat.id }));
+    seg.style.width = (cat.share * 100).toFixed(2) + "%";
+    seg.style.background = cat.color;
+    seg.title = cat.name + " " + cat.size;
+    seg.setAttribute("aria-label", cat.name + " " + cat.size);
+    seg.addEventListener("mouseenter", () => { hover = cat.name + " · " + cat.size; renderHint(); });
+    seg.addEventListener("mouseleave", () => { hover = null; renderHint(); });
+    bar.appendChild(seg);
+  }
+  const free = el("div", "seg free");
+  free.title = view.free_text;
+  bar.appendChild(free);
+  renderHint();
+}
+
+function renderHint() {
+  $("bar-hint").textContent = hover || "Hover a block for its size · click it to open that category";
+}
+
+function renderCategories() {
+  const box = $("cats");
+  box.replaceChildren();
+  for (const cat of view.categories) {
+    if (cat.id === "caches") box.appendChild(el("div", "divider"));
+    const row = button("cat" + (cat.selected ? " selected" : ""), null, () => call("select", { category: cat.id }));
+    if (cat.selected) row.setAttribute("aria-current", "true");
+    const swatch = el("span", "swatch");
+    swatch.style.background = cat.color;
+    const label = el("span", "cat-name", cat.name);
+    if (cat.safe) label.appendChild(el("span", "tag-safe", "safe"));
+    row.append(swatch, label, el("span", "cat-size", cat.size));
+    box.appendChild(row);
+  }
+}
+
+function renderDetail() {
+  const d = view.detail;
+  const box = $("detail");
+  box.replaceChildren();
+  box.setAttribute("aria-label", d.name);
+
+  // Breadcrumb, title and filter.
+  const head = el("div", "detail-head");
+  const left = el("div");
+  if (d.crumbs.length > 0) {
+    const crumbs = el("div", "crumbs");
+    crumbs.appendChild(button("link", d.name, () => call("crumb", { level: null })));
+    d.crumbs.forEach((name, i) => {
+      crumbs.appendChild(el("span", null, "›"));
+      if (i + 1 < d.crumbs.length) crumbs.appendChild(button("link", name, () => call("crumb", { level: i })));
+      else crumbs.appendChild(el("span", null, name));
+    });
+    left.appendChild(crumbs);
+  }
+  const title = el("h2", null, d.crumbs.length ? d.crumbs[d.crumbs.length - 1] : d.name);
+  let rest = " · " + d.size;
+  if (d.junk) rest += " · " + d.junk + " junk";
+  if (d.unused) rest += " · " + d.unused + " probably unused";
+  title.appendChild(el("span", "rest", rest));
+  if (!d.crumbs.length) title.appendChild(el("span", "tier " + d.tier_kind, d.tier));
+  left.appendChild(title);
+
+  const actions = el("div", "head-actions");
+  if (d.clear && !view.look_only) {
+    const clear = button("btn danger", d.clear, () => askClear([d.category]));
+    clear.disabled = !view.can_act;
+    actions.appendChild(clear);
+  }
+  const filter = el("div", "filter");
+  filter.setAttribute("role", "group");
+  filter.setAttribute("aria-label", "Filter");
+  const all = button(d.junk_only ? "" : "on", "All", () => call("filter", { junk: false }));
+  const junk = button(d.junk_only ? "on" : "", "Junk & unused", () => call("filter", { junk: true }));
+  all.setAttribute("aria-pressed", String(!d.junk_only));
+  junk.setAttribute("aria-pressed", String(d.junk_only));
+  filter.append(all, junk);
+  actions.appendChild(filter);
+  head.append(left, actions);
+  box.append(head, el("div", "about", d.about + " · " + d.share));
+
+  // The list.
+  const count = el("div", "count");
+  count.append(el("span", null, d.count), el("span", null, "last used"));
+  box.appendChild(count);
+  if (d.empty) {
+    box.appendChild(el("div", "empty", d.empty));
+    return;
+  }
+  const list = el("div", "items");
+  for (const item of d.items) list.appendChild(card(item, item.path === d.focus, d.color));
+  if (d.more) list.appendChild(el("div", "more", d.more));
+  box.appendChild(list);
+}
+
+function card(item, open, color) {
+  const box = el("div", "card" + (open ? " open" : "") + (item.removing ? " gone" : ""));
+  if (!open) {
+    box.tabIndex = 0;
+    box.addEventListener("click", () => call("focus", { path: item.path }));
+    box.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        call("focus", { path: item.path });
+      }
+    });
+  }
+  if (item.dir) box.addEventListener("dblclick", () => call("open", { path: item.path }));
+
+  const top = el("div", "row");
+  top.appendChild(icon(item.dir ? "folder" : "file", item.dir ? color : "#9a9a9a"));
+  top.appendChild(el("span", "name", item.name + (item.dir ? "\\" : "")));
+  if (item.place) top.appendChild(el("span", "place", item.place));
+  if (item.tag) top.appendChild(el("span", "tag " + item.tag, item.tag));
+  if (!open && item.used) top.appendChild(el("span", "small" + (item.stale ? " stale" : ""), item.used));
+  top.appendChild(el("span", "size", item.size));
+  top.appendChild(el("span", "pct", item.pct));
+  box.appendChild(top);
+
+  if (open) {
+    if (item.reason && item.reason !== item.used) box.appendChild(el("div", "small", item.reason));
+    if (item.used) box.appendChild(el("div", "small" + (item.stale ? " stale" : ""), item.used));
+  }
+  if (item.culprit && (open || item.telling)) box.appendChild(culpritLine(item, open));
+  if (open) box.appendChild(actionRow(item));
+  return box;
+}
+
+/** "└ mostly in app\node_modules\  31.2 GB · 77%  junk  Go there". */
+function culpritLine(item, open) {
+  const c = item.culprit;
+  const line = el("div", "culprit");
+  if (c.pending) {
+    line.appendChild(el("span", "faint", "└ finding what is taking the space…"));
+    return line;
+  }
+  if (c.spread.length) {
+    line.appendChild(el("span", "faint", "└ spread out:"));
+    line.appendChild(el("span", null, c.spread.join("  ·  ")));
+    return line;
+  }
+  line.appendChild(el("span", "faint", "└ mostly in"));
+  line.appendChild(el("span", null, c.path));
+  line.appendChild(el("span", null, c.size + " · " + c.pct));
+  if (c.tag) line.appendChild(el("span", c.tag, c.tag));
+  if (open) line.appendChild(button("link", "Go there", () => call("culprit", { path: item.path })));
+  return line;
+}
+
+function actionRow(item) {
+  const row = el("div", "actions");
+  if (item.removing) {
+    row.appendChild(el("span", "why", item.for_good ? "Deleting…" : "Moving to the Recycle Bin…"));
+    return row;
+  }
+  if (item.dir) row.appendChild(button("btn", "Open", () => call("open", { path: item.path })));
+  row.appendChild(button("btn", "Show in Explorer", () => call("reveal", { path: item.path })));
+  if (view.look_only) return row;
+  if (item.removable) {
+    const remove = button("btn " + (item.for_good ? "danger" : "warn"), item.remove_label, () => askRemove(item.path));
+    remove.disabled = !view.can_act;
+    if (!view.can_act) remove.title = view.scanning ? "Available once the scan finishes" : "Wait for the current removal to finish";
+    row.appendChild(remove);
+  } else if (item.why_not) {
+    row.appendChild(el("span", "why", "Can't remove: " + item.why_not));
+  }
+  return row;
+}
+
+// ---- confirmations ---------------------------------------------------------------
+
+async function askRemove(path) {
+  const answer = await call("ask_remove", { path });
+  if (answer.ok) showDialog(answer.value);
+}
+
+async function askClear(ids) {
+  const answer = await call("ask_clear", { categories: ids });
+  if (answer.ok) showDialog(answer.value);
+}
+
+function showDialog(confirmation) {
+  pendingToken = confirmation.token;
+  $("dialog-title").textContent = confirmation.title;
+  $("dialog-body").textContent = confirmation.body;
+  const ok = $("dialog-ok");
+  ok.textContent = confirmation.button;
+  ok.className = "btn " + (confirmation.for_good ? "danger" : "warn");
+  $("dialog").hidden = false;
+  // Nothing behind the dialog can be reached with Tab or clicked meanwhile.
+  $("app").inert = true;
+  // The safe answer has the focus.
+  $("dialog-cancel").focus();
+}
+
+function closeDialog() {
+  pendingToken = null;
+  $("dialog").hidden = true;
+  $("app").inert = false;
+}
+
+$("dialog-cancel").addEventListener("click", closeDialog);
+$("dialog-ok").addEventListener("click", () => {
+  const token = pendingToken;
+  closeDialog();
+  if (token !== null) call("confirm", { token });
+});
+$("dialog").addEventListener("click", (event) => {
+  if (event.target === $("dialog")) closeDialog();
+});
+
+// ---- the rest --------------------------------------------------------------------
+
+$("dry-run").addEventListener("change", (event) => call("set_dry_run", { on: event.target.checked }));
+$("rescan").addEventListener("click", () => call("rescan"));
+
+document.addEventListener("keydown", (event) => {
+  if (!$("dialog").hidden) {
+    if (event.key === "Escape") closeDialog();
+    return;
+  }
+  // Backspace or Alt+Left goes up one folder.
+  const up = (event.key === "Backspace" && event.target === document.body) || (event.altKey && event.key === "ArrowLeft");
+  if (up && view && view.detail.crumbs.length) {
+    event.preventDefault();
+    const depth = view.detail.crumbs.length;
+    call("crumb", { level: depth >= 2 ? depth - 2 : null });
+  }
+});
+
+loop();

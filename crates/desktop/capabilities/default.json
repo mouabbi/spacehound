@@ -1,0 +1,22 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "The main window may call spacehound's own commands and nothing else.",
+  "windows": ["main"],
+  "permissions": [
+    "allow-poll",
+    "allow-open-drive",
+    "allow-rescan",
+    "allow-select",
+    "allow-open",
+    "allow-crumb",
+    "allow-culprit",
+    "allow-focus",
+    "allow-filter",
+    "allow-reveal",
+    "allow-ask-remove",
+    "allow-ask-clear",
+    "allow-confirm",
+    "allow-set-dry-run"
+  ]
+}

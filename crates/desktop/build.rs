@@ -1,0 +1,25 @@
+//! Generates the Windows resources and the permission for each command the
+//! window may call. Only commands listed here can be allowed in a capability.
+
+/// Every command the window calls; keep in step with `main.rs`.
+const COMMANDS: &[&str] = &[
+    "poll",
+    "open_drive",
+    "rescan",
+    "select",
+    "open",
+    "crumb",
+    "culprit",
+    "focus",
+    "filter",
+    "reveal",
+    "ask_remove",
+    "ask_clear",
+    "confirm",
+    "set_dry_run",
+];
+
+fn main() {
+    let manifest = tauri_build::AppManifest::new().commands(COMMANDS);
+    tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest)).expect("tauri-build failed");
+}

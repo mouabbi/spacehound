@@ -1,13 +1,25 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/cli"]
+members = ["crates/core", "crates/cli", "crates/desktop"]
+# Plain `cargo build` and `cargo test` skip the desktop app, which takes long
+# to build; build it with `-p spacehound-desktop`.
+default-members = ["crates/core", "crates/cli"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
 authors = ["Mohamed Ouabbi"]
-rust-version = "1.85"
+rust-version = "1.88"
+repository = "https://github.com/mouabbi/spacehound"
+readme = "README.md"
+keywords = ["disk", "storage", "windows", "cleanup", "tui"]
+categories = ["command-line-utilities", "filesystem"]
+
+[workspace.dependencies]
+# Keep this version equal to the one above: crates.io needs it to publish the
+# terminal app. See docs/RELEASING.md.
+spacehound-core = { path = "crates/core", version = "0.1.0" }
 
 [profile.release]
 lto = true
