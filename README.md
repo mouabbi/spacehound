@@ -40,8 +40,8 @@ A terminal app and a desktop app for Windows 10 and 11, written in Rust.
 | Feature | What it does |
 | --- | --- |
 | **Finds the culprit** | Under every big folder it shows where the space actually is, following the biggest subfolder down: `└ mostly in app\node_modules\  31.2 GB · 77%  junk`. One key or click takes you there. |
-| **Labels with reasons** | Each item is tagged `junk`, `unused` or `system`, or left as yours, with a one-line reason: *rebuilds with npm install*, *installer · not needed once installed*, *hibernation file · powercfg /h off (as administrator) removes it*. |
-| **Last used** | Every item shows when it was last opened or changed, so a folder nobody has touched in two years stands out. |
+| **Labels with reasons** | Each item is tagged `junk`, `unused`, `system` or `installed app`, or left as yours, with a one-line reason: *rebuilds with npm install*, *installer · not needed once installed*, *hibernation file · powercfg /h off (as administrator) removes it*. |
+| **Last used** | Every item shows when it was last opened or changed, so a folder nobody has touched in two years stands out. A folder is dated by the newest change inside it, and an app's folder by when you last started the app. |
 | **Every drive** | C:, your other internal drives and USB drives each get their own scan. |
 | **Clears safely** | Caches and the Recycle Bin are cleared for good. Everything else goes to the Recycle Bin, so you can restore it. Nothing is removed until you confirm: a second keypress in the terminal, a dialog in the desktop app. |
 | **Terminal or window** | A keyboard-and-mouse terminal app, and a desktop app with an installer. Both use the same core and the same safety rules. |
@@ -132,6 +132,7 @@ spacehound --version    # show the version
 | `v` / `V` / `1`–`9` | next / previous / drive 1–9 | next / previous / drive 1–9 |
 | `Tab` | switch panes | switch panes |
 | `r` | rescan | rescan |
+| `?` | show every key | show every key |
 | `q` / `Ctrl+C` | quit | quit |
 
 Drives are numbered as `spacehound --drives` lists them.
@@ -140,11 +141,12 @@ The mouse works too: the drive names, the disk meter, categories, rows, the brea
 
 ### Desktop app
 
-The desktop app shows the same scan in a window. Click a drive on the left, then a category or a block of the disk bar. Click an item to see its details and actions; double-click a folder, or press **Open**, to look inside. Each item has **Show in Explorer**, folders also have **Open**, and when an item may be removed there is **Move to Recycle Bin** (or **Delete for good** in Caches and the Recycle Bin). The **Junk & unused** filter hides everything else, and the green button at the top clears everything that is safe to clear.
+The desktop app shows the same scan in a window. If its usual size does not fit your screen, it opens maximized. Click a drive on the left, then a category or a block of the disk bar. Click an item to see its details and actions; double-click a folder, or press **Open**, to look inside. Each item has **Show in Explorer**, folders also have **Open**, and when an item may be removed there is **Move to Recycle Bin** (or **Delete for good** in Caches and the Recycle Bin). The **Junk & unused** filter hides everything else, and the green button at the top clears everything that is safe to clear.
 
 - Every removal opens a confirmation dialog first. *Cancel* has the focus.
-- The **Dry run** checkbox makes removals only pretend. Started with `--dry-run`, dry run stays on for the whole session.
+- The **Dry run** checkbox makes removals only pretend, and a banner stays at the top while it is on. Started with `--dry-run`, dry run stays on for the whole session.
 - To try it on the demo PC, run `& "$env:LOCALAPPDATA\spacehound\spacehound-desktop.exe" --demo` in PowerShell (that is where the setup `.exe` installs it).
+- `↑` `↓` move through the list, `Home` `End` jump to the first or last item, and `Enter` opens one.
 - `Backspace` or `Alt+←` goes up one folder. (In the terminal app, `Backspace` removes instead; use `←` or `Esc` to go up there.)
 
 ## How it works
@@ -172,9 +174,21 @@ The headline and the disk meter use the drive's own usage figures. Category size
 | `junk` | Rebuilds by itself or is a leftover. Removing it loses nothing. | `node_modules`, `.next`, `__pycache__`, `.vs`, installers (`.msi`, `.iso` and similar anywhere, `*setup*.exe` or `*install*.exe` in Downloads), caches, the Recycle Bin |
 | `unused` | Probably not needed, but your call. | build output (`target`, `dist`, `build`, `out`, `obj`), `.venv`, archives in Downloads, screenshots and screen recordings older than two weeks, iPhone backups, anything not touched in a year |
 | `system` | A tool manages it; removing it by hand breaks the tool. The reason says what to use instead. | installed programs, Docker and WSL disks, Ollama models, Scoop, rustup toolchains, the page file |
+| `installed app` | An app installed outside `Program Files`, found in Windows' list of installed programs. Uninstall it instead of deleting its folder; its caches can still be cleared. (The terminal's list shows it as `app`.) | apps in `AppData`, such as CapCut or Discord |
 | *(none)* | Yours and in use. | everything else |
 
 The rules live in [`crates/core/src/classify.rs`](crates/core/src/classify.rs). They are deliberately conservative. Pull requests with new patterns are welcome.
+
+### Dates
+
+- A file shows when it was last changed, or when it was last opened if Windows records that. Windows can be set not to record when files are opened; then spacehound only uses changes.
+- A folder shows the newest change anywhere inside it, never the folder's own date, which can be years older than its files.
+- An app's folder also counts when a program inside it was last started, from the record Windows keeps for the Start menu (*app opened 3 days ago*).
+- By date alone, an item is called `unused` only after a year without being opened or changed. A folder that has not been measured yet is never called unused because of its own date.
+
+### Progress
+
+While a drive is scanned, both apps show what has been measured out of about what the drive uses, and how long it has taken. From the second scan of a drive on, they also say about how long is left, based on how long the last scan took. There is no percent: a few big files measure fast and millions of small ones slowly, so bytes say little about time left.
 
 ### Culprits
 
@@ -193,8 +207,11 @@ spacehound deletes files, so the rules are strict. Both apps share them, because
 **What it never removes**
 
 - System data, and anything inside `C:\Windows`, `ProgramData\Microsoft` or Store app data (`AppData\Local\Packages`).
-- These folders themselves: your `AppData`, the `Microsoft` folders in it, browser profile folders, `.ssh` and `.gnupg`. Single items inside them can still be moved to the Recycle Bin after you confirm, so look before you remove.
+- Anything inside these sealed folders, or the folders themselves: `.ssh` and `.gnupg` (also `%APPDATA%\gnupg`), the profile folders of Chrome, Edge, Brave, Vivaldi, Chromium and Opera, Firefox's `Mozilla` folder in `AppData\Roaming`, and the `Microsoft` folders in `AppData\Local` and `AppData\Roaming`. The one exception is a cache folder spacehound clears on its own inside them (the browsers' `Cache` and `Code Cache`, Windows' `INetCache`).
+- Your `AppData` folder itself. Leftover folders of uninstalled apps inside `AppData\Local` and `AppData\Roaming` can still be moved to the Recycle Bin after you confirm, so look before you remove.
 - Installed programs and Store apps: `Program Files`, `Program Files (x86)`, `WindowsApps` and similar folders, **on every drive**. Uninstall them in *Settings › Apps*.
+- Apps installed elsewhere, such as in `AppData` (CapCut, Discord and the like), and any folder that holds one. spacehound finds them in Windows' list of installed programs. Uninstall them in *Settings › Apps* or with their own uninstaller. Their cache folders can still be cleared.
+- Installer caches (`Package Cache`), which programs need to repair or uninstall themselves.
 - Folders a tool manages: Docker's disk, Scoop apps, rustup toolchains and programs installed in `AppData\Local\Programs`. The reason says what to use instead.
 - The folders the scan starts from, such as Documents or Downloads themselves, and any folder above them or above a protected folder. It only removes items inside them.
 - Other accounts' Recycle Bins. Only your own is ever emptied, even when you run as administrator.
@@ -205,6 +222,8 @@ spacehound deletes files, so the rules are strict. Both apps share them, because
 `--dry-run` and `--demo` never touch the disk.
 
 spacehound makes no network requests of its own: it sends no telemetry and does not check for updates. The desktop app's window is only allowed to talk to the app itself.
+
+On your PC, it reads (and never changes) Windows' list of installed programs and the Start menu's record of when each program was last started, to label and date app folders. It keeps one small file of its own, `%LOCALAPPDATA%\spacehound\scans.json`, which keeps how long the last scan of each drive took and how much it measured.
 
 ## FAQ
 
@@ -270,6 +289,9 @@ crates/
     layout.rs      which folders count toward which category, what is protected
     categories.rs  the categories
     classify.rs    junk / unused / system labels and their reasons
+    apps.rs        installed apps outside Program Files
+    launches.rs    when each program was last started
+    history.rs     how long the last scan of each drive took
     browse.rs      folder listing, culprits, last-used dates, reveal, remove
     clean.rs       clearing a whole category
     recycle.rs     reading the Recycle Bin

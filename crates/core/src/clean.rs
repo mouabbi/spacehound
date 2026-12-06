@@ -166,6 +166,55 @@ mod tests {
     }
 
     #[test]
+    fn clears_a_cache_inside_a_sealed_folder_but_nothing_else_there() {
+        let base = temp_folder("clean-sealed");
+        let profile = base.join("profile");
+        let cache = profile.join("Cache");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join("f_0001"), b"junk").unwrap();
+        fs::write(profile.join("Login Data"), b"keep").unwrap();
+        let l = layout(&base, vec![Root::new(cache.clone(), CategoryId::Caches)], vec![]).seal(vec![profile.clone()]);
+
+        let items = plan(CategoryId::Caches, &[], &l);
+        assert_eq!(items.len(), 1);
+        let result = run(&items, &l);
+        assert!(result.skipped.is_empty(), "{:?}", result.skipped);
+        assert!(!cache.join("f_0001").exists());
+        assert!(profile.join("Login Data").exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn skips_what_a_sealed_folder_inside_a_cache_keeps() {
+        let base = temp_folder("clean-sealed-inside");
+        let cache = base.join("cache");
+        let keys = cache.join("app").join("keys");
+        fs::create_dir_all(&keys).unwrap();
+        fs::write(keys.join("id_rsa"), b"keep").unwrap();
+        let l = layout(&base, vec![Root::new(cache.clone(), CategoryId::Caches)], vec![]).seal(vec![keys.clone()]);
+
+        let result = run(&[item(keys.join("id_rsa"))], &l);
+        assert_eq!(result.skipped[0].why, PROTECTED);
+        assert!(keys.join("id_rsa").exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn every_cache_and_bin_root_on_the_system_drive_stays_clearable() {
+        let l = crate::test_util::system_layout();
+        let mut checked = 0;
+        for category in [CategoryId::Caches, CategoryId::Trash] {
+            for root in l.roots_of(category) {
+                let inside = item(root.path.join("f_0001"));
+                assert_eq!(risky(&inside.path, &l), None, "{}", root.path.display());
+                assert_eq!(refusal(category, &inside, &l), None, "{}", root.path.display());
+                checked += 1;
+            }
+        }
+        assert!(checked >= 20, "only {checked} roots checked");
+    }
+
+    #[test]
     fn skips_links_and_items_reached_through_them() {
         let base = temp_folder("clean-links");
         let outside = base.join("outside");

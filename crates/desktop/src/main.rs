@@ -12,7 +12,7 @@ mod engine;
 
 use std::sync::{Mutex, MutexGuard};
 
-use tauri::State;
+use tauri::{Manager, PhysicalSize, State, WebviewWindow};
 
 use engine::{Confirmation, Engine, Options, View, parse_category};
 
@@ -101,6 +101,32 @@ fn set_dry_run(state: Shared<'_>, on: bool) -> Result<(), String> {
     engine(&state).set_dry_run(on)
 }
 
+/// The window's inside size that fits a screen area, or None when it already
+/// fits: the outside (frame and title bar included) is kept within `area`.
+fn fitted(outer: PhysicalSize<u32>, inner: PhysicalSize<u32>, area: PhysicalSize<u32>) -> Option<PhysicalSize<u32>> {
+    if outer.width <= area.width && outer.height <= area.height {
+        return None;
+    }
+    let frame_w = outer.width.saturating_sub(inner.width);
+    let frame_h = outer.height.saturating_sub(inner.height);
+    Some(PhysicalSize::new(outer.width.min(area.width).saturating_sub(frame_w), outer.height.min(area.height).saturating_sub(frame_h)))
+}
+
+/// Keeps the window on the screen. Its usual size is taller than a laptop's
+/// 1080p screen at 150% (1280x720 with the taskbar taking some): Windows
+/// would leave its bottom, and most of the item list, below the edge. Such a
+/// window opens maximized, and is restored to a size that fits.
+fn fit_to_screen(window: &WebviewWindow) {
+    let (Ok(Some(monitor)), Ok(outer), Ok(inner)) = (window.current_monitor(), window.outer_size(), window.inner_size()) else {
+        return;
+    };
+    if let Some(size) = fitted(outer, inner, monitor.work_area().size) {
+        let _ = window.set_size(size);
+        let _ = window.center();
+        let _ = window.maximize();
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |flag: &str| args.iter().any(|a| a == flag);
@@ -109,6 +135,12 @@ fn main() {
 
     let result = tauri::Builder::default()
         .manage(Mutex::new(engine))
+        .setup(|app| {
+            if let Some(window) = app.get_webview_window("main") {
+                fit_to_screen(&window);
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             poll,
             open_drive,
@@ -129,5 +161,22 @@ fn main() {
     if let Err(error) = result {
         eprintln!("spacehound: {error}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_too_big_for_the_screen_is_made_to_fit() {
+        let size = PhysicalSize::new;
+        // 1280x820 at 150% on a 1080p screen whose taskbar leaves 1920x1032.
+        let outer = size(1932, 1271);
+        let inner = size(1920, 1230);
+        assert_eq!(fitted(outer, inner, size(1920, 1032)), Some(size(1908, 991)));
+        // Room to spare: left alone.
+        assert_eq!(fitted(size(1296, 860), size(1280, 820), size(2560, 1400)), None);
+        assert_eq!(fitted(size(1296, 860), size(1280, 820), size(1296, 860)), None);
     }
 }

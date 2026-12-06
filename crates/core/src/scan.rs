@@ -6,12 +6,14 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::categories::{CategoryId, PerCategory};
 use crate::drives::{Space, disk_space};
+use crate::history::{self, Estimate, PastScan};
 use crate::layout::Layout;
 use crate::paths::{key, name};
 use crate::sys::{file_bytes, is_link};
@@ -44,6 +46,9 @@ pub struct ScanSnapshot {
     pub current: String,
     /// Folders this account may not read.
     pub blocked: Vec<PathBuf>,
+    /// The last full scan of this drive, when one finished before: how long
+    /// this one will probably take. See [`ScanSnapshot::estimate`].
+    pub past: Option<PastScan>,
 }
 
 impl Default for ScanSnapshot {
@@ -56,6 +61,7 @@ impl Default for ScanSnapshot {
             items: std::array::from_fn(|_| Vec::new()),
             current: String::new(),
             blocked: Vec::new(),
+            past: None,
         }
     }
 }
@@ -74,6 +80,12 @@ impl ScanSnapshot {
         self.space.used.saturating_sub(self.measured)
     }
 
+    /// How far along this scan is after `elapsed`, judged by how long the
+    /// last scan of the drive took. None when there was no last scan.
+    pub fn estimate(&self, elapsed: Duration) -> Option<Estimate> {
+        self.past.as_ref().map(|past| history::estimate(past, self.measured, elapsed))
+    }
+
     fn add(&mut self, category: CategoryId, bytes: u64) {
         self.sizes[category.index()] += bytes;
         self.measured += bytes;
@@ -86,19 +98,33 @@ impl ScanSnapshot {
     }
 }
 
-/// Bytes in a folder and everything inside it, and whether the folder itself
-/// could not be read. Links and junctions are not followed.
+/// Bytes in a folder and everything inside it, the newest change in there,
+/// and whether the folder itself could not be read. Links and junctions are
+/// not followed.
 pub struct Measure {
     pub bytes: u64,
     pub denied: bool,
+    /// The latest modified time of anything inside, in milliseconds since
+    /// 1970: what "last changed" means for a folder. A folder's own time only
+    /// moves when something is added to it or taken out, so an app folder
+    /// made in 2024 whose files changed today would otherwise look untouched.
+    /// None when nothing inside has a time (an empty folder).
+    pub newest: Option<i64>,
+}
+
+/// When a file or folder was last modified, in milliseconds since 1970.
+pub fn modified_ms(md: &fs::Metadata) -> Option<i64> {
+    let since = md.modified().ok()?.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    i64::try_from(since.as_millis()).ok()
 }
 
 pub fn dir_size(path: &Path, cancel: &AtomicBool) -> Measure {
     let entries = match fs::read_dir(path) {
         Ok(entries) => entries,
-        Err(error) => return Measure { bytes: 0, denied: error.kind() == ErrorKind::PermissionDenied },
+        Err(error) => return Measure { bytes: 0, denied: error.kind() == ErrorKind::PermissionDenied, newest: None },
     };
     let mut bytes = 0;
+    let mut newest = None;
     let mut folders = Vec::new();
     for entry in entries.flatten() {
         if cancel.load(Ordering::Relaxed) {
@@ -108,14 +134,21 @@ pub fn dir_size(path: &Path, cancel: &AtomicBool) -> Measure {
         if is_link(&md) {
             continue;
         }
+        newest = newest.max(modified_ms(&md));
         if md.is_dir() {
             folders.push(entry.path());
         } else {
             bytes += file_bytes(&md);
         }
     }
-    bytes += folders.par_iter().map(|folder| dir_size(folder, cancel).bytes).sum::<u64>();
-    Measure { bytes, denied: false }
+    let (inner, inner_newest) = folders
+        .par_iter()
+        .map(|folder| {
+            let measure = dir_size(folder, cancel);
+            (measure.bytes, measure.newest)
+        })
+        .reduce(|| (0, None), |a, b| (a.0 + b.0, a.1.max(b.1)));
+    Measure { bytes: bytes + inner, denied: false, newest: newest.max(inner_newest) }
 }
 
 /// A scan running on its own threads. The screen reads it whenever `version` moves.
@@ -196,8 +229,13 @@ pub fn start_scan(layout: &Layout) -> ScanHandle {
 }
 
 fn run(layout: &Layout, handle: &ScanHandle) {
+    let started = Instant::now();
     let space = disk_space(&layout.drive);
-    handle.update(|s| s.space = space);
+    let past = if layout.remembers_scans() { history::last_scan(layout.drive.letter) } else { None };
+    handle.update(|s| {
+        s.space = space;
+        s.past = past;
+    });
 
     let mut units = Vec::new();
     let mut roots = layout.roots.clone();
@@ -219,6 +257,7 @@ fn run(layout: &Layout, handle: &ScanHandle) {
         if handle.cancelled() {
             return;
         }
+        crate::browse::remember_newest(&unit.path, measure.newest);
         let current = unit.path.to_string_lossy().into_owned();
         handle.update(|s| {
             s.current = current;
@@ -239,15 +278,20 @@ fn run(layout: &Layout, handle: &ScanHandle) {
     // Windows: the system itself, restore points, and folders this account
     // may not read.
     let after = disk_space(&layout.drive);
+    let mut measured = 0;
     handle.update(|s| {
         if after.total > 0 {
             s.space = after;
         }
+        measured = s.measured;
         let rest = s.unmeasured();
         s.sizes[CategoryId::System.index()] += rest;
         s.current.clear();
         s.phase = Phase::Done;
     });
+    if layout.remembers_scans() {
+        history::remember_scan(layout.drive.letter, PastScan { seconds: started.elapsed().as_secs_f64(), bytes: measured });
+    }
 }
 
 /// Lists a folder: loose files are counted at once, each subfolder is queued
@@ -321,6 +365,30 @@ mod tests {
         let measure = dir_size(&dir, &AtomicBool::new(false));
         assert_eq!(measure.bytes, 4000);
         assert!(!measure.denied);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn finds_the_newest_change_deep_inside() {
+        use crate::test_util::{set_age, temp_folder};
+        let dir = temp_folder("newest");
+        let deep = dir.join("Apps").join("7.1");
+        fs::create_dir_all(&deep).unwrap();
+        set_age(&dir.join("old.txt"), 800);
+        let fresh = set_age(&deep.join("fresh.dat"), 2);
+        set_age(&deep, 700);
+        set_age(&dir.join("Apps"), 700);
+        set_age(&dir, 750);
+        assert_eq!(dir_size(&dir, &AtomicBool::new(false)).newest, Some(fresh));
+
+        // A folder's own time counts inside its parent: something was added to it or taken out.
+        let moved = set_age(&deep, 1);
+        assert_eq!(dir_size(&dir, &AtomicBool::new(false)).newest, Some(moved));
+
+        // An empty folder has nothing inside to date.
+        let empty = dir.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert_eq!(dir_size(&empty, &AtomicBool::new(false)).newest, None);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

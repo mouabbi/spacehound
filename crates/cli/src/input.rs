@@ -29,12 +29,14 @@ pub enum Cmd {
     PrevDrive,
     Drive(usize),
     Rescan,
+    Help,
     Quit,
 }
 
 pub fn run(app: &mut App, cmd: Cmd) {
     match cmd {
         Cmd::Quit => app.quit = true,
+        Cmd::Help => app.help = !app.help,
         Cmd::Rescan => app.rescan(),
         Cmd::Filter => app.toggle_junk_only(),
         Cmd::NextDrive => app.next_drive(1),
@@ -95,6 +97,13 @@ pub fn key(app: &mut App, event: KeyEvent) {
     if ctrl || event.modifiers.contains(KeyModifiers::ALT) {
         return;
     }
+    // The list of keys covers the view: ?, q and Esc close it, nothing else acts.
+    if app.help {
+        if matches!(event.code, KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Esc) {
+            app.help = false;
+        }
+        return;
+    }
     let cmd = match event.code {
         KeyCode::Char('q') => Cmd::Quit,
         KeyCode::Char('r') => Cmd::Rescan,
@@ -115,12 +124,19 @@ pub fn key(app: &mut App, event: KeyEvent) {
         KeyCode::Char('o') | KeyCode::Char(' ') => Cmd::Reveal,
         KeyCode::Backspace | KeyCode::Delete | KeyCode::Char('d') => Cmd::Remove,
         KeyCode::Char('c') => Cmd::Clear,
+        KeyCode::Char('?') => Cmd::Help,
         _ => return,
     };
     run(app, cmd);
 }
 
 pub fn mouse(app: &mut App, ui: &Ui, event: MouseEvent) {
+    if app.help {
+        if matches!(event.kind, MouseEventKind::Down(_)) {
+            app.help = false;
+        }
+        return;
+    }
     let hit = ui.hit(event.column, event.row);
     match event.kind {
         MouseEventKind::Down(MouseButton::Left) => match hit {
@@ -156,5 +172,36 @@ pub fn mouse(app: &mut App, ui: &Ui, event: MouseEvent) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::Options;
+
+    fn press(app: &mut App, code: KeyCode) {
+        key(app, KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn q_closes_the_keys_before_it_quits() {
+        let mut app = App::new(Options { demo: true, dry_run: false, drive: None });
+        press(&mut app, KeyCode::Char('?'));
+        assert!(app.help);
+        // Keys under the overlay do nothing.
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char('f'));
+        assert!(!app.junk_only);
+        press(&mut app, KeyCode::Char('q'));
+        assert!(!app.help && !app.quit);
+        press(&mut app, KeyCode::Char('?'));
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.help && !app.quit);
+        press(&mut app, KeyCode::Char('?'));
+        press(&mut app, KeyCode::Char('?'));
+        assert!(!app.help);
+        press(&mut app, KeyCode::Char('q'));
+        assert!(app.quit);
     }
 }

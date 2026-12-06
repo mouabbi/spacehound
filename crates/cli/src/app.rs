@@ -9,9 +9,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
+use spacehound_core::apps::{self, InstalledApps};
 use spacehound_core::browse::{self, Culprit, ListHandle};
 use spacehound_core::categories::{CLEARABLE, CategoryId};
-use spacehound_core::classify::{Label, Usage, Verdict, classify, now_ms};
+use spacehound_core::classify::{Label, Usage, Verdict, classify_with, now_ms};
 use spacehound_core::drives::{self, Drive, Space};
 use spacehound_core::format::{size, tilde};
 use spacehound_core::layout::{self, Layout};
@@ -117,9 +118,16 @@ pub struct App {
     /// One line about the last action.
     pub note: Option<String>,
     pub usage: HashMap<PathBuf, Usage>,
+    /// The programs installed on this PC, which labels go by: their folders
+    /// are labelled "installed app". None on the made-up PC.
+    pub apps: Arc<InstalledApps>,
     pub culprits: HashMap<PathBuf, CulpritState>,
     pub junk_only: bool,
+    /// True while the list of keys is open over the view.
+    pub help: bool,
     pub quit: bool,
+    /// When the scan on screen started, for the time it has taken so far.
+    pub scan_started: Instant,
     /// First line of the detail list on screen.
     pub scroll: usize,
 
@@ -162,9 +170,12 @@ impl App {
             freed: 0,
             note: None,
             usage: HashMap::new(),
+            apps: Arc::default(),
             culprits: HashMap::new(),
             junk_only: false,
+            help: false,
             quit: false,
+            scan_started: Instant::now(),
             scroll: 0,
             scans: HashMap::new(),
             scan_handle: None,
@@ -188,6 +199,18 @@ impl App {
     /// True when nothing is deleted for real.
     pub fn pretend(&self) -> bool {
         self.opts.demo || self.opts.dry_run
+    }
+
+    /// Added to what a key would delete when nothing is deleted for real:
+    /// the same words as usual, so the dry run shows what a real run does.
+    pub fn marker(&self) -> &'static str {
+        if self.opts.demo {
+            " (demo)"
+        } else if self.opts.dry_run {
+            " (dry run)"
+        } else {
+            ""
+        }
     }
 
     pub fn home(&self) -> PathBuf {
@@ -294,8 +317,10 @@ impl App {
         if self.scan.phase != Phase::Done && self.stack.is_empty() {
             return;
         }
-        let missing: Vec<PathBuf> =
-            self.all_entries().into_iter().take(MAX_ROWS).map(|i| i.path).filter(|p| !self.usage.contains_key(p)).collect();
+        // A folder dated by its own time only is asked again: once it is
+        // measured, the newest change inside it is known.
+        let known = |p: &PathBuf| self.usage.get(p).is_some_and(|u| u.kind.telling());
+        let missing: Vec<PathBuf> = self.all_entries().into_iter().take(MAX_ROWS).map(|i| i.path).filter(|p| !known(p)).collect();
         if !missing.is_empty() {
             if self.opts.demo {
                 for path in missing {
@@ -416,6 +441,8 @@ impl App {
     fn load(&mut self) {
         let Some(drive) = self.drives.get(self.drive).cloned() else { return };
         let layout = if self.opts.demo { demo::demo_layout(&drive) } else { layout::layout_for(&drive) };
+        // Read again by layout_for, so an app installed since is seen.
+        self.apps = if self.opts.demo { Arc::default() } else { apps::installed() };
         let handle = if let Some(cached) = self.scans.get(&drive.id) {
             self.scan = cached.clone();
             self.touch();
@@ -425,6 +452,9 @@ impl App {
         } else {
             Some(scan::start_scan(&layout))
         };
+        if handle.is_some() {
+            self.scan_started = Instant::now();
+        }
         self.layout = Some(layout);
         self.scan_version = 0;
         self.scan_handle = handle;
@@ -502,7 +532,12 @@ impl App {
     }
 
     pub fn label(&self, item: &Item) -> Label {
-        classify(item, self.selected, self.usage.get(&item.path), now_ms())
+        self.label_with(item, self.usage.get(&item.path))
+    }
+
+    /// The label for an item, with the given date.
+    pub fn label_with(&self, item: &Item, usage: Option<&Usage>) -> Label {
+        classify_with(item, self.selected, usage, now_ms(), &self.apps)
     }
 
     /// Every entry of the list on screen, including those past the drawing limit.
@@ -682,17 +717,16 @@ impl App {
         let Some(item) = item else { return Some("Nothing selected.".into()) };
         let Some(layout) = &self.layout else { return Some("Still working out this drive.".into()) };
         if let Some(why) = &layout.look_only {
-            let mut text = why.clone();
-            if let Some(first) = text.get(0..1) {
-                text.replace_range(0..1, &first.to_uppercase());
-            }
-            return Some(text + ".");
+            return Some(capitalize(why) + ".");
         }
         if self.selected == CategoryId::System {
             return Some("Windows manages System data · the label says how to shrink it.".into());
         }
         if self.opts.demo {
-            return None;
+            // The made-up PC has no installers to ask; go by the label
+            // instead, as the desktop app does.
+            let label = self.label(item);
+            return (label.verdict == Verdict::System).then(|| capitalize(&label.reason) + ".");
         }
         browse::cannot_remove(&item.path, layout)
     }
@@ -1000,6 +1034,12 @@ impl App {
     pub fn stop(&mut self) {
         self.stop_work();
     }
+}
+
+/// "Read-only drive" from "read-only drive".
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map(|c| c.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default()
 }
 
 fn paths_name(path: &Path) -> String {

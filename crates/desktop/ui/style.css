@@ -21,6 +21,7 @@
 }
 
 * { box-sizing: border-box; }
+* { scrollbar-width: thin; scrollbar-color: #3a3a42 transparent; }
 
 html, body {
   margin: 0;
@@ -74,8 +75,15 @@ button:focus-visible, input:focus-visible, .card:focus-visible { outline: 2px so
 .meter > span { display: block; height: 100%; }
 
 .side-foot { margin-top: auto; display: flex; flex-direction: column; gap: 10px; padding: 0 8px; }
-.toggle { display: flex; align-items: center; gap: 10px; color: var(--soft); min-height: 44px; cursor: pointer; }
-.toggle input { accent-color: var(--amber); width: 16px; height: 16px; margin: 0; }
+.toggle {
+  display: flex; align-items: center; gap: 10px; color: var(--soft); min-height: 44px; cursor: pointer;
+  margin: 0 -8px; padding: 6px 8px; border: 1px solid transparent; border-radius: 8px;
+}
+.toggle:hover { background: #16161a; }
+.toggle.on { background: #1d1a10; border-color: #3a2f10; color: var(--amber); font-weight: 600; }
+.toggle input { accent-color: var(--amber); width: 16px; height: 16px; margin: 0; flex: none; }
+.toggle-text { display: flex; flex-direction: column; line-height: 1.35; }
+.toggle-hint { font-size: 12px; font-weight: 400; color: var(--faint); }
 .ghost {
   background: transparent; border: 1px solid var(--line-strong); border-radius: 8px; color: var(--soft);
   padding: 10px 12px; text-align: left; display: flex; align-items: center; gap: 8px; min-height: 44px;
@@ -88,15 +96,24 @@ button:focus-visible, input:focus-visible, .card:focus-visible { outline: 2px so
 
 /* ---- main ------------------------------------------------------------------- */
 
+/* The header, banners, bar and categories stay put; only the item list
+   scrolls. When the window is too short to leave the list some room, the page
+   scrolls too, just far enough to show it: nothing is out of reach. */
 .main {
-  flex: 1 1 auto; min-width: 0; overflow-y: auto; padding: 28px 32px;
-  display: flex; flex-direction: column; gap: 20px;
+  flex: 1 1 auto; min-width: 0; min-height: 0; overflow-y: auto; padding: 24px 32px;
+  display: flex; flex-direction: column; gap: 16px;
   /* The page is redrawn often; keep the scroll position where the user left it. */
   overflow-anchor: none;
 }
+.head, .banners, .usage { flex: none; }
 
-.head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 16px; }
-.head h1 { margin: 0; font-size: 28px; font-weight: 700; letter-spacing: -0.02em; display: flex; align-items: center; gap: 12px; }
+.head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; }
+.head > :first-child { flex: 1 1 auto; min-width: 0; }
+.head > #safe { flex: none; }
+.head h1 {
+  margin: 0; font-size: 28px; font-weight: 700; letter-spacing: -0.02em;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px;
+}
 .sub { margin: 6px 0 0; color: var(--muted); }
 .badge { font-size: 12px; font-weight: 600; border-radius: 999px; padding: 3px 10px; letter-spacing: 0; }
 .badge.dry { background: #3a2f10; color: var(--amber); }
@@ -114,18 +131,24 @@ button:focus-visible, input:focus-visible, .card:focus-visible { outline: 2px so
 }
 .btn-green:hover:not(:disabled) { background: #6ee79a; }
 
-.banners { display: flex; flex-direction: column; gap: 8px; }
+/* One line each, so the item list keeps its room; the tooltip has the rest.
+   Errors and notes may wrap: they are read once and closed. */
+.banners { display: flex; flex-direction: column; gap: 6px; }
 .banner {
-  border-radius: 10px; padding: 10px 14px; display: flex; align-items: center; gap: 12px;
+  position: relative; overflow: hidden; border-radius: 8px; padding: 5px 12px; min-height: 34px;
+  display: flex; align-items: center; gap: 10px;
   border: 1px solid var(--line-strong); background: var(--raised); color: var(--soft);
 }
-.banner .grow { flex: 1; min-width: 0; }
-.banner .path { font-family: var(--mono); font-size: 12px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; }
+.banner .grow { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 12px; }
+.banner .text { flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.banner .path { flex: 1 1 0; min-width: 0; font-family: var(--mono); font-size: 12px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.banner.error .text, .banner.note .text { white-space: normal; }
 .banner.info { border-color: #26324d; background: #121826; }
 .banner.error { border-color: #5a2020; background: #2a1212; color: #fca5a5; }
 .banner.warn { border-color: #3a2f10; background: #1d1a10; color: var(--amber); }
-.banner.work { border-color: #2e2e35; }
-.close { background: none; border: 0; color: inherit; font-size: 18px; line-height: 1; padding: 4px 6px; opacity: 0.7; }
+.banner.work, .banner.scan { border-color: #2e2e35; }
+.banner.dry { border-color: #5a4818; background: #2a220c; color: var(--amber); font-weight: 600; }
+.close { background: none; border: 0; color: inherit; font-size: 18px; line-height: 1; padding: 2px 6px; opacity: 0.7; }
 .close:hover { opacity: 1; }
 
 .spinner {
@@ -134,26 +157,42 @@ button:focus-visible, input:focus-visible, .card:focus-visible { outline: 2px so
 }
 @keyframes spin { to { transform: rotate(360deg); } }
 
+/* A scan's moving bar along the banner's bottom edge: busy, with no percent to promise. */
+.sweep { position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: #26262c; overflow: hidden; }
+.sweep::after {
+  content: ""; position: absolute; top: 0; bottom: 0; left: 0; width: 30%; background: var(--amber);
+  animation: sweep 1.4s ease-in-out infinite;
+}
+@keyframes sweep { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+@media (prefers-reduced-motion: reduce) {
+  .sweep::after { animation: none; width: 100%; opacity: 0.5; }
+  .spinner { animation-duration: 3s; }
+}
+
 /* ---- usage bar -------------------------------------------------------------- */
 
-.usage { display: flex; flex-direction: column; gap: 10px; }
-.bar { display: flex; height: 34px; border-radius: 8px; overflow: hidden; gap: 2px; background: var(--bg); }
+/* The bar and its hint share one row. The hint has a fixed width so the bar
+   does not change size while the mouse moves over it. */
+.usage { display: flex; align-items: center; gap: 16px; }
+.bar { flex: 1 1 auto; min-width: 0; display: flex; height: 26px; border-radius: 7px; overflow: hidden; gap: 2px; background: var(--bg); }
 .seg { border: 0; padding: 0; min-width: 0; height: 100%; transition: width 0.25s ease; }
 .seg:hover { filter: brightness(1.15); }
 .seg.selected { outline: 2px solid var(--fg); outline-offset: -2px; }
 .seg.free { flex: 1 1 auto; background: #1c1c21; cursor: default; }
 .hint { font-size: 12px; color: var(--faint); min-height: 16px; }
+.usage .hint { flex: 0 0 170px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* ---- categories ------------------------------------------------------------- */
 
-.body { display: flex; flex-wrap: wrap; gap: 24px; align-items: flex-start; }
+.body { flex: 1 1 0; min-height: 360px; display: flex; gap: 20px; align-items: flex-start; }
 .cats {
-  flex: 1 1 260px; max-width: 340px; background: var(--panel); border: 1px solid var(--line);
-  border-radius: 14px; padding: 8px; display: flex; flex-direction: column;
+  flex: 0 0 clamp(220px, 28%, 320px); max-height: 100%; overflow-y: auto; background: var(--panel);
+  border: 1px solid var(--line); border-radius: 14px; padding: 6px; display: flex; flex-direction: column;
 }
+.cats > * { flex: none; }
 .cat {
   display: flex; align-items: center; gap: 12px; background: transparent; border: 0;
-  padding: 10px 12px; border-radius: 8px; min-height: 44px; text-align: left;
+  padding: 7px 12px; border-radius: 8px; min-height: 38px; text-align: left;
 }
 .cat:hover { background: #18181c; }
 .cat.selected { background: #1f2a2a; color: var(--bright); font-weight: 600; }
@@ -162,38 +201,53 @@ button:focus-visible, input:focus-visible, .card:focus-visible { outline: 2px so
 .cat-size { font-family: var(--mono); color: var(--soft); }
 .cat.selected .cat-size { color: var(--bright); }
 .tag-safe { color: var(--green); font-size: 12px; margin-left: 6px; font-weight: 400; }
-.divider { height: 1px; background: var(--line); margin: 6px 12px; }
+.divider { height: 1px; background: var(--line); margin: 4px 12px; }
 
 /* ---- detail ----------------------------------------------------------------- */
 
 .detail {
-  flex: 999 1 440px; min-width: 0; background: var(--panel); border: 1px solid var(--line);
-  border-radius: 14px; padding: 20px; display: flex; flex-direction: column; gap: 14px;
+  flex: 1 1 0; min-width: 0; align-self: stretch; overflow: hidden; background: var(--panel); border: 1px solid var(--line);
+  border-radius: 14px; padding: 16px 20px 0; display: flex; flex-direction: column; gap: 10px;
 }
-.detail-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.detail-top { flex: none; display: flex; flex-direction: column; gap: 8px; }
+/* Runs to the panel's edges so the scrollbar sits on the border; the padding leaves room for focus outlines. */
+.detail-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-anchor: none; margin: 0 -20px; padding: 4px 20px 20px; }
+/* The title stays on one line and its facts on another, so a long title or
+   blurb never pushes the item list down; the tooltips have the whole text. */
+.detail-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
+.title-block { flex: 1 1 260px; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .crumbs { font-size: 13px; color: var(--faint); display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
-.detail h2 { margin: 4px 0 0; font-size: 20px; }
+.detail h2 { margin: 0; font-size: 20px; line-height: 1.3; display: flex; align-items: center; min-width: 0; }
+.title-text { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .detail h2 .rest { color: var(--muted); font-weight: 400; }
-.about { color: var(--faint); font-size: 13px; margin-top: -6px; word-break: break-word; }
-.tier { font-size: 12px; margin-left: 8px; font-weight: 600; }
-.tier.safe { color: var(--green); }
-.tier.review { color: var(--amber); }
-.tier.keep { color: var(--faint); }
+.facts { font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.facts .junk { color: var(--red); }
+.facts .unused { color: var(--amber); }
+.about { display: flex; align-items: baseline; gap: 16px; color: var(--faint); font-size: 13px; }
+.about-text { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* A label, not a control: no border, no hover, the tooltip says what it means. */
+.tier {
+  flex: none; font-size: 11px; font-weight: 500; margin-left: 10px; padding: 2px 8px; border-radius: 999px;
+  vertical-align: 3px; cursor: default; user-select: none; white-space: nowrap;
+}
+.tier.safe { color: var(--green); background: rgba(74, 222, 128, 0.1); }
+.tier.review { color: var(--amber); background: rgba(251, 191, 36, 0.1); }
+.tier.keep { color: var(--muted); background: rgba(255, 255, 255, 0.06); }
 .head-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 
 .filter { display: flex; background: #0e0e10; border: 1px solid var(--line-strong); border-radius: 8px; padding: 3px; }
-.filter button { background: transparent; color: var(--soft); border: 0; border-radius: 6px; padding: 8px 12px; }
+.filter button { background: transparent; color: var(--soft); border: 0; border-radius: 6px; padding: 6px 12px; }
 .filter button.on { background: #26262c; color: var(--bright); }
 
-.count { font-size: 12px; color: var(--faint); display: flex; justify-content: space-between; }
+.count { flex: none; font-size: 12px; color: var(--faint); white-space: nowrap; }
 
 .items { display: flex; flex-direction: column; gap: 8px; }
 .card {
-  border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px;
-  display: flex; flex-direction: column; gap: 6px; cursor: pointer;
+  border: 1px solid var(--line); border-radius: 10px; padding: 9px 14px;
+  display: flex; flex-direction: column; gap: 4px; cursor: pointer;
 }
 .card:hover { border-color: var(--line-strong); }
-.card.open { background: var(--raised); border-color: #34343c; padding: 14px 16px; cursor: default; }
+.card.open { background: var(--raised); border-color: #34343c; padding: 12px 14px; cursor: default; }
 .card.gone { opacity: 0.5; }
 .row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; min-width: 0; }
 .name { font-weight: 600; word-break: break-all; }
@@ -202,16 +256,17 @@ button:focus-visible, input:focus-visible, .card:focus-visible { outline: 2px so
 .pct { font-family: var(--mono); color: var(--faint); font-size: 12px; white-space: nowrap; }
 .small { color: var(--muted); font-size: 13px; }
 .stale { color: var(--amber); }
-.tag { border-radius: 999px; padding: 2px 10px; font-size: 12px; font-weight: 600; }
+.tag { border-radius: 999px; padding: 1px 10px; font-size: 12px; font-weight: 600; white-space: nowrap; }
 .tag.junk { background: #3a1616; color: var(--red); }
 .tag.unused { background: #3a2f10; color: var(--amber); }
 .tag.system { background: #26262c; color: #b4b4bc; }
+.tag.app { background: #1c2540; color: var(--link); }
 .culprit { font-size: 13px; color: var(--soft); font-family: var(--mono); display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .culprit .junk { color: var(--red); }
 .culprit .unused { color: var(--amber); }
 .culprit .system { color: #b4b4bc; }
 .culprit .link { font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
-.actions { display: flex; gap: 8px; margin-top: 6px; flex-wrap: wrap; align-items: center; }
+.actions { display: flex; gap: 8px; margin-top: 4px; flex-wrap: wrap; align-items: center; }
 .btn {
   background: #26262c; color: var(--fg); border: 1px solid #34343c; border-radius: 8px;
   padding: 8px 14px; min-height: 40px;
@@ -231,10 +286,46 @@ button:focus-visible, input:focus-visible, .card:focus-visible { outline: 2px so
   position: fixed; inset: 0; background: rgba(0, 0, 0, 0.6);
   display: flex; align-items: center; justify-content: center; padding: 24px; z-index: 10;
 }
+/* Capped at the overlay's height and scrollable, so a tall dialog (long path, many targets, a zoomed
+   small window) never pushes its buttons off-screen; .overlay itself does not scroll. */
 .dialog {
-  width: min(520px, 100%); background: #16161a; border: 1px solid var(--line-strong); border-radius: 14px;
+  width: min(520px, 100%); max-height: 100%; overflow-y: auto; background: #16161a; border: 1px solid var(--line-strong); border-radius: 14px;
   padding: 24px; display: flex; flex-direction: column; gap: 14px; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);
 }
 .dialog h2 { margin: 0; font-size: 18px; word-break: break-all; }
 .dialog p { margin: 0; color: var(--soft); line-height: 1.5; word-break: break-word; }
+.dialog .notice { color: var(--amber); }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 6px; }
+/* flex: none keeps the list at its own size (up to 180px, then it scrolls) instead of being the one
+   item that shrinks to nothing when the dialog runs out of height. */
+.targets {
+  flex: none; list-style: none; margin: 0; padding: 10px 12px; background: #0e0e10; border: 1px solid var(--line-strong);
+  border-radius: 8px; display: flex; flex-direction: column; gap: 6px; max-height: 180px; overflow-y: auto;
+}
+.target { display: flex; align-items: baseline; gap: 16px; }
+.target-text { flex: 1; min-width: 0; color: var(--bright); word-break: break-all; }
+.target-size { font-family: var(--mono); color: var(--soft); white-space: nowrap; }
+
+/* ---- smaller windows -------------------------------------------------------- */
+
+@media (max-height: 760px) {
+  .main { padding: 16px 28px; gap: 12px; }
+  .head h1 { font-size: 24px; }
+  .sub { margin-top: 2px; }
+  .safe-box { padding: 6px 8px 6px 14px; }
+  .btn-green { min-height: 38px; padding: 8px 14px; }
+  .detail { padding: 12px 16px 0; gap: 8px; }
+  .detail-top { gap: 6px; }
+  .detail-list { margin: 0 -16px; padding: 4px 16px 12px; }
+  .cat { min-height: 34px; padding: 6px 12px; }
+}
+
+/* Zoomed in (Ctrl and +): too narrow for two columns, so they stack and the
+   whole page scrolls as one. */
+@media (max-width: 780px) {
+  .head { flex-wrap: wrap; }
+  .body { flex: none; min-height: 0; flex-wrap: wrap; }
+  .cats { flex: 1 1 260px; max-width: 340px; max-height: none; overflow: visible; }
+  .detail { flex: 999 1 440px; align-self: auto; overflow: visible; }
+  .detail-list { overflow: visible; }
+}
