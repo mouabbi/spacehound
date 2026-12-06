@@ -5,7 +5,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::apps::{self, InstalledApp, InstalledApps};
+use crate::appcaches;
+use crate::apps::{self, InstalledApp, InstalledApps, Uninstaller};
 use crate::categories::CategoryId::{self, *};
 use crate::drives::Drive;
 use crate::paths::{at_or_inside, inside, key};
@@ -24,11 +25,21 @@ pub struct Root {
     pub category: CategoryId,
     /// Category for the dot-folders directly inside this root, when it differs.
     pub hidden: Option<CategoryId>,
+    /// What the folder is, e.g. "CapCut cache". A named root is measured and
+    /// listed as one item under this name: what is inside a cache (`data_1`,
+    /// `Cache_Data`, `js`) means nothing to anyone. Unnamed roots list what is
+    /// directly inside them instead.
+    pub name: Option<String>,
 }
 
 impl Root {
     pub fn new(path: PathBuf, category: CategoryId) -> Root {
-        Root { path, category, hidden: None }
+        Root { path, category, hidden: None, name: None }
+    }
+
+    /// A root listed as one item called `name`. See [`Root::name`].
+    pub fn named(path: PathBuf, category: CategoryId, name: impl Into<String>) -> Root {
+        Root { path, category, hidden: None, name: Some(name.into()) }
     }
 }
 
@@ -79,6 +90,8 @@ pub struct Layout {
     /// Why nothing on this drive may be removed, when that is the case.
     pub look_only: Option<String>,
     root_keys: HashSet<String>,
+    /// Roots listed as one item. See [`Root::name`].
+    named_keys: HashSet<String>,
     drive_key: String,
     users_key: String,
     home_key: String,
@@ -98,6 +111,7 @@ pub struct Layout {
     remember_scans: bool,
 }
 
+#[derive(Clone)]
 pub struct LayoutParts {
     pub drive: Drive,
     pub home: PathBuf,
@@ -114,6 +128,7 @@ impl Layout {
         let mut seen = HashSet::new();
         roots.retain(|r| seen.insert(key(&r.path)));
         let root_keys: HashSet<String> = roots.iter().map(|r| key(&r.path)).collect();
+        let named_keys = roots.iter().filter(|r| r.name.is_some()).map(|r| key(&r.path)).collect();
         let drive_key = key(&drive.root);
         let mut needed: Vec<String> = protected.iter().map(|p| key(p)).collect();
         needed.extend([drive_key.clone(), key(&home)]);
@@ -130,6 +145,7 @@ impl Layout {
             linked_keys: roots.iter().filter(|r| r.path.ancestors().skip(1).any(is_link_path)).map(|r| key(&r.path)).collect(),
             protected,
             root_keys,
+            named_keys,
             drive_key,
             drive,
             home,
@@ -162,6 +178,11 @@ impl Layout {
         self.apps.apps_in(path).into_iter().cloned().collect()
     }
 
+    /// [`Layout::apps_in`] with each app's quiet uninstall command too.
+    pub fn uninstallers_in(&self, path: &Path) -> Vec<Uninstaller> {
+        self.apps.uninstallers_in(path)
+    }
+
     /// True when a finished scan of this layout is timed and kept, so the
     /// next scan of the drive can say how long is left. Only real drives are:
     /// not the demo, not the folders tests make.
@@ -176,6 +197,37 @@ impl Layout {
     /// True when another root lies somewhere inside this folder.
     pub fn holds_root(&self, path_key: &str) -> bool {
         self.root_keys.iter().any(|r| inside(r, path_key))
+    }
+
+    /// True for a root measured and listed as one item. See [`Root::name`].
+    pub fn is_named_root(&self, path_key: &str) -> bool {
+        self.named_keys.contains(path_key)
+    }
+
+    /// What the root at this path is called ("CapCut cache"), for lists.
+    /// None for any other path, which goes by its own name.
+    pub fn root_name(&self, path: &Path) -> Option<&str> {
+        let target = key(path);
+        if !self.is_named_root(&target) {
+            return None;
+        }
+        self.roots.iter().find(|r| key(&r.path) == target).and_then(|r| r.name.as_deref())
+    }
+
+    /// The named root this path is, or lies inside: an item inside
+    /// `CapCut\User Data\Cache` belongs to "CapCut cache".
+    pub fn named_root(&self, path: &Path) -> Option<&Root> {
+        let target = key(path);
+        let at = self.named_keys.iter().find(|r| at_or_inside(&target, r))?;
+        self.roots.iter().find(|r| key(&r.path) == *at)
+    }
+
+    /// True when roots lie inside this folder and every one of them is named:
+    /// an app folder around its caches. The scan then lists the folder as one
+    /// item without them, instead of listing what is inside it piece by piece.
+    pub fn holds_only_named_roots(&self, path_key: &str) -> bool {
+        let mut held = self.root_keys.iter().filter(|r| inside(r, path_key)).peekable();
+        held.peek().is_some() && held.all(|r| self.named_keys.contains(r))
     }
 
     pub fn skip(&self, path_key: &str) -> bool {
@@ -309,7 +361,8 @@ impl Layout {
 
 /// How to measure a drive.
 pub fn layout_for(drive: &Drive) -> Layout {
-    let (mut parts, sealed) = parts_for(drive, &Env::current());
+    let env = Env::current();
+    let (mut parts, sealed) = parts_for(drive, &env);
     if let Some(bin) = recycle::bin_folder(&drive.root) {
         parts.roots.push(Root::new(bin, Trash));
     }
@@ -321,7 +374,14 @@ pub fn layout_for(drive: &Drive) -> Layout {
     } else {
         None
     };
-    let mut layout = Layout::new(parts).seal(sealed).with_apps(apps::refresh());
+    let apps = apps::refresh();
+    if drive.is_system() {
+        // Caches inside app folders, found under the same rules this layout
+        // will enforce: nothing sealed, managed, linked or installed is looked in.
+        let known = Layout::new(parts.clone()).seal(sealed.clone()).with_apps(apps.clone());
+        parts.roots.extend(appcaches::discover(&known, &appcaches::app_data(&env)));
+    }
+    let mut layout = Layout::new(parts).seal(sealed).with_apps(apps);
     layout.remember_scans = true;
     layout
 }
@@ -376,29 +436,42 @@ pub(crate) fn parts_for(drive: &Drive, env: &Env) -> (LayoutParts, Vec<PathBuf>)
             r(drive.root.join("Users\\Public"), Documents),
             // The rest of the home folder: project folders count as your
             // files, dot-folders (~\.vscode-server, ~\.conda, ...) as developer tooling.
-            Root { path: home.clone(), category: Documents, hidden: Some(Developer) },
+            Root { path: home.clone(), category: Documents, hidden: Some(Developer), name: None },
             // Folders at the top of the drive (C:\xampp, C:\Games, ...).
             r(drive.root.clone(), Documents),
+            // Folders of loose temporary files and of many tools' caches:
+            // what is inside them is listed piece by piece.
             r(l("Temp"), Caches),
-            r(l("npm-cache"), Caches),
-            r(l("pip\\Cache"), Caches),
-            r(l("Yarn\\Cache"), Caches),
-            r(l("go-build"), Caches),
-            r(l("CrashDumps"), Caches),
-            r(l("D3DSCache"), Caches),
-            r(l("NVIDIA\\DXCache"), Caches),
-            r(l("NVIDIA\\GLCache"), Caches),
             r(l("Microsoft\\Windows\\INetCache"), Caches),
-            r(l("Google\\Chrome\\User Data\\Default\\Cache"), Caches),
-            r(l("Google\\Chrome\\User Data\\Default\\Code Cache"), Caches),
-            r(l("Microsoft\\Edge\\User Data\\Default\\Cache"), Caches),
-            r(l("Microsoft\\Edge\\User Data\\Default\\Code Cache"), Caches),
-            r(l("BraveSoftware\\Brave-Browser\\User Data\\Default\\Cache"), Caches),
-            r(a("Code\\Cache"), Caches),
-            r(a("Code\\CachedData"), Caches),
             r(h(".cache"), Caches),
-            r(h(".gradle\\caches"), Caches),
-            r(h(".cargo\\registry\\cache"), Caches),
+        ]);
+        // Caches listed as one item each, under the name of what they belong to.
+        let n = |path: PathBuf, name: &str| Root::named(path, Caches, name);
+        roots.extend([
+            n(l("npm-cache"), "npm cache"),
+            n(l("pip\\Cache"), "pip cache"),
+            n(l("Yarn\\Cache"), "Yarn cache"),
+            n(l("Yarn\\Berry\\cache"), "Yarn Berry cache"),
+            // pnpm's metadata cache. Its package store (AppData\Local\pnpm\store)
+            // stays in Developer: projects hard-link their packages from it, so
+            // deleting it frees little while they still use it, and `pnpm
+            // store prune` already removes exactly what no project uses.
+            n(l("pnpm-cache"), "pnpm cache"),
+            n(l("NuGet\\v3-cache"), "NuGet http cache"),
+            n(l("go-build"), "Go build cache"),
+            n(l("CrashDumps"), "Crash dumps"),
+            n(l("D3DSCache"), "DirectX shader cache"),
+            n(l("NVIDIA\\DXCache"), "NVIDIA DirectX shader cache"),
+            n(l("NVIDIA\\GLCache"), "NVIDIA OpenGL shader cache"),
+            n(l("Google\\Chrome\\User Data\\Default\\Cache"), "Chrome cache"),
+            n(l("Google\\Chrome\\User Data\\Default\\Code Cache"), "Chrome code cache"),
+            n(l("Microsoft\\Edge\\User Data\\Default\\Cache"), "Edge cache"),
+            n(l("Microsoft\\Edge\\User Data\\Default\\Code Cache"), "Edge code cache"),
+            n(l("BraveSoftware\\Brave-Browser\\User Data\\Default\\Cache"), "Brave cache"),
+            n(a("Code\\Cache"), "VS Code cache"),
+            n(a("Code\\CachedData"), "VS Code cached data"),
+            n(h(".gradle\\caches"), "Gradle cache"),
+            n(h(".cargo\\registry\\cache"), "Cargo download cache"),
         ]);
 
         skip.extend([
@@ -480,7 +553,7 @@ mod tests {
         let home = PathBuf::from("C:\\Users\\mo");
         Layout::new(LayoutParts {
             roots: vec![
-                Root { path: home.clone(), category: Documents, hidden: Some(Developer) },
+                Root { path: home.clone(), category: Documents, hidden: Some(Developer), name: None },
                 Root::new(home.join("Downloads"), Documents),
                 Root::new(PathBuf::from("C:\\"), Documents),
                 Root::new(PathBuf::from("C:\\$Recycle.Bin\\S-1-5-21-1"), Trash),

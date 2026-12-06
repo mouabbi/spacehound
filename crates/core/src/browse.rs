@@ -366,7 +366,7 @@ pub fn cannot_remove(path: &Path, layout: &Layout) -> Option<String> {
     if let Some(why) = risky(path, layout) {
         return Some(why.into());
     }
-    if !layout.is_known(&target) {
+    if !layout.is_known(&target) && !layout.is_named_root(&target) {
         return Some("Outside the folders spacehound looks at.".into());
     }
     if layout.through_link(&target) {
@@ -384,7 +384,9 @@ const SEALED_REFUSAL: &str =
 /// right before anything is deleted or moved to the Recycle Bin.
 pub fn risky(path: &Path, layout: &Layout) -> Option<&'static str> {
     let target = key(path);
-    if layout.is_protected(&target) {
+    // A named root is a cache listed as one item ("CapCut cache"): nothing
+    // needs the folder, and removing it as an item empties it.
+    if layout.is_protected(&target) && !layout.is_named_root(&target) {
         return Some("Windows or your account needs this folder.");
     }
     // Same order as the labels, so the label and the refusal say the same thing.
@@ -405,7 +407,12 @@ pub fn risky(path: &Path, layout: &Layout) -> Option<&'static str> {
         let one = held.iter().all(|app| app.name == first.name);
         return Some(if one { HOLDS_APP_REFUSAL } else { HOLDS_APPS_REFUSAL });
     }
-    if layout.holds_root(&target) {
+    // A folder around caches listed on their own (a leftover app folder in
+    // AppData holding its old `Cache`) goes whole, caches and all: what
+    // people come to AppData to clear. The apps on screen take its caches
+    // out of Caches too. Any other root inside (a category's own folder)
+    // would go with it unseen.
+    if layout.holds_root(&target) && !layout.holds_only_named_roots(&target) {
         return Some("It holds folders spacehound measures on their own · remove things inside them instead.");
     }
     if has_odd_name(path) {
@@ -442,6 +449,17 @@ pub fn deletes_for_good(category: CategoryId) -> bool {
     matches!(category, CategoryId::Caches | CategoryId::Trash)
 }
 
+/// The category an item is removed as. A cache reached from another list
+/// (CapCut's cache, opened from Apps) is still a cache: it is deleted for
+/// good, as moving it to the Recycle Bin would free nothing until the bin is
+/// emptied. Everything else goes by the list it is shown in.
+pub fn removal_category(path: &Path, shown_in: CategoryId, layout: &Layout) -> CategoryId {
+    let target = key(path);
+    let in_caches = layout.inside_category(CategoryId::Caches, path)
+        || (layout.is_named_root(&target) && layout.roots_of(CategoryId::Caches).any(|r| key(&r.path) == target));
+    if in_caches { CategoryId::Caches } else { shown_in }
+}
+
 /// Moves a file or folder to the Recycle Bin, where it can be restored.
 /// Checks once more, right before moving, that it may be removed.
 pub fn move_to_recycle_bin(path: &Path, layout: &Layout) -> Result<(), String> {
@@ -476,10 +494,46 @@ pub fn remove_all(path: &Path) -> bool {
     }
 }
 
+/// What deleting for good did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Deleted {
+    /// All of it went.
+    All,
+    /// A cache listed as one item ("Chrome cache") was emptied but for the
+    /// things in it that were left alone, nearly always files the running
+    /// app holds open. `freed` bytes went.
+    Partly {
+        freed: u64,
+        /// Why each thing left was left: [`crate::clean::IN_USE`] and the like.
+        left: Vec<&'static str>,
+    },
+}
+
+impl Deleted {
+    /// "1 item in use stays", "3 items stay (in use, protected)".
+    pub fn left_words(&self) -> Option<String> {
+        let Deleted::Partly { left, .. } = self else { return None };
+        let count = left.len();
+        let mut whys = left.clone();
+        whys.sort_unstable();
+        whys.dedup();
+        let items = if count == 1 { "1 item".to_string() } else { format!("{count} items") };
+        let stay = if count == 1 { "stays" } else { "stay" };
+        Some(match whys.as_slice() {
+            [why] => format!("{items} {why} {stay}"),
+            _ => format!("{items} {stay} ({})", whys.join(", ")),
+        })
+    }
+}
+
 /// Deletes for good. Only for things inside the folders of caches or the
 /// Recycle Bin; anything else is refused. Checks once more, right before
 /// deleting, that nothing else would go with it.
-pub fn delete_for_good(path: &Path, category: CategoryId, layout: &Layout) -> Result<(), String> {
+pub fn delete_for_good(path: &Path, category: CategoryId, layout: &Layout) -> Result<Deleted, String> {
+    let target = key(path);
+    if category == CategoryId::Caches && layout.is_named_root(&target) && layout.roots_of(category).any(|r| key(&r.path) == target) {
+        return empty_named_root(path, layout);
+    }
     if !deletes_for_good(category) || !layout.inside_category(category, path) {
         return Err("only caches and things in the Recycle Bin are deleted for good".into());
     }
@@ -493,7 +547,30 @@ pub fn delete_for_good(path: &Path, category: CategoryId, layout: &Layout) -> Re
     if category == CategoryId::Trash {
         drop_record(path, layout);
     }
-    if gone { Ok(()) } else { Err("some of it is in use".into()) }
+    if gone { Ok(Deleted::All) } else { Err("some of it is in use".into()) }
+}
+
+/// Empties a cache listed as one item ("CapCut cache"), keeping the folder
+/// itself, the way Clear caches does: everything inside goes through the
+/// same checks, and what is in use stays. A running app nearly always holds
+/// one file of its cache open, so emptying it is done once anything went;
+/// [`Deleted::Partly`] says what stayed.
+fn empty_named_root(path: &Path, layout: &Layout) -> Result<Deleted, String> {
+    if let Some(why) = cannot_remove(path, layout) {
+        return Err(why);
+    }
+    if via_link(path) {
+        return Err("it is reached through a junction or link".into());
+    }
+    let items = crate::clean::plan_folder(path, CategoryId::Caches, &[], layout);
+    let result = crate::clean::clean(CategoryId::Caches, &items, layout, false, |_, _| {});
+    if result.skipped.is_empty() {
+        Ok(Deleted::All)
+    } else if result.freed > 0 {
+        Ok(Deleted::Partly { freed: result.freed, left: result.skipped.iter().map(|s| s.why).collect() })
+    } else {
+        Err("some of it is in use".into())
+    }
 }
 
 /// Removes the `$I` record of a Recycle Bin item, but only once its `$R`
@@ -756,7 +833,7 @@ mod tests {
         let l = layout(
             base,
             vec![
-                Root { path: home.clone(), category: CategoryId::Documents, hidden: Some(CategoryId::Developer) },
+                Root { path: home.clone(), category: CategoryId::Documents, hidden: Some(CategoryId::Developer), name: None },
                 Root::new(local.clone(), CategoryId::Apps),
                 Root::new(chrome.join("Default\\Cache"), CategoryId::Caches),
                 Root::new(local.join("Microsoft\\Windows\\INetCache"), CategoryId::Caches),
@@ -817,6 +894,66 @@ mod tests {
         );
         let why = cannot_remove(&cargo.join("registry"), &l).unwrap();
         assert!(why.contains("measures on their own"), "{why}");
+    }
+
+    #[test]
+    fn a_leftover_app_folder_around_its_caches_stays_removable() {
+        let base = Path::new("C:\\sh-test");
+        let local = base.join("local");
+        let roots = vec![
+            Root::new(local.clone(), CategoryId::Apps),
+            Root::named(local.join("Televzr\\Cache"), CategoryId::Caches, "Televzr cache"),
+            Root::named(local.join("Televzr\\logs"), CategoryId::Caches, "Televzr logs"),
+            Root::named(local.join("Chatty\\Cache"), CategoryId::Caches, "Chatty cache"),
+            // A category's own folder inside: that one stays refused.
+            Root::new(local.join("Mixed\\Projects"), CategoryId::Documents),
+            Root::named(local.join("Mixed\\Cache"), CategoryId::Caches, "Mixed cache"),
+        ];
+        let apps = InstalledApps::new(vec![InstalledApp { name: "Chatty".into(), folder: local.join("Chatty"), uninstall: None }]);
+        let l = layout(base, roots, vec![]).with_apps(Arc::new(apps));
+        // No app is installed there any more: the folder goes whole, caches and all.
+        assert_eq!(cannot_remove(&local.join("Televzr"), &l), None);
+        assert_eq!(risky(&local.join("Televzr"), &l), None);
+        // Installed, it is the app's, whatever caches it holds.
+        assert_eq!(cannot_remove(&local.join("Chatty"), &l).as_deref(), Some(INSTALLED_REFUSAL));
+        let why = cannot_remove(&local.join("Mixed"), &l).unwrap();
+        assert!(why.contains("measures on their own"), "{why}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn emptying_a_named_cache_with_a_file_in_use_takes_the_rest() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let base = temp_folder("named-in-use");
+        let cache = base.join("App\\Cache");
+        fs::create_dir_all(cache.join("Cache_Data")).unwrap();
+        fs::write(cache.join("Cache_Data\\data_1"), vec![0u8; 9_000]).unwrap();
+        fs::write(cache.join("index"), vec![0u8; 100]).unwrap();
+        let l = layout(
+            &base,
+            vec![Root::new(base.clone(), CategoryId::Apps), Root::named(cache.clone(), CategoryId::Caches, "App cache")],
+            vec![],
+        );
+        // The running app holds its index open.
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(cache.join("index")).unwrap();
+        let done = delete_for_good(&cache, CategoryId::Caches, &l).unwrap();
+        assert_eq!(done, Deleted::Partly { freed: 9_000, left: vec![crate::clean::IN_USE] });
+        assert_eq!(done.left_words().as_deref(), Some("1 item in use stays"));
+        assert!(!cache.join("Cache_Data").exists() && cache.join("index").exists());
+        // All of it in use: nothing went, which is a failure.
+        assert!(delete_for_good(&cache, CategoryId::Caches, &l).is_err());
+        drop(held);
+        assert_eq!(delete_for_good(&cache, CategoryId::Caches, &l), Ok(Deleted::All));
+        assert!(cache.is_dir());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn says_what_a_partly_emptied_cache_left() {
+        let partly = |left: Vec<&'static str>| Deleted::Partly { freed: 1, left }.left_words().unwrap();
+        assert_eq!(partly(vec!["in use", "in use", "in use"]), "3 items in use stay");
+        assert_eq!(partly(vec!["in use", "protected"]), "2 items stay (in use, protected)");
+        assert_eq!(Deleted::All.left_words(), None);
     }
 
     #[test]

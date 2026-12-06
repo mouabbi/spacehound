@@ -48,7 +48,8 @@ button:focus-visible, input:focus-visible, .card:focus-visible { outline: 2px so
 }
 .link:hover { color: #c7d4ff; }
 
-.app { display: flex; height: 100vh; }
+/* By id: "app" is also the class of an installed app's tag. */
+#app { display: flex; height: 100vh; }
 
 /* ---- sidebar ---------------------------------------------------------------- */
 
@@ -114,7 +115,7 @@ button:focus-visible, input:focus-visible, .card:focus-visible { outline: 2px so
   margin: 0; font-size: 28px; font-weight: 700; letter-spacing: -0.02em;
   display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px;
 }
-.sub { margin: 6px 0 0; color: var(--muted); }
+.sub { margin: 6px 0 0; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .badge { font-size: 12px; font-weight: 600; border-radius: 999px; padding: 3px 10px; letter-spacing: 0; }
 .badge.dry { background: #3a2f10; color: var(--amber); }
 
@@ -149,6 +150,9 @@ button:focus-visible, input:focus-visible, .card:focus-visible { outline: 2px so
 .banner.work, .banner.scan { border-color: #2e2e35; }
 .banner.dry { border-color: #5a4818; background: #2a220c; color: var(--amber); font-weight: 600; }
 .close { background: none; border: 0; color: inherit; font-size: 18px; line-height: 1; padding: 2px 6px; opacity: 0.7; }
+/* A banner's own button keeps the banner one line high. */
+.banner .small-btn { flex: none; }
+.btn.small-btn { min-height: 30px; padding: 4px 12px; font-size: 13px; }
 .close:hover { opacity: 1; }
 
 .spinner {
@@ -277,6 +281,37 @@ button:focus-visible, input:focus-visible, .card:focus-visible { outline: 2px so
 .btn.warn { background: #3a2f10; color: var(--amber); border-color: #5a4818; }
 .btn.warn:hover:not(:disabled) { background: #4a3c14; }
 .why { color: var(--faint); font-size: 13px; }
+
+/* ---- basket ----------------------------------------------------------------- */
+
+.pick { width: 16px; height: 16px; margin: 0; flex: none; accent-color: var(--amber); cursor: pointer; }
+.pick-space { width: 16px; flex: none; }
+/* Under the list, inside the panel, so the list above keeps scrolling on its own. */
+.basket {
+  flex: none; display: flex; align-items: center; gap: 16px; margin: 0 -20px; padding: 10px 20px;
+  border-top: 1px solid var(--line-strong); background: #17150e;
+}
+.basket-text { flex: 1; min-width: 0; color: var(--amber); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* ---- system data and quick wins ---------------------------------------------- */
+
+.card.part { cursor: default; }
+.card.part .size.unknown { font-family: inherit; font-weight: 400; color: var(--faint); font-size: 13px; }
+.how { margin-top: 2px; gap: 6px 8px; }
+.shrink { flex: 1 1 100%; min-width: 0; color: var(--soft); font-size: 13px; }
+
+.quick { border: 1px solid #1f3a2b; background: #101a14; border-radius: 10px; padding: 8px 14px; display: flex; flex-direction: column; }
+.quick-head { display: flex; align-items: baseline; gap: 12px; padding: 2px 0 6px; font-size: 13px; }
+.quick-sub { font-size: 13px; padding: 10px 0 4px; border-top: 1px solid #1a2a20; }
+.quick-sub + .quick-row { border-top: 0; }
+.quick-title { color: var(--green); font-weight: 600; font-size: 14px; }
+.quick-row { display: flex; align-items: flex-start; gap: 12px; padding: 7px 0; border-top: 1px solid #1a2a20; }
+.quick-row > .pick, .quick-row > svg, .quick-row > .pick-space { margin-top: 2px; }
+.quick-words { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.quick-words .row { gap: 10px; }
+.quick-words .mono { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.steps { margin: 6px 0 2px; padding-left: 20px; color: var(--soft); font-size: 13px; line-height: 1.5; display: flex; flex-direction: column; gap: 4px; }
+.steps li { word-break: break-word; }
 .empty { color: var(--faint); padding: 20px 4px; }
 .more { color: var(--faint); font-size: 13px; padding: 4px; }
 
@@ -305,6 +340,12 @@ button:focus-visible, input:focus-visible, .card:focus-visible { outline: 2px so
 .target { display: flex; align-items: baseline; gap: 16px; }
 .target-text { flex: 1; min-width: 0; color: var(--bright); word-break: break-all; }
 .target-size { font-family: var(--mono); color: var(--soft); white-space: nowrap; }
+.fate { flex: none; font-size: 12px; border-radius: 999px; padding: 0 8px; white-space: nowrap; color: var(--soft); background: #26262c; }
+.fate.bin { color: var(--amber); background: #3a2f10; }
+.fate.gone { color: #fca5a5; background: #3a1616; }
+.fate.failed { color: var(--red); background: transparent; white-space: normal; flex: 0 1 auto; }
+.bin-line { display: flex; align-items: center; gap: 12px; color: var(--amber); }
+.bin-line span { flex: 1; }
 
 /* ---- smaller windows -------------------------------------------------------- */
 
@@ -317,6 +358,7 @@ button:focus-visible, input:focus-visible, .card:focus-visible { outline: 2px so
   .detail { padding: 12px 16px 0; gap: 8px; }
   .detail-top { gap: 6px; }
   .detail-list { margin: 0 -16px; padding: 4px 16px 12px; }
+  .basket { margin: 0 -16px; padding: 8px 16px; }
   .cat { min-height: 34px; padding: 6px 12px; }
 }
 

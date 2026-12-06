@@ -17,6 +17,12 @@ const COMMANDS: &[&str] = &[
     "ask_clear",
     "confirm",
     "set_dry_run",
+    "pick",
+    "clear_basket",
+    "ask_basket",
+    "ask_uninstall",
+    "open_tool",
+    "restart_as_admin",
 ];
 
 fn main() {

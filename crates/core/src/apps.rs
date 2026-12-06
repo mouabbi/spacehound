@@ -60,33 +60,84 @@ pub struct UninstallEntry {
     pub install_location: Option<String>,
     pub display_icon: Option<String>,
     pub uninstall_string: Option<String>,
+    /// QuietUninstallString: the same uninstaller, run without its window.
+    pub quiet_uninstall_string: Option<String>,
+}
+
+/// What an Uninstall button needs for one installed app. Nothing here is
+/// ever run by spacehound itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Uninstaller {
+    /// "CapCut", as Settings › Apps shows it.
+    pub name: String,
+    pub folder: PathBuf,
+    /// UninstallString: runs the app's own uninstaller. Most ask first;
+    /// some remove the app at once (see [`removes_at_once`]).
+    pub command: Option<String>,
+    /// QuietUninstallString, when the app lists one: removes it without asking.
+    pub quiet: Option<String>,
 }
 
 /// Installed apps by folder.
 #[derive(Clone, Debug, Default)]
 pub struct InstalledApps {
     apps: Vec<(String, InstalledApp)>,
+    /// QuietUninstallString by folder key, for the apps that list one.
+    quiet: Vec<(String, String)>,
 }
 
 impl InstalledApps {
     /// One entry per folder; the first app named for a folder keeps it.
     pub fn new(apps: Vec<InstalledApp>) -> InstalledApps {
+        InstalledApps::with_quiet(apps.into_iter().map(|app| (app, None)).collect())
+    }
+
+    /// [`InstalledApps::new`], with each app's quiet uninstall command.
+    pub fn with_quiet(apps: Vec<(InstalledApp, Option<String>)>) -> InstalledApps {
         let mut out: Vec<(String, InstalledApp)> = Vec::new();
-        for app in apps {
+        let mut quiet = Vec::new();
+        for (app, silent) in apps {
             let folder = key(&app.folder);
             if !out.iter().any(|(k, _)| *k == folder) {
+                if let Some(silent) = silent {
+                    quiet.push((folder.clone(), silent));
+                }
                 out.push((folder, app));
             }
         }
-        InstalledApps { apps: out }
+        InstalledApps { apps: out, quiet }
     }
 
     /// What this PC has installed: the Uninstall keys of this account and of
     /// the machine (both views), and Squirrel apps in `local` (AppData\Local).
     pub fn read(local: &Path) -> InstalledApps {
-        let mut apps = on_disk(from_entries(&read_uninstall_entries()));
-        apps.extend(squirrel_apps(local));
-        InstalledApps::new(apps)
+        let entries = read_uninstall_entries();
+        let mut apps: Vec<(InstalledApp, Option<String>)> = on_disk(from_entries(&entries))
+            .into_iter()
+            .map(|app| {
+                let quiet = quiet_for(&app, &entries);
+                (app, quiet)
+            })
+            .collect();
+        apps.extend(squirrel_apps(local).into_iter().map(|app| {
+            let quiet = app.uninstall.as_ref().map(|command| format!("{command} -s"));
+            (app, quiet)
+        }));
+        InstalledApps::with_quiet(apps)
+    }
+
+    /// The uninstallers of the apps whose folders are this folder or inside
+    /// it: name, folder, and both commands. Empty when removing the folder
+    /// would take no app.
+    pub fn uninstallers_in(&self, path: &Path) -> Vec<Uninstaller> {
+        self.apps_in(path)
+            .into_iter()
+            .map(|app| {
+                let folder = key(&app.folder);
+                let quiet = self.quiet.iter().find(|(k, _)| *k == folder).map(|(_, q)| q.clone());
+                Uninstaller { name: app.name.clone(), folder: app.folder.clone(), command: app.uninstall.clone(), quiet }
+            })
+            .collect()
     }
 
     pub fn all(&self) -> impl Iterator<Item = &InstalledApp> {
@@ -171,6 +222,7 @@ pub fn read_uninstall_entries() -> Vec<UninstallEntry> {
                     install_location: app.string("InstallLocation"),
                     display_icon: app.string("DisplayIcon"),
                     uninstall_string: app.string("UninstallString"),
+                    quiet_uninstall_string: app.string("QuietUninstallString"),
                     id,
                 });
             }
@@ -185,7 +237,7 @@ pub fn read_uninstall_entries() -> Vec<UninstallEntry> {
 pub fn from_entries(entries: &[UninstallEntry]) -> Vec<InstalledApp> {
     let mut apps = Vec::new();
     for entry in entries {
-        let name = entry.display_name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| entry.id.clone());
+        let name = entry_name(entry);
         let folders = [
             entry.install_location.as_deref().and_then(location_folder),
             entry.display_icon.as_deref().and_then(|icon| program_path(icon).and_then(|p| p.parent().map(Path::to_path_buf))),
@@ -196,6 +248,19 @@ pub fn from_entries(entries: &[UninstallEntry]) -> Vec<InstalledApp> {
         }
     }
     apps
+}
+
+/// The quiet uninstall command of the entry an app was read from.
+fn quiet_for(app: &InstalledApp, entries: &[UninstallEntry]) -> Option<String> {
+    entries
+        .iter()
+        .find(|e| e.uninstall_string == app.uninstall && entry_name(e) == app.name)
+        .and_then(|e| e.quiet_uninstall_string.clone())
+        .filter(|q| !q.trim().is_empty())
+}
+
+fn entry_name(entry: &UninstallEntry) -> String {
+    entry.display_name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| entry.id.clone())
 }
 
 /// InstallLocation as a folder: quotes and trailing slashes dropped, and the
@@ -261,6 +326,14 @@ fn is_app_folder(folder: &Path) -> bool {
     !parts.is_empty() && !shared && parts[0] != "windows" && !parts.contains(&"temp")
 }
 
+/// True when an uninstall command removes the app at once, with no window
+/// and no question of its own: Squirrel's `Update.exe --uninstall`. What
+/// spacehound asks first is then the only question there is.
+pub fn removes_at_once(command: &str) -> bool {
+    let program = program_path(command).map(|p| crate::paths::name(&p).to_lowercase());
+    program.as_deref() == Some("update.exe") && command.to_lowercase().contains("--uninstall")
+}
+
 /// Squirrel apps (Discord, Slack, GitHub Desktop): a folder in AppData\Local
 /// holding Update.exe beside `app-1.2.3` folders. Their uninstaller is
 /// `Update.exe --uninstall`.
@@ -302,6 +375,7 @@ mod tests {
             install_location: location.map(Into::into),
             display_icon: icon.map(Into::into),
             uninstall_string: uninstall.map(Into::into),
+            quiet_uninstall_string: None,
         }
     }
 
@@ -422,6 +496,38 @@ mod tests {
     }
 
     #[test]
+    fn gives_each_app_folder_its_uninstallers() {
+        let local = "C:\\Users\\mo\\AppData\\Local";
+        let mut capcut =
+            entry("CapCut", Some(&format!("{local}\\CapCut\\Apps")), None, Some(&format!("\"{local}\\CapCut\\Apps\\uninst.exe\"")));
+        capcut.quiet_uninstall_string = Some(format!("\"{local}\\CapCut\\Apps\\uninst.exe\" /S"));
+        let entries = vec![capcut, entry("Tool", Some("C:\\Tools\\Tool"), None, Some("MsiExec.exe /X{1234}"))];
+        let found = from_entries(&entries)
+            .into_iter()
+            .map(|app| {
+                let quiet = quiet_for(&app, &entries);
+                (app, quiet)
+            })
+            .collect();
+        let apps = InstalledApps::with_quiet(found);
+        let capcut = apps.uninstallers_in(Path::new("C:\\Users\\mo\\AppData\\Local\\CapCut"));
+        assert_eq!(
+            capcut,
+            vec![Uninstaller {
+                name: "CapCut".into(),
+                folder: PathBuf::from(format!("{local}\\CapCut\\Apps")),
+                command: Some(format!("\"{local}\\CapCut\\Apps\\uninst.exe\"")),
+                quiet: Some(format!("\"{local}\\CapCut\\Apps\\uninst.exe\" /S")),
+            }]
+        );
+        let tool = apps.uninstallers_in(Path::new("C:\\Tools\\Tool"));
+        assert_eq!((tool[0].command.as_deref(), tool[0].quiet.as_deref()), (Some("MsiExec.exe /X{1234}"), None));
+        assert!(apps.uninstallers_in(Path::new("C:\\Tools\\Tool\\data")).is_empty());
+        // Apps made without commands have none to give.
+        assert_eq!(InstalledApps::new(vec![app("Only", "D:\\Only")]).uninstallers_in(Path::new("D:\\Only"))[0].quiet, None);
+    }
+
+    #[test]
     fn leaves_out_apps_whose_folder_is_gone() {
         let base = temp_folder("apps-on-disk");
         std::fs::create_dir_all(base.join("Kept")).unwrap();
@@ -451,6 +557,11 @@ mod tests {
         assert_eq!(apps[0].name, "Discord");
         assert_eq!(apps[0].folder, local.join("Discord"));
         assert!(apps[0].uninstall.as_deref().unwrap().ends_with("Update.exe\" --uninstall"));
+        // Squirrel removes the app at once; other uninstallers open first.
+        assert!(removes_at_once(apps[0].uninstall.as_deref().unwrap()));
+        assert!(!removes_at_once("\"C:\\Program Files\\Tool\\unins000.exe\""));
+        assert!(!removes_at_once("MsiExec.exe /X{1234}"));
+        assert!(!removes_at_once("\"C:\\Tool\\Update.exe\" --check"));
         std::fs::remove_dir_all(&local).unwrap();
     }
 

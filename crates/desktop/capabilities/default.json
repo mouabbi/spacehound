@@ -17,6 +17,12 @@
     "allow-ask-remove",
     "allow-ask-clear",
     "allow-confirm",
-    "allow-set-dry-run"
+    "allow-set-dry-run",
+    "allow-pick",
+    "allow-clear-basket",
+    "allow-ask-basket",
+    "allow-ask-uninstall",
+    "allow-open-tool",
+    "allow-restart-as-admin"
   ]
 }

@@ -12,10 +12,11 @@ use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::categories::{CategoryId, PerCategory};
+use crate::developer::{self, DevFolder};
 use crate::drives::{Space, disk_space};
 use crate::history::{self, Estimate, PastScan};
 use crate::layout::Layout;
-use crate::paths::{key, name};
+use crate::paths::{inside, key, name};
 use crate::sys::{file_bytes, is_link};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -49,6 +50,9 @@ pub struct ScanSnapshot {
     /// The last full scan of this drive, when one finished before: how long
     /// this one will probably take. See [`ScanSnapshot::estimate`].
     pub past: Option<PastScan>,
+    /// Project folders that rebuild (node_modules, target, .venv), found
+    /// while measuring your files. See [`developer::quick_wins`].
+    pub developer: Vec<DevFolder>,
 }
 
 impl Default for ScanSnapshot {
@@ -62,6 +66,7 @@ impl Default for ScanSnapshot {
             current: String::new(),
             blocked: Vec::new(),
             past: None,
+            developer: Vec::new(),
         }
     }
 }
@@ -89,6 +94,19 @@ impl ScanSnapshot {
     fn add(&mut self, category: CategoryId, bytes: u64) {
         self.sizes[category.index()] += bytes;
         self.measured += bytes;
+    }
+
+    /// Adds a measured folder to its category, and to its list when it holds
+    /// anything. A folder this account may not read is noted, unless it is
+    /// System data's or something inside it could be read.
+    fn count(&mut self, path: &Path, category: CategoryId, measure: &Measure) {
+        self.add(category, measure.bytes);
+        if measure.bytes > 0 {
+            self.items[category.index()].push(Item { path: path.to_path_buf(), size: measure.bytes, dir: true });
+        }
+        if measure.denied && measure.bytes < 1_000_000 && category != CategoryId::System {
+            self.blocked.push(path.to_path_buf());
+        }
     }
 
     pub fn sort(&mut self) {
@@ -119,6 +137,16 @@ pub fn modified_ms(md: &fs::Metadata) -> Option<i64> {
 }
 
 pub fn dir_size(path: &Path, cancel: &AtomicBool) -> Measure {
+    measure_dir(path, cancel, None)
+}
+
+/// Developer folders noted while measuring.
+type Noted = Mutex<Vec<DevFolder>>;
+
+/// [`dir_size`], noting on the way the developer folders inside when `noted`
+/// is given. Nothing inside a noted folder is noted again: a node_modules
+/// holds hundreds more.
+fn measure_dir(path: &Path, cancel: &AtomicBool, noted: Option<&Noted>) -> Measure {
     let entries = match fs::read_dir(path) {
         Ok(entries) => entries,
         Err(error) => return Measure { bytes: 0, denied: error.kind() == ErrorKind::PermissionDenied, newest: None },
@@ -144,11 +172,101 @@ pub fn dir_size(path: &Path, cancel: &AtomicBool) -> Measure {
     let (inner, inner_newest) = folders
         .par_iter()
         .map(|folder| {
-            let measure = dir_size(folder, cancel);
+            let measure = measure_noting(folder, cancel, noted);
             (measure.bytes, measure.newest)
         })
         .reduce(|| (0, None), |a, b| (a.0 + b.0, a.1.max(b.1)));
     Measure { bytes: bytes + inner, denied: false, newest: newest.max(inner_newest) }
+}
+
+/// Measures a folder, noting it when it is a developer folder and the ones
+/// inside it otherwise.
+fn measure_noting(folder: &Path, cancel: &AtomicBool, noted: Option<&Noted>) -> Measure {
+    let Some(noted) = noted else { return measure_dir(folder, cancel, None) };
+    let Some(kind) = developer::kind_of(folder) else { return measure_dir(folder, cancel, Some(noted)) };
+    let measure = measure_dir(folder, cancel, None);
+    if let Ok(mut list) = noted.lock() {
+        list.push(DevFolder { path: folder.to_path_buf(), size: measure.bytes, newest: measure.newest, kind });
+    }
+    measure
+}
+
+/// A named root measured on the way through the folder around it.
+struct Inner {
+    path: PathBuf,
+    category: CategoryId,
+    measure: Measure,
+}
+
+/// A folder around named roots, measured without them, and the roots in
+/// `held` it reached on the way, each measured whole.
+struct Around {
+    measure: Measure,
+    inner: Vec<Inner>,
+}
+
+/// Measures a folder that holds named roots (an app folder around its
+/// caches), leaving their bytes out: they are listed on their own. The
+/// roots in `held` are measured here too, so the newest change inside them
+/// counts toward the folder's: a cache that changed today means the app
+/// was used today, though the cache folder's own date (Chromium writes into
+/// `Cache\Cache_Data`) may be years old.
+fn measure_without_roots(
+    path: &Path,
+    layout: &Layout,
+    held: &[(PathBuf, CategoryId)],
+    cancel: &AtomicBool,
+    noted: Option<&Noted>,
+) -> Around {
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) => {
+            let measure = Measure { bytes: 0, denied: error.kind() == ErrorKind::PermissionDenied, newest: None };
+            return Around { measure, inner: Vec::new() };
+        }
+    };
+    let mut bytes = 0;
+    let mut newest = None;
+    let mut folders = Vec::new();
+    let mut holders = Vec::new();
+    let mut roots = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(md) = entry.metadata() else { continue };
+        if is_link(&md) {
+            continue;
+        }
+        newest = newest.max(modified_ms(&md));
+        let child = entry.path();
+        if !md.is_dir() {
+            bytes += file_bytes(&md);
+            continue;
+        }
+        let child_key = key(&child);
+        if layout.is_root(&child_key) {
+            if let Some((path, category)) = held.iter().find(|(p, _)| key(p) == child_key) {
+                roots.push((path.clone(), *category));
+            }
+            continue;
+        }
+        if layout.holds_root(&child_key) { holders.push(child) } else { folders.push(child) }
+    }
+    let parts: Vec<Measure> = folders.par_iter().map(|f| measure_noting(f, cancel, noted)).collect();
+    let mut inner: Vec<Inner> =
+        roots.into_par_iter().map(|(path, category)| Inner { measure: dir_size(&path, cancel), path, category }).collect();
+    for part in parts {
+        bytes += part.bytes;
+        newest = newest.max(part.newest);
+    }
+    for root in &inner {
+        newest = newest.max(root.measure.newest);
+    }
+    for holder in &holders {
+        let around = measure_without_roots(holder, layout, held, cancel, noted);
+        bytes += around.measure.bytes;
+        newest = newest.max(around.measure.newest);
+        inner.extend(around.inner);
+    }
+    Around { measure: Measure { bytes, denied: false, newest }, inner }
 }
 
 /// A scan running on its own threads. The screen reads it whenever `version` moves.
@@ -217,6 +335,42 @@ impl Default for ScanHandle {
 struct Unit {
     path: PathBuf,
     category: CategoryId,
+    /// True for a folder around named roots: measured without them.
+    around_roots: bool,
+    /// For a folder around named roots, those roots: measured and listed
+    /// along with it, rather than as units of their own.
+    held: Vec<(PathBuf, CategoryId)>,
+}
+
+impl Unit {
+    fn new(path: PathBuf, category: CategoryId, around_roots: bool) -> Unit {
+        Unit { path, category, around_roots, held: Vec::new() }
+    }
+}
+
+/// Hands each named root inside a folder around roots to that folder's
+/// unit, which measures it on the way so the folder is dated by what
+/// changed inside its caches too.
+fn hand_named_roots_to_their_folders(layout: &Layout, units: &mut Vec<Unit>) {
+    let around: Vec<String> = units.iter().filter(|u| u.around_roots).map(|u| key(&u.path)).collect();
+    let mut held: Vec<Vec<(PathBuf, CategoryId)>> = vec![Vec::new(); around.len()];
+    units.retain(|unit| {
+        let unit_key = key(&unit.path);
+        if unit.around_roots || !layout.is_named_root(&unit_key) {
+            return true;
+        }
+        match around.iter().position(|folder| inside(&unit_key, folder)) {
+            Some(at) => {
+                held[at].push((unit.path.clone(), unit.category));
+                false
+            }
+            None => true,
+        }
+    });
+    let mut held = held.into_iter();
+    for unit in units.iter_mut().filter(|u| u.around_roots) {
+        unit.held = held.next().unwrap_or_default();
+    }
 }
 
 /// Starts measuring a drive on background threads.
@@ -244,29 +398,52 @@ fn run(layout: &Layout, handle: &ScanHandle) {
         if handle.cancelled() {
             return;
         }
+        // A named root is one item ("CapCut cache"), unless roots lie inside it.
+        if root.name.is_some() && !layout.holds_root(&key(&root.path)) {
+            units.push(Unit::new(root.path.clone(), root.category, false));
+            continue;
+        }
         let current = root.path.to_string_lossy().into_owned();
         handle.update(|s| s.current = current);
         expand(layout, handle, &root.path, root.category, root.hidden, &mut units);
     }
+    hand_named_roots_to_their_folders(layout, &mut units);
 
     units.par_iter().for_each(|unit| {
         if handle.cancelled() {
             return;
         }
-        let measure = dir_size(&unit.path, &handle.cancel);
+        // Developer folders are looked for among your own files only: the
+        // node_modules inside an app or an editor extension is part of it.
+        let noted = (unit.category == CategoryId::Documents).then(|| Mutex::new(Vec::new()));
+        let (measure, mut inner) = if unit.around_roots {
+            let around = measure_without_roots(&unit.path, layout, &unit.held, &handle.cancel, noted.as_ref());
+            (around.measure, around.inner)
+        } else {
+            (measure_noting(&unit.path, &handle.cancel, noted.as_ref()), Vec::new())
+        };
+        // Held roots the walk did not reach (behind a link, or a folder it
+        // could not read) are measured as their own units would have been.
+        for (path, category) in &unit.held {
+            if !inner.iter().any(|i| i.path == *path) {
+                inner.push(Inner { path: path.clone(), category: *category, measure: dir_size(path, &handle.cancel) });
+            }
+        }
         if handle.cancelled() {
             return;
         }
         crate::browse::remember_newest(&unit.path, measure.newest);
+        for root in &inner {
+            crate::browse::remember_newest(&root.path, root.measure.newest);
+        }
+        let found = noted.and_then(|n| n.into_inner().ok()).unwrap_or_default();
         let current = unit.path.to_string_lossy().into_owned();
         handle.update(|s| {
             s.current = current;
-            s.add(unit.category, measure.bytes);
-            if measure.bytes > 0 {
-                s.items[unit.category.index()].push(Item { path: unit.path.clone(), size: measure.bytes, dir: true });
-            }
-            if measure.denied && measure.bytes < 1_000_000 && unit.category != CategoryId::System {
-                s.blocked.push(unit.path.clone());
+            s.developer.extend(found);
+            s.count(&unit.path, unit.category, &measure);
+            for root in &inner {
+                s.count(&root.path, root.category, &root.measure);
             }
         });
     });
@@ -324,10 +501,13 @@ fn expand(layout: &Layout, handle: &ScanHandle, path: &Path, category: CategoryI
         }
         let Some(kind) = layout.place(&parent, &name(&child), category, hidden) else { continue };
         if md.is_dir() {
-            if layout.holds_root(&child_key) {
+            if layout.holds_only_named_roots(&child_key) {
+                // An app folder around its caches: still one item, without them.
+                units.push(Unit::new(child, kind, true));
+            } else if layout.holds_root(&child_key) {
                 expand(layout, handle, &child, kind, None, units);
             } else {
-                units.push(Unit { path: child, category: kind });
+                units.push(Unit::new(child, kind, false));
             }
         } else {
             let bytes = file_bytes(&md);
@@ -366,6 +546,54 @@ mod tests {
         assert_eq!(measure.bytes, 4000);
         assert!(!measure.denied);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lists_a_named_cache_as_one_item_and_its_app_without_it() {
+        use crate::layout::Root;
+        use crate::test_util::{layout, set_age, temp_folder};
+        let base = temp_folder("scan-named");
+        let local = base.join("Local");
+        let capcut = local.join("CapCut");
+        let cache = capcut.join("User Data\\Cache");
+        fs::create_dir_all(cache.join("Cache_Data")).unwrap();
+        fs::create_dir_all(capcut.join("Apps")).unwrap();
+        fs::write(cache.join("Cache_Data\\f_0001"), vec![0u8; 6_500]).unwrap();
+        fs::write(cache.join("index"), vec![0u8; 500]).unwrap();
+        fs::write(capcut.join("Apps\\CapCut.exe"), vec![0u8; 1_900]).unwrap();
+        fs::write(capcut.join("User Data\\settings.json"), vec![0u8; 100]).unwrap();
+        // A plain cache root keeps listing what is inside it.
+        let temp = local.join("Temp");
+        fs::create_dir_all(temp.join("WinGet")).unwrap();
+        fs::write(temp.join("WinGet\\a.msi"), vec![0u8; 300]).unwrap();
+        set_age(&cache.join("index"), 700);
+        // Chromium writes into Cache\Cache_Data: the file is fresh, every
+        // folder around it, the cache's own included, is two years old.
+        let fresh = set_age(&cache.join("Cache_Data\\f_0001"), 2);
+        set_age(&capcut.join("Apps\\CapCut.exe"), 700);
+        set_age(&capcut.join("User Data\\settings.json"), 700);
+        for dir in [&cache.join("Cache_Data"), &cache, &capcut.join("Apps"), &capcut.join("User Data"), &capcut] {
+            set_age(dir, 700);
+        }
+        let roots = vec![
+            Root::new(local.clone(), CategoryId::Apps),
+            Root::named(cache.clone(), CategoryId::Caches, "CapCut cache"),
+            Root::new(temp.clone(), CategoryId::Caches),
+        ];
+        let l = layout(&base, roots, vec![]);
+        let scan = start_scan(&l).wait();
+        let listed = |c: CategoryId| scan.items(c).iter().map(|i| (i.path.clone(), i.size)).collect::<Vec<_>>();
+        assert_eq!(listed(CategoryId::Caches), vec![(cache.clone(), 7_000), (temp.join("WinGet"), 300)]);
+        assert_eq!(listed(CategoryId::Apps), vec![(capcut.clone(), 2_000)], "CapCut once, without its cache");
+        assert_eq!(scan.measured, 9_300, "nothing counted twice");
+        // The app is dated by what changed inside its cache too: it was used two days ago.
+        let facts = crate::browse::UsageFacts::default();
+        let used = crate::browse::usage_with(std::slice::from_ref(&capcut), &facts)[&capcut];
+        assert!((used.at - fresh).abs() < 60_000, "{used:?}");
+        let used = crate::browse::usage_with(std::slice::from_ref(&cache), &facts)[&cache];
+        assert!((used.at - fresh).abs() < 60_000, "{used:?}");
+        crate::browse::forget_sizes(&base);
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

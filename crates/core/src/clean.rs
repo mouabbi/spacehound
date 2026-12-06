@@ -15,29 +15,49 @@ use crate::sys::{file_bytes, is_link};
 /// Everything directly inside the category's folders: what clearing would
 /// remove. Sizes come from the scan where it measured them.
 pub fn plan(category: CategoryId, known: &[Item], layout: &Layout) -> Vec<Item> {
-    let sizes: HashMap<String, u64> = known.iter().map(|i| (key(&i.path), i.size)).collect();
-    let mut items = Vec::new();
-    for root in layout.roots_of(category) {
-        let parent = key(&root.path);
-        let Ok(entries) = fs::read_dir(&root.path) else { continue };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let path_key = key(&path);
-            if layout.is_root(&path_key) || layout.skip(&path_key) {
-                continue;
-            }
-            if layout.place(&parent, &name(&path), category, None) != Some(category) {
-                continue;
-            }
-            let Ok(md) = entry.metadata() else { continue };
-            if is_link(&md) {
-                continue;
-            }
-            let size = sizes.get(&path_key).copied().unwrap_or_else(|| if md.is_dir() { 0 } else { file_bytes(&md) });
-            items.push(Item { path, size, dir: md.is_dir() });
-        }
-    }
+    let sizes = known_sizes(known);
+    let mut items: Vec<Item> = layout.roots_of(category).flat_map(|root| plan_in(&root.path, category, &sizes, layout)).collect();
     items.sort_by_key(|item| std::cmp::Reverse(item.size));
+    items
+}
+
+/// What clearing one of the category's folders would remove: everything
+/// directly inside it. Folders the scan did not list on their own (inside
+/// a cache it listed as one item) are measured here.
+pub fn plan_folder(folder: &Path, category: CategoryId, known: &[Item], layout: &Layout) -> Vec<Item> {
+    let mut items = plan_in(folder, category, &known_sizes(known), layout);
+    items.sort_by_key(|item| std::cmp::Reverse(item.size));
+    items
+}
+
+fn known_sizes(known: &[Item]) -> HashMap<String, u64> {
+    known.iter().map(|i| (key(&i.path), i.size)).collect()
+}
+
+fn plan_in(folder: &Path, category: CategoryId, sizes: &HashMap<String, u64>, layout: &Layout) -> Vec<Item> {
+    let parent = key(folder);
+    let Ok(entries) = fs::read_dir(folder) else { return Vec::new() };
+    let mut items = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let path_key = key(&path);
+        if layout.is_root(&path_key) || layout.skip(&path_key) {
+            continue;
+        }
+        if layout.place(&parent, &name(&path), category, None) != Some(category) {
+            continue;
+        }
+        let Ok(md) = entry.metadata() else { continue };
+        if is_link(&md) {
+            continue;
+        }
+        let size = match sizes.get(&path_key) {
+            Some(size) => *size,
+            None if md.is_dir() => dir_size(&path, &AtomicBool::new(false)).bytes,
+            None => file_bytes(&md),
+        };
+        items.push(Item { path, size, dir: md.is_dir() });
+    }
     items
 }
 

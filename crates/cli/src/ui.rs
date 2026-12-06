@@ -10,7 +10,6 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 
 use spacehound_core::apps::INSTALLED_TAG;
-use spacehound_core::browse::deletes_for_good;
 use spacehound_core::categories::{CategoryId, Tier};
 use spacehound_core::classify::{Label, Verdict, after_tag, now_ms, short_age};
 use spacehound_core::format::{capacity, gb, pct, size};
@@ -18,7 +17,7 @@ use spacehound_core::history::{Estimate, progress_words};
 use spacehound_core::paths::{name, relative};
 use spacehound_core::scan::{Item, Phase};
 
-use crate::app::{App, Confirm, CulpritState, MAX_ROWS, Pane};
+use crate::app::{App, Confirm, CulpritState, MAX_ROWS, Pane, Tool};
 use crate::console;
 use crate::input::Cmd;
 use crate::meter::{self, Meter};
@@ -37,6 +36,10 @@ const APP: Color = Color::Rgb(157, 180, 255);
 /// The view under the list of keys, and the list's own background.
 const UNDER_HELP: Color = Color::Rgb(48, 48, 48);
 const PANEL: Color = Color::Rgb(22, 22, 22);
+
+/// In front of a marked item, where a folder has its triangle: in every
+/// console font, as the categories' squares are.
+const MARK: &str = "■";
 
 const LEFT: u16 = 42;
 /// The category column without its dot meters, in windows narrower than
@@ -375,10 +378,20 @@ fn top_line(buf: &mut Buffer, ui: &mut Ui, app: &App, x0: u16, right: u16, y: u1
         let last = candidates.last().cloned().unwrap_or_default();
         let head = candidates.into_iter().find(|h| width(h) + 2 <= room).unwrap_or(last);
         (head, FG, app.short(Path::new(&app.scan.current)))
+    } else if app.confirm == Some(Confirm::Admin) {
+        (format!("a again to start as administrator{}", app.marker()), RED, String::new())
     } else {
         let blocked = app.scan.blocked.len();
-        let text = if blocked > 0 {
-            format!("{blocked} folders unreadable · run as administrator to include them")
+        let folders = if blocked == 1 { "folder" } else { "folders" };
+        let text = if blocked > 0 && app.can_elevate() {
+            // The key matters more than the words around it.
+            let fitting = [format!("{blocked} {folders} unreadable · "), format!("{blocked} unreadable · "), String::new()]
+                .into_iter()
+                .map(|start| start + "a to run as administrator")
+                .find(|text| width(text) <= room);
+            fitting.unwrap_or_else(|| "a to run as administrator".into())
+        } else if blocked > 0 {
+            format!("{blocked} {folders} unreadable · run as administrator to include them")
         } else {
             "scan complete".into()
         };
@@ -394,21 +407,45 @@ fn top_line(buf: &mut Buffer, ui: &mut Ui, app: &App, x0: u16, right: u16, y: u1
     if !head.is_empty() {
         sx = put(buf, sx, y, right, &head, style(head_color)) + 2;
     }
-    put(buf, sx, y, right, &tail, style(FAINT));
+    let end = put(buf, sx, y, right, &tail, style(if app.can_elevate() { MUTED } else { FAINT }));
+    if app.can_elevate() && app.action.is_none() {
+        ui.hits.push((Rect::new(start, y, end.max(sx) - start, 1), Hit::Cmd(Cmd::Admin)));
+    }
 }
 
 fn totals(buf: &mut Buffer, app: &App, x0: u16, right: u16, y: u16) {
     let space = app.scan.space;
     let known = space.total > 0;
     let value = |v: String| if known { v } else { "…".into() };
-    let mut x = put(buf, x0, y, right, &value(gb(space.used)), bold(FG));
-    x = put(buf, x, y, right, &if known { format!(" used of {}", capacity(space.total)) } else { " used".into() }, style(MUTED));
-    x = put(buf, x, y, right, "   ·   ", style(FAINT));
-    x = put(buf, x, y, right, &value(gb(space.available)), style(FG));
-    x = put(buf, x, y, right, " free", style(MUTED));
-    x = put(buf, x, y, right, "   ·   ", style(FAINT));
-    x = put(buf, x, y, right, &value(pct(space.used, space.total)), style(FG));
-    x = put(buf, x, y, right, " full", style(MUTED));
+    let used_of = if known { format!(" used of {}", capacity(space.total)) } else { " used".into() };
+    let mut parts: Vec<(String, Style)> = vec![
+        (value(gb(space.used)), bold(FG)),
+        (used_of, style(MUTED)),
+        (value(gb(space.available)), style(FG)),
+        (" free".into(), style(MUTED)),
+        (value(pct(space.used, space.total)), style(FG)),
+        (" full".into(), style(MUTED)),
+    ];
+    // What is in the Recycle Bin is still used space until the bin is
+    // emptied. Narrow, the gaps shrink before it goes.
+    let bin = app.scan.size(CategoryId::Trash);
+    let base: u16 = parts.iter().map(|(text, _)| width(text)).sum();
+    let fits = |gap: &str, words: &str| x0 + base + width(gap) * 3 + width(&gb(bin)) + width(words) <= right;
+    let wide = "   ·   ";
+    let layout = [(wide, " in the recycle bin"), (wide, " in the bin"), (" · ", " in the recycle bin"), (" · ", " in the bin")]
+        .into_iter()
+        .find(|(gap, words)| bin > 0 && fits(gap, words));
+    if let Some((_, words)) = layout {
+        parts.extend([(gb(bin), style(AMBER)), (words.to_string(), style(MUTED))]);
+    }
+    let gap = layout.map_or(wide, |(gap, _)| gap);
+    let mut x = x0;
+    for (i, (text, text_style)) in parts.iter().enumerate() {
+        if i > 0 && i % 2 == 0 {
+            x = put(buf, x, y, right, gap, style(FAINT));
+        }
+        x = put(buf, x, y, right, text, *text_style);
+    }
 
     let (text, color) = if app.freed > 0 {
         (format!("~{} cleared this session", gb(app.freed)), GREEN)
@@ -565,6 +602,7 @@ fn said_below(reason: &str, why_not: Option<&str>) -> bool {
     !reason.is_empty() && why_not.is_some_and(|why| plain(why) == plain(reason))
 }
 
+#[derive(Clone)]
 enum Line {
     Item(usize),
     /// Words under the highlighted item, wrapped to the width of the list.
@@ -574,6 +612,80 @@ enum Line {
     Spread(usize),
     Actions(usize),
     More(usize),
+    /// The title of a group of rows, and whether its rows are dated.
+    Group(String, bool),
+    /// A WSL or Docker disk, and the line under it.
+    Disk(usize),
+    DiskWhy,
+}
+
+/// The groups of the list. Developer has its quick wins first, then the
+/// WSL and Docker disks, then its other items; other lists have one group.
+struct Groups {
+    /// What the line above the list says: the first group's title.
+    header: String,
+    /// True when the first group's rows have a date.
+    dated: bool,
+    /// Index of the first entry after the quick wins.
+    split: usize,
+    /// Lines between the quick wins and the other items.
+    middle: Vec<Line>,
+}
+
+/// What a WSL or Docker disk says under it. It keeps its size after files
+/// inside are deleted, until it is compacted: the README has the steps.
+const DISK_WHY: &str = "└ shrink: see README · it never shrinks on its own";
+
+fn groups(app: &App, all: &[Item], entries: &[Item]) -> Groups {
+    let items_title = |count: usize| {
+        format!(
+            "{count} {}{}{}",
+            if count == 1 { "item" } else { "items" },
+            if app.junk_only { " labelled junk or unused" } else { "" },
+            if app.listing { " · measuring" } else { "" }
+        )
+    };
+    if !app.developer_view() {
+        return Groups { header: items_title(all.len()), dated: true, split: 0, middle: Vec::new() };
+    }
+    let wins: Vec<&Item> = all.iter().take_while(|i| app.is_win(&i.path)).collect();
+    let split = entries.iter().take_while(|i| app.is_win(&i.path)).count();
+    let disks = if app.junk_only { 0 } else { app.disks.len() };
+    let rest = all.len() - wins.len();
+    let disks_title = "wsl and docker disks".to_string();
+    let mut middle = Vec::new();
+    let (header, dated) = if !wins.is_empty() {
+        if disks > 0 {
+            middle.push(Line::Group(disks_title, false));
+        }
+        let bytes: u64 = wins.iter().map(|w| w.size).sum();
+        let (folders, rebuild) = if wins.len() == 1 { ("folder", "rebuilds") } else { ("folders", "rebuild") };
+        (format!("quick wins · {} in {} project {folders} that {rebuild}", gb(bytes), wins.len()), true)
+    } else if disks > 0 {
+        (disks_title, false)
+    } else {
+        (items_title(rest), true)
+    };
+    for disk in 0..disks {
+        middle.extend([Line::Disk(disk), Line::DiskWhy]);
+    }
+    if (!wins.is_empty() || disks > 0) && rest > 0 {
+        middle.push(Line::Group(items_title(rest), true));
+    }
+    Groups { header, dated, split, middle }
+}
+
+/// How many dots an item's row has at this width, and how wide the block
+/// at its right is: tag, size, dots, share and date.
+fn columns(width: u16) -> (u16, u16) {
+    // Narrower, the dots shrink; narrower still, they and the share go.
+    let dot_count: u16 = match width {
+        72.. => 16,
+        50..72 => 8,
+        _ => 0,
+    };
+    let dots_block = if dot_count > 0 { dot_count + 1 + 4 + 1 } else { 0 };
+    (dot_count, 6 + 1 + 8 + 1 + dots_block + 6)
 }
 
 /// The lines of the list, and the first and last line of the highlighted
@@ -581,10 +693,21 @@ enum Line {
 /// else only the telling ones do. The highlighted item's wrapped words are
 /// cut to fit in `rows` with the item and its actions, so on a short screen
 /// what can be done with it stays in view.
-fn list_lines(app: &App, entries: &[Item], total: usize, every_culprit: bool, width: u16, rows: usize) -> (Vec<Line>, (usize, usize)) {
+fn list_lines(
+    app: &App,
+    entries: &[Item],
+    total: usize,
+    every_culprit: bool,
+    width: u16,
+    rows: usize,
+    groups: &Groups,
+) -> (Vec<Line>, (usize, usize)) {
     let mut lines = Vec::new();
     let mut block = (0, 0);
     for (i, item) in entries.iter().enumerate() {
+        if i == groups.split {
+            lines.extend(groups.middle.iter().cloned());
+        }
         let start = lines.len();
         lines.push(Line::Item(i));
         let culprit = if item.dir { app.culprits.get(&item.path) } else { None };
@@ -637,6 +760,9 @@ fn list_lines(app: &App, entries: &[Item], total: usize, every_culprit: bool, wi
         } else if telling(item, culprit) {
             lines.push(Line::Culprit(i, false));
         }
+    }
+    if groups.split >= entries.len() {
+        lines.extend(groups.middle.iter().cloned());
     }
     if total > entries.len() {
         lines.push(Line::More(total - entries.len()));
@@ -748,21 +874,18 @@ fn inside(buf: &mut Buffer, ui: &mut Ui, app: &mut App, area: Rect) {
     y += 2;
 
     // The list.
+    if app.system_view() {
+        return system_list(buf, ui, app, area, y);
+    }
     let all = app.all_entries();
     let entries: Vec<Item> = all.iter().take(MAX_ROWS).cloned().collect();
-    let header = format!(
-        "{} {}{}{}",
-        all.len(),
-        if all.len() == 1 { "item" } else { "items" },
-        if app.junk_only { " labelled junk or unused" } else { "" },
-        if app.listing { " · measuring" } else { "" }
-    );
-    put(buf, area.x + 2, y, limit, &header, style(if app.pane == Pane::List { MUTED } else { FAINT }));
-    put_right(buf, limit, y, "last used", style(FAINT));
+    let groups = groups(app, &all, &entries);
+    let title_style = style(if app.pane == Pane::List { MUTED } else { FAINT });
+    group_title(buf, area.x + 2, y, limit, &groups.header, groups.dated, title_style);
     y += 1;
 
     let list_area = Rect::new(area.x, y, area.width, area.bottom().saturating_sub(y));
-    if entries.is_empty() {
+    if entries.is_empty() && groups.middle.is_empty() {
         put(buf, area.x + 4, y + 1, limit, &empty_text(app), style(FAINT));
         return;
     }
@@ -772,9 +895,9 @@ fn inside(buf: &mut Buffer, ui: &mut Ui, app: &mut App, area: Rect) {
     let text_width = limit.saturating_sub(area.x + 4);
     // One row may go to the "↓ more" line.
     let room = height.saturating_sub(1);
-    let (mut lines, mut block) = list_lines(app, &entries, all.len(), true, text_width, room);
+    let (mut lines, mut block) = list_lines(app, &entries, all.len(), true, text_width, room, &groups);
     if lines.len() > height {
-        (lines, block) = list_lines(app, &entries, all.len(), false, text_width, room);
+        (lines, block) = list_lines(app, &entries, all.len(), false, text_width, room, &groups);
     }
 
     // Keep the highlighted item and its details on screen. When the list is
@@ -812,6 +935,20 @@ fn inside(buf: &mut Buffer, ui: &mut Ui, app: &mut App, area: Rect) {
             Line::More(count) => {
                 put(buf, area.x + 4, y, limit, &format!("… and {count} smaller"), style(FAINT));
             }
+            Line::Group(title, dated) => group_title(buf, area.x + 2, y, limit, title, *dated, title_style),
+            Line::Disk(d) => {
+                if let Some(disk) = app.disks.get(*d) {
+                    let block_x = limit.saturating_sub(columns(area.width).1);
+                    let name_limit = block_x.saturating_sub(1);
+                    let x = put(buf, area.x + 4, y, name_limit, &disk.name, style(BRIGHT));
+                    put(buf, x + 2, y, name_limit, &name(&disk.path), style(FAINT));
+                    put(buf, block_x, y, limit, "system", style(SYSTEM));
+                    put_right(buf, block_x + 7 + 8, y, &size(disk.size), style(MUTED));
+                }
+            }
+            Line::DiskWhy => {
+                put(buf, area.x + 4, y, limit, DISK_WHY, style(FAINT));
+            }
         }
     }
     if overflow {
@@ -825,8 +962,131 @@ fn inside(buf: &mut Buffer, ui: &mut Ui, app: &mut App, area: Rect) {
     }
 }
 
+/// The title of a group of rows, and "last used" at the right when its rows are dated.
+fn group_title(buf: &mut Buffer, x: u16, y: u16, limit: u16, title: &str, dated: bool, title_style: Style) {
+    let end = if dated { put_right(buf, limit, y, "last used", style(FAINT)).saturating_sub(2) } else { limit };
+    put(buf, x, y, end, title, title_style);
+}
+
+/// One line of System data's list.
+enum PartLine {
+    Part(usize),
+    Text(Vec<Span>),
+    Actions(usize),
+}
+
+/// System data part by part, biggest first: its size, or "unknown" when it
+/// takes administrator rights to know, and the official way to shrink it.
+/// The highlighted part also says what it is, in full.
+fn system_list(buf: &mut Buffer, ui: &mut Ui, app: &mut App, area: Rect, y: u16) {
+    let limit = area.right();
+    let parts = app.system_parts();
+    if !parts.is_empty() {
+        let title = format!("{} parts · and how to shrink each", parts.len());
+        put(buf, area.x + 2, y, limit, &title, style(if app.pane == Pane::List { MUTED } else { FAINT }));
+    }
+    let list_area = Rect::new(area.x, y + 1, area.width, area.bottom().saturating_sub(y + 1));
+    if parts.is_empty() {
+        let text = if app.scan.phase == Phase::Done { "working out what system data is made of…" } else { "still measuring…" };
+        put(buf, area.x + 4, list_area.y + 1, limit, text, style(FAINT));
+        return;
+    }
+
+    let width = limit.saturating_sub(area.x + 4);
+    let height = list_area.height as usize;
+    // One row may go to the "↓ more" line.
+    let room = height.saturating_sub(1);
+    let mut lines = Vec::new();
+    let mut block = (0, 0);
+    for (i, part) in parts.iter().enumerate() {
+        let start = lines.len();
+        lines.push(PartLine::Part(i));
+        if i != app.row {
+            let text = format!("└ {}", part.shrink.unwrap_or(part.about));
+            lines.push(PartLine::Text(vec![(fit(&text, width), style(FAINT))]));
+            continue;
+        }
+        // Rows left once the part is in. Short of room, how to shrink it
+        // comes first, then one line of what it is, then the rest of that,
+        // then its actions (o is in the footer too).
+        let extra = room.saturating_sub(1);
+        let shrink = part.shrink.map(|text| [("to shrink:", bold(GREEN)), (text, style(BRIGHT))]);
+        let shrink_rows = shrink.as_ref().map_or(0, |s| wrap(s, width, 3).len().min(extra.saturating_sub(1).max(1)));
+        let about = wrap(&[(part.about, style(MUTED))], width, extra.saturating_sub(shrink_rows).clamp(1, 3));
+        let acts = app.part_folder(part).is_some() || part.path.is_some() || !Tool::for_part(part).is_empty();
+        let actions = acts && extra > shrink_rows + about.len();
+        lines.extend(about.into_iter().map(PartLine::Text));
+        if let Some(shrink) = &shrink {
+            lines.extend(wrap(shrink, width, shrink_rows.max(1)).into_iter().map(PartLine::Text));
+        }
+        if actions {
+            lines.push(PartLine::Actions(i));
+        }
+        block = (start, lines.len() - 1);
+    }
+
+    let overflow = lines.len() > height;
+    let rows = if overflow { height.saturating_sub(1) } else { height };
+    if block.1 >= app.scroll + rows {
+        app.scroll = (block.1 + 1).saturating_sub(rows);
+    }
+    app.scroll = app.scroll.min(block.0);
+    app.scroll = app.scroll.min(lines.len().saturating_sub(rows));
+
+    let block_x = limit.saturating_sub(columns(area.width).1);
+    for (n, line) in lines.iter().skip(app.scroll).take(rows).enumerate() {
+        let y = list_area.y + n as u16;
+        match line {
+            PartLine::Part(i) => {
+                let part = &parts[*i];
+                let selected = app.row == *i;
+                let focused = selected && app.pane == Pane::List;
+                let marker = if focused {
+                    "›"
+                } else if selected {
+                    "·"
+                } else {
+                    " "
+                };
+                put(buf, area.x, y, limit, marker, bold(if focused { SYSTEM } else { FAINT }));
+                put(buf, area.x + 4, y, block_x.saturating_sub(1), part.name, if selected { bold(FG) } else { style(BRIGHT) });
+                let (amount, tone) = match part.size {
+                    Some(bytes) => (size(bytes), if selected { FG } else { MUTED }),
+                    None => ("unknown".to_string(), FAINT),
+                };
+                put_right(buf, block_x + 7 + 8, y, &amount, style(tone));
+                ui.hits.push((Rect::new(area.x, y, area.width, 1), Hit::Row(*i)));
+            }
+            PartLine::Text(spans) => {
+                put_spans(buf, area.x + 4, y, limit, spans);
+            }
+            PartLine::Actions(i) => {
+                let part = &parts[*i];
+                let mut x = area.x + 4;
+                if app.part_folder(part).is_some() {
+                    x = hint("→", "open", Cmd::Open).draw(buf, ui, x, y, limit) + 3;
+                }
+                // The tool that shrinks it, before seeing its folder: the way out is worth more.
+                for tool in Tool::for_part(part) {
+                    let (key, words) = tool.key();
+                    x = Hint { key_color: GREEN, ..hint(key, words, Cmd::Tool(tool)) }.draw(buf, ui, x, y, limit) + 3;
+                }
+                if part.path.is_some() {
+                    hint("o", "show in explorer", Cmd::Reveal).draw(buf, ui, x, y, limit);
+                }
+            }
+        }
+    }
+    if overflow {
+        let below = lines[(app.scroll + rows).min(lines.len())..].iter().filter(|l| matches!(l, PartLine::Part(_))).count();
+        if below > 0 {
+            put(buf, area.x + 4, list_area.y + rows as u16, limit, &format!("↓ {below} more"), style(FAINT));
+        }
+    }
+}
+
 fn app_name(app: &App, path: &Path, level: usize) -> String {
-    if level == 0 && app.selected == CategoryId::Trash { spacehound_core::recycle::display_name(path) } else { name(path) }
+    if level == 0 && app.selected == CategoryId::Trash { spacehound_core::recycle::display_name(path) } else { app.folder_name(path) }
 }
 
 fn empty_text(app: &App) -> String {
@@ -858,14 +1118,7 @@ fn item_line(buf: &mut Buffer, ui: &mut Ui, app: &App, item: &Item, index: usize
     let focused = selected && app.pane == Pane::List;
     let label = app.label(item);
     let (verdict_color, tag) = label_style(&label);
-    // Narrower, the dots shrink; narrower still, they and the share go.
-    let dot_count: u16 = match area.width {
-        72.. => 16,
-        50..72 => 8,
-        _ => 0,
-    };
-    let dots_block = if dot_count > 0 { dot_count + 1 + 4 + 1 } else { 0 };
-    let right_block = 6 + 1 + 8 + 1 + dots_block + 6;
+    let (dot_count, right_block) = columns(area.width);
     let block_x = limit.saturating_sub(right_block);
 
     put(
@@ -882,7 +1135,10 @@ fn item_line(buf: &mut Buffer, ui: &mut Ui, app: &App, item: &Item, index: usize
         },
         bold(if focused { rgb(info.color) } else { FAINT }),
     );
-    if item.dir {
+    // Marked to be removed with others; its name still ends in \ when it is a folder.
+    if app.is_marked(&item.path) {
+        put(buf, area.x + 2, y, limit, MARK, bold(AMBER));
+    } else if item.dir {
         put(buf, area.x + 2, y, limit, console::folder(), style(rgb(info.color)));
     }
     let name_style = if app.removing.as_ref() == Some(&item.path) {
@@ -963,15 +1219,26 @@ fn culprit_line(buf: &mut Buffer, app: &App, item: &Item, x: u16, y: u16, limit:
 /// What can be done with the highlighted item. Why it cannot be removed,
 /// when it cannot, goes on the lines below.
 fn actions_line(buf: &mut Buffer, ui: &mut Ui, app: &App, item: &Item, x: u16, y: u16, limit: u16) {
-    let for_good = deletes_for_good(app.selected);
+    let for_good = app.for_good(&item.path);
     if app.removing.as_ref() == Some(&item.path) {
         put(buf, x, y, limit, if for_good { "deleting…" } else { "moving to the recycle bin…" }, style(MUTED));
+        return;
+    }
+    let uninstall = app.uninstall_for(item);
+    if let Some(how) = uninstall.as_ref().filter(|_| app.confirm == Some(Confirm::Uninstall(item.path.clone()))) {
+        let marker = app.marker();
+        let candidates = [format!("u again to {}{marker}", how.words()), format!("u again{marker}")];
+        let [.., last] = &candidates;
+        let text = candidates.iter().find(|t| x + width(t) <= limit).unwrap_or(last);
+        let end = put(buf, x, y, limit, text, bold(APP));
+        ui.hits.push((Rect::new(x, y, end - x, 1), Hit::Cmd(Cmd::Uninstall)));
         return;
     }
     // Armed, the second press is all that matters: it gets the whole line.
     if app.selected != CategoryId::System && app.confirm == Some(Confirm::Item(item.path.clone())) {
         let marker = app.marker();
-        let bytes = size(item.size);
+        // A leftover app folder's caches go with it.
+        let bytes = size(app.whole_size(item));
         // The marker, and "for good", must survive narrow windows: shorter
         // words before cutting them.
         let candidates = if for_good {
@@ -1000,10 +1267,16 @@ fn actions_line(buf: &mut Buffer, ui: &mut Ui, app: &App, item: &Item, x: u16, y
     if matches!(app.culprits.get(&item.path), Some(CulpritState::Done(c)) if !c.chain.is_empty()) {
         hints.push(Hint { key_color: AMBER, ..hint("g", "go to culprit", Cmd::Culprit) });
     }
+    // Before "show in explorer": the way out for an app is worth more than seeing its folder.
+    if uninstall.is_some() {
+        hints.push(Hint { key_color: APP, ..hint("u", "uninstall", Cmd::Uninstall) });
+    }
     hints.push(hint("o", "show in explorer", Cmd::Reveal));
     if app.selected != CategoryId::System && app.blocked(Some(item)).is_none() {
         let label = if for_good { "delete" } else { "move to recycle bin" };
         hints.push(Hint { key_color: RED, ..hint("del", label, Cmd::Remove) });
+        let mark = if app.is_marked(&item.path) { "unmark" } else { "mark" };
+        hints.push(Hint { key_color: AMBER, ..hint("m", mark, Cmd::Mark) });
     }
     let mut x = x;
     for h in &hints {
@@ -1030,6 +1303,18 @@ fn bottom_line(buf: &mut Buffer, ui: &mut Ui, app: &App, x0: u16, right: u16, y:
         keys.push(("o", "reveal", Cmd::Reveal));
         if app.selected != CategoryId::System {
             keys.push(("del", "remove", Cmd::Remove));
+            if item.is_some_and(|i| app.is_marked(&i.path) || app.blocked(Some(i)).is_none()) {
+                keys.push(("m", "mark", Cmd::Mark));
+            }
+        }
+        if item.is_some_and(|i| app.uninstall_for(i).is_some()) {
+            keys.push(("u", "uninstall", Cmd::Uninstall));
+        }
+        for tool in app.tools() {
+            keys.push(match tool {
+                Tool::StorageSense => ("s", "storage sense", Cmd::Tool(tool)),
+                Tool::DiskCleanup => ("n", "disk cleanup", Cmd::Tool(tool)),
+            });
         }
     } else {
         keys.push(("↑↓", "category", Cmd::Down));
@@ -1042,13 +1327,19 @@ fn bottom_line(buf: &mut Buffer, ui: &mut Ui, app: &App, x0: u16, right: u16, y:
             keys.push(("v", "drive", Cmd::NextDrive));
         }
         keys.push(("r", "rescan", Cmd::Rescan));
+        if app.can_elevate() {
+            keys.push(("a", "admin", Cmd::Admin));
+        }
     }
     keys.push(("q", "quit", Cmd::Quit));
     keys.push(("?", "keys", Cmd::Help));
 
+    // What is marked comes first, and stays when the keys give way.
+    let x0 = marked_line(buf, ui, app, x0, right, y);
+
     let mut hints: Vec<Hint> = keys.into_iter().map(|(k, l, c)| Hint { key_color: MUTED, color: FAINT, ..hint(k, l, c) }).collect();
     let note = app.note.clone().unwrap_or_default();
-    let room = right - x0;
+    let room = right.saturating_sub(x0);
     let note_room = if note.is_empty() { 0 } else { width(&note).min(room) + 2 };
     // Too narrow for every key: the ones before "q quit" go first; "? keys" always stays.
     let total = |hints: &[Hint]| hints.iter().map(|h| h.len() + 3).sum::<u16>();
@@ -1066,6 +1357,40 @@ fn bottom_line(buf: &mut Buffer, ui: &mut Ui, app: &App, x0: u16, right: u16, y:
     }
 }
 
+/// "3 marked · 18.4 GB · x remove marked" at the start of the bottom line;
+/// once x is pressed, how many go where; while they go, how far it got.
+/// Returns where the keys may start.
+fn marked_line(buf: &mut Buffer, ui: &mut Ui, app: &App, x0: u16, right: u16, y: u16) -> u16 {
+    if let Some((done, total)) = app.batch {
+        return put(buf, x0, y, right, &format!("removing {} of {total}…", done + 1), style(AMBER)) + 3;
+    }
+    if app.marks.is_empty() {
+        return x0;
+    }
+    let (count, bytes) = app.marked_total();
+    if app.confirm == Some(Confirm::Marked) {
+        let marker = app.marker();
+        let for_good = app.marks.iter().filter(|m| m.for_good).count();
+        let good = if for_good > 0 { format!(" · {for_good} for good") } else { String::new() };
+        // "for good" and the marker survive narrow windows: shorter words before cutting them.
+        let candidates = [
+            format!("x again to remove {count} · {} · {}{marker}", size(bytes), app.marks_go()),
+            format!("x again: {count} · {}{good}{marker}", size(bytes)),
+            format!("x again{good}{marker}"),
+        ];
+        let [.., last] = &candidates;
+        let text = candidates.iter().find(|t| x0 + width(t) <= right).unwrap_or(last);
+        let end = put(buf, x0, y, right, text, bold(RED));
+        ui.hits.push((Rect::new(x0, y, end - x0, 1), Hit::Cmd(Cmd::RemoveMarked)));
+        return end + 3;
+    }
+    let x = put(buf, x0, y, right, &format!("{count} marked · {}", size(bytes)), bold(AMBER));
+    let x = put(buf, x, y, right, " · ", style(FAINT));
+    let busy = app.action.is_some() || app.removing.is_some();
+    let h = Hint { key_color: if busy { FAINT } else { RED }, color: MUTED, ..hint("x", "remove marked", Cmd::RemoveMarked) };
+    h.draw(buf, ui, x, y, right) + 3
+}
+
 /// Every key, grouped, for the list that opens with ?.
 const KEYS: [(&str, &[(&str, &str)]); 5] = [
     ("move", &[("↑↓ j k", "move"), ("PgUp PgDn", "move 10 rows"), ("Home End", "first, last row"), ("Tab", "switch side")]),
@@ -1077,9 +1402,21 @@ const KEYS: [(&str, &[(&str, &str)]); 5] = [
             ("g", "go to the culprit"),
             ("f", "junk & unused only"),
             ("o space", "show in explorer"),
+            ("s", "open storage sense"),
+            ("n", "open disk cleanup"),
         ],
     ),
-    ("act", &[("d Del", "remove, press twice"), ("c", "clear, press twice")]),
+    (
+        "act",
+        &[
+            ("d Del", "remove, press twice"),
+            ("m", "mark, unmark"),
+            ("x", "remove marked, twice"),
+            ("c", "clear, press twice"),
+            ("u", "uninstall, twice"),
+            ("a", "run as admin, twice"),
+        ],
+    ),
     ("drives", &[("v V", "next, previous drive"), ("1-9", "drive by number"), ("r", "rescan")]),
     ("other", &[("?", "these keys"), ("q", "quit"), ("mouse", "click, scroll")]),
 ];
@@ -1139,6 +1476,7 @@ mod tests {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{Terminal, backend::TestBackend};
     use spacehound_core::drives::{Drive, DriveKind};
+    use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
     fn settle(app: &mut App, wait: Duration) {
@@ -1573,6 +1911,326 @@ mod tests {
         let screen = render(&mut app, &mut ui, 118, 34);
         assert!(row(&screen).ends_with("2y"), "{screen}");
         assert!(screen.contains("probably unused · not touched in 2 years"), "{screen}");
+    }
+
+    /// The footer: the line above the last.
+    fn footer(screen: &str, h: u16) -> String {
+        screen.lines().nth(h as usize - 2).unwrap_or_default().to_string()
+    }
+
+    #[test]
+    fn system_data_lists_its_parts_and_how_to_shrink_them() {
+        let (mut app, mut ui) = demo();
+        app.select(CategoryId::System, Pane::List);
+        assert_eq!(app.pane, Pane::List, "the parts can be moved through");
+        let parts = app.system_parts();
+        let names: Vec<&str> = parts.iter().map(|p| p.name).collect();
+        assert_eq!(names[..3], ["Not measured", "Previous Windows", "Hibernation file"]);
+        assert_eq!(parts.last().unwrap().size, None);
+
+        for (w, h) in [(118, 34), (80, 24)] {
+            app.row = 0;
+            app.scroll = 0;
+            let screen = render(&mut app, &mut ui, w, h);
+            println!("{screen}");
+            let words = detail_words(&screen, w);
+            assert!(words.contains("8 parts · and how to shrink each"), "{w}x{h}:\n{screen}");
+            // Each part, with its size and the one-line way to shrink it.
+            let row = screen.lines().find(|l| l.contains("Previous Windows")).unwrap_or_else(|| panic!("{screen}"));
+            assert!(row.trim_end().ends_with("18.4 GB"), "{row}");
+            assert!(w < 118 || words.contains("└ Storage Sense or Disk Cleanup › Previous Windows"), "{w}x{h}:\n{screen}");
+            assert!(!footer(&screen, h).contains("del") && !footer(&screen, h).contains("m mark"), "{w}x{h}:\n{screen}");
+
+            // The highlighted part says what it is, and how to shrink it, in full.
+            app.row = 2;
+            let screen = render(&mut app, &mut ui, w, h);
+            let words = detail_words(&screen, w);
+            // Short of room, how to shrink it comes first.
+            assert!(
+                words.contains(if w < 118 { "A copy of memory" } else { "A copy of memory, so the PC can hibernate and start fast." }),
+                "{w}x{h}:\n{screen}"
+            );
+            assert!(
+                words.contains("to shrink: If you never hibernate, turn it off with powercfg /h off in an administrator terminal."),
+                "{w}x{h}:\n{screen}"
+            );
+            assert!(w < 118 || words.contains("o show in explorer"), "{w}x{h}:\n{screen}");
+
+            // Sizes only administrators can read say so; the list scrolls to them.
+            press(&mut app, KeyCode::End);
+            let screen = render(&mut app, &mut ui, w, h);
+            let row = screen.lines().find(|l| l.contains("Component store")).unwrap_or_else(|| panic!("{screen}"));
+            assert!(row.trim_end().ends_with("unknown") && row.contains('›'), "{row}");
+        }
+
+        // Windows.old opens like a folder, and back lands on it again.
+        app.row = 1;
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.stack.len(), 1);
+        assert!(render(&mut app, &mut ui, 118, 34).contains("System data \\ Windows.old"));
+        press(&mut app, KeyCode::Left);
+        assert_eq!((app.stack.len(), app.row), (0, 1));
+        // Nothing to remove here.
+        press(&mut app, KeyCode::Delete);
+        assert_eq!(app.note.as_deref(), Some("Windows manages System data · the label says how to shrink it."));
+    }
+
+    #[test]
+    fn system_data_opens_the_windows_tool_that_shrinks_a_part() {
+        let (mut app, mut ui) = demo();
+        app.select(CategoryId::System, Pane::List);
+        let at = |app: &App, name: &str| app.system_parts().iter().position(|p| p.name == name).unwrap();
+        // Previous Windows: Storage Sense or Disk Cleanup, as the desktop's card offers.
+        app.row = at(&app, "Previous Windows");
+        assert_eq!(app.tools(), [Tool::StorageSense, Tool::DiskCleanup]);
+        let screen = render(&mut app, &mut ui, 118, 34);
+        let words = detail_words(&screen, 118);
+        assert!(words.contains("s open storage sense") && words.contains("n open disk cleanup"), "{screen}");
+        assert!(footer(&screen, 34).contains("s storage sense"), "{screen}");
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(app.note.as_deref(), Some("Demo: would open Storage Sense."));
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(app.note.as_deref(), Some("Demo: would open Disk Cleanup."));
+        // The component store: Disk Cleanup only.
+        app.row = at(&app, "Component store");
+        assert_eq!(app.tools(), [Tool::DiskCleanup]);
+        app.note = None;
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(app.note, None, "Storage Sense does not shrink it");
+        // A part no tool shrinks, and any other list: the keys do nothing.
+        app.row = at(&app, "Hibernation file");
+        assert!(app.tools().is_empty());
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(app.note, None);
+        app.select(CategoryId::Apps, Pane::List);
+        assert!(app.tools().is_empty());
+    }
+
+    #[test]
+    fn developer_lists_quick_wins_first() {
+        let (mut app, mut ui) = demo();
+        app.select(CategoryId::Developer, Pane::List);
+        for (w, h) in [(118, 34), (80, 24)] {
+            app.row = 0;
+            app.scroll = 0;
+            let screen = render(&mut app, &mut ui, w, h);
+            println!("{screen}");
+            let rows = detail(&screen, w);
+            let header = rows.iter().find(|l| l.contains("quick wins")).unwrap_or_else(|| panic!("{screen}"));
+            assert!(header.contains("quick wins · 17.8 GB in 5 project folders that rebuild") || w < 118, "{header}");
+            // Biggest first, where each one is, and why it is safe.
+            let first = screen.lines().find(|l| l.contains("› ")).unwrap_or_else(|| panic!("{screen}"));
+            assert!(first.contains("node_modules\\") && first.contains("7.6 GB"), "{first}");
+            assert!(w < 118 || first.contains("~\\Documents"), "{first}");
+            assert!(detail_words(&screen, w).contains("rebuilds with npm install"), "{w}x{h}:\n{screen}");
+        }
+
+        // Then the virtual disks, which cannot be removed, then the other items.
+        let screen = render(&mut app, &mut ui, 118, 40);
+        let words = detail_words(&screen, 118);
+        let at = |text: &str| words.find(text).unwrap_or_else(|| panic!("no {text}:\n{screen}"));
+        assert!(at("quick wins") < at("wsl and docker disks"));
+        assert!(at("wsl and docker disks") < at("Docker Desktop docker_dat"));
+        assert!(at("Docker Desktop") < at("system 24.6 GB"));
+        assert!(at("system 24.6 GB") < at("└ shrink: see README · it never shrinks on its own"));
+        assert!(at("shrink: see README") < at("7 items"), "{screen}");
+        // Moving down goes from the quick wins straight to the items, past the disks.
+        for _ in 0..5 {
+            press(&mut app, KeyCode::Down);
+        }
+        assert_eq!(name(&app.entries()[app.row].path), "Docker");
+        for (w, h) in [(118, 34), (80, 24)] {
+            let screen = render(&mut app, &mut ui, w, h);
+            let row = screen.lines().find(|l| l.contains("› ")).unwrap_or_else(|| panic!("{screen}"));
+            assert!(row.contains("Docker\\"), "{w}x{h}:\n{screen}");
+        }
+    }
+
+    #[test]
+    fn caches_go_by_their_names() {
+        let (mut app, mut ui) = demo();
+        app.select(CategoryId::Caches, Pane::List);
+        for (w, h) in [(118, 34), (80, 24)] {
+            app.row = 0;
+            let screen = render(&mut app, &mut ui, w, h);
+            let first = screen.lines().find(|l| l.contains("› ")).unwrap_or_else(|| panic!("{screen}"));
+            assert!(first.contains("CapCut cache\\"), "{first}");
+            assert!(!screen.contains("Cache\\  "), "a bare folder name:\n{screen}");
+            assert!(detail_words(&screen, w).contains("del delete"), "{w}x{h}:\n{screen}");
+        }
+        // The breadcrumb too.
+        press(&mut app, KeyCode::Enter);
+        assert!(render(&mut app, &mut ui, 118, 34).contains("Caches \\ CapCut cache"));
+    }
+
+    #[test]
+    fn marked_items_go_together() {
+        let (mut app, mut ui) = demo();
+        let bin_before = app.scan.size(CategoryId::Trash);
+        app.select(CategoryId::Documents, Pane::List);
+        let iso = highlight(&mut app, "Win11_24H2_English_x64.iso");
+        press(&mut app, KeyCode::Char('m'));
+        assert!(app.is_marked(&iso.path));
+        highlight(&mut app, "Archive.zip");
+        press(&mut app, KeyCode::Char('m'));
+        app.select(CategoryId::Caches, Pane::List);
+        press(&mut app, KeyCode::Char('m'));
+        assert_eq!(app.marked_total(), (3, 6_100_000_000 + 3_200_000_000 + 3_600_000_000));
+
+        for (w, h) in [(118, 34), (80, 24)] {
+            let screen = render(&mut app, &mut ui, w, h);
+            println!("{screen}");
+            assert!(footer(&screen, h).starts_with("  3 marked · 12.9 GB · x remove marked"), "{w}x{h}:\n{screen}");
+            let row = screen.lines().find(|l| l.contains("CapCut cache")).unwrap_or_else(|| panic!("{screen}"));
+            assert!(row.contains("› ■ CapCut cache\\"), "{row}");
+            // Narrow, the actions under it are cut before "m unmark"; ? lists the key.
+            assert!(w < 118 || detail_words(&screen, w).contains("m unmark"), "{w}x{h}:\n{screen}");
+        }
+
+        // One press asks, saying how many go where; the marker survives narrow windows.
+        press(&mut app, KeyCode::Char('x'));
+        assert_eq!(app.confirm, Some(Confirm::Marked));
+        let screen = render(&mut app, &mut ui, 118, 34);
+        assert!(
+            footer(&screen, 34).contains("x again to remove 3 · 12.9 GB · 2 to the recycle bin, 1 deleted for good (demo)"),
+            "{screen}"
+        );
+        let screen = render(&mut app, &mut ui, 80, 24);
+        let line = footer(&screen, 24);
+        assert!(line.contains("x again") && line.contains("1 for good") && line.contains("(demo)") && !line.contains('…'), "{line}");
+
+        // The second press removes them, one after another.
+        press(&mut app, KeyCode::Char('x'));
+        settle(&mut app, Duration::from_millis(100));
+        assert!(footer(&render(&mut app, &mut ui, 118, 34), 34).contains("removing "), "says how far it got");
+        let start = Instant::now();
+        while app.batch.is_some() && start.elapsed() < Duration::from_secs(5) {
+            settle(&mut app, Duration::from_millis(50));
+        }
+        assert!(app.marks.is_empty());
+        assert_eq!(
+            app.note.as_deref(),
+            Some("Demo, nothing changed. Would have removed 3 (12.9 GB): 2 to the recycle bin, 1 deleted for good.")
+        );
+        assert!(
+            app.scan
+                .items(CategoryId::Caches)
+                .iter()
+                .all(|i| name(&i.path) != "Cache" || !i.path.starts_with(r"C:\Users\you\AppData\Local\CapCut"))
+        );
+        assert!(app.scan.items(CategoryId::Documents).iter().all(|i| i.path != iso.path));
+        // The two moved are in the Recycle Bin, and the usage line says so.
+        assert_eq!(app.scan.size(CategoryId::Trash), bin_before + 6_100_000_000 + 3_200_000_000);
+        for (w, h) in [(118, 34), (80, 24)] {
+            let screen = render(&mut app, &mut ui, w, h);
+            let usage = screen.lines().nth(3).unwrap();
+            assert!(usage.contains("16.4 GB in the "), "{w}x{h}: {usage}");
+            assert!(!footer(&screen, h).contains("marked"), "{w}x{h}:\n{screen}");
+        }
+    }
+
+    #[test]
+    fn marking_refuses_what_cannot_go_and_what_is_marked_already() {
+        let (mut app, mut ui) = demo();
+        app.select(CategoryId::Documents, Pane::List);
+        let code = highlight(&mut app, "code");
+        press(&mut app, KeyCode::Char('m'));
+        press(&mut app, KeyCode::Enter);
+        settle(&mut app, Duration::from_millis(100));
+        press(&mut app, KeyCode::Char('m'));
+        assert_eq!(app.marks.len(), 1);
+        assert!(app.note.as_deref().is_some_and(|n| n.ends_with("is inside code, which is marked already.")), "{:?}", app.note);
+        // Marking a folder takes the marks inside it along.
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Char('m'));
+        assert!(app.marks.is_empty(), "m again unmarks");
+        press(&mut app, KeyCode::Enter);
+        settle(&mut app, Duration::from_millis(100));
+        press(&mut app, KeyCode::Char('m'));
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Char('m'));
+        assert!(app.marks.len() == 1 && app.marks[0].item.path == code.path, "{:?}", app.marks);
+
+        // Installed programs are not marked: they are uninstalled.
+        app.select(CategoryId::Apps, Pane::List);
+        highlight(&mut app, "Steam");
+        press(&mut app, KeyCode::Char('m'));
+        assert_eq!(app.marks.len(), 1);
+        assert!(app.note.as_deref().is_some_and(|n| n.starts_with("Installed program")), "{:?}", app.note);
+        let screen = render(&mut app, &mut ui, 118, 34);
+        assert!(!footer(&screen, 34).contains("m mark") && !detail_words(&screen, 118).contains("m mark"), "{screen}");
+
+        // Marks belong to one scan of one drive.
+        app.set_drive(1);
+        assert!(app.marks.is_empty());
+        app.set_drive(0);
+        app.select(CategoryId::Documents, Pane::List);
+        highlight(&mut app, "code");
+        press(&mut app, KeyCode::Char('m'));
+        assert_eq!(app.marks.len(), 1);
+        app.rescan();
+        assert!(app.marks.is_empty());
+    }
+
+    #[test]
+    fn installed_programs_open_their_uninstaller_after_a_second_press() {
+        let (mut app, mut ui) = demo();
+        app.select(CategoryId::Apps, Pane::List);
+        highlight(&mut app, "Steam");
+        for (w, h) in [(118, 34), (80, 24)] {
+            let screen = render(&mut app, &mut ui, w, h);
+            assert!(detail_words(&screen, w).contains("u uninstall"), "{w}x{h}:\n{screen}");
+            assert!(footer(&screen, h).contains("u uninstall") || w < 118, "{w}x{h}:\n{screen}");
+        }
+        press(&mut app, KeyCode::Char('u'));
+        assert_eq!(app.confirm, Some(Confirm::Uninstall(app.entries()[app.row].path.clone())));
+        for (w, h) in [(118, 34), (80, 24)] {
+            let screen = render(&mut app, &mut ui, w, h);
+            assert!(screen.contains("u again to open Settings › Apps (demo)"), "{w}x{h}:\n{screen}");
+        }
+        press(&mut app, KeyCode::Char('u'));
+        assert_eq!(app.note.as_deref(), Some("Demo: would open Settings › Apps."));
+        assert!(app.confirm.is_none());
+
+        // Your own files have no uninstaller.
+        app.select(CategoryId::Documents, Pane::List);
+        assert!(!render(&mut app, &mut ui, 118, 34).contains("u uninstall"));
+        press(&mut app, KeyCode::Char('u'));
+        assert!(app.confirm.is_none());
+    }
+
+    #[test]
+    fn unreadable_folders_offer_to_start_as_administrator() {
+        let (mut app, mut ui) = demo();
+        app.elevated = false;
+        app.scan.blocked = vec![PathBuf::from(r"C:\Users\guest"), PathBuf::from(r"C:\Windows\CSC")];
+        for (w, h) in [(118, 34), (80, 24)] {
+            let screen = render(&mut app, &mut ui, w, h);
+            let top = screen.lines().nth(1).unwrap();
+            assert!(top.contains("a to run as administrator"), "{w}x{h}: {top}");
+            assert!(footer(&screen, h).contains("a admin") || w < 118, "{w}x{h}:\n{screen}");
+        }
+        press(&mut app, KeyCode::Char('a'));
+        let top = render(&mut app, &mut ui, 118, 34).lines().nth(1).unwrap().to_string();
+        assert!(top.contains("a again to start as administrator (demo)"), "{top}");
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(app.note.as_deref(), Some("Demo: would start again as administrator."));
+        assert!(!app.quit);
+
+        // Already administrator: nothing to offer.
+        app.elevated = true;
+        let top = render(&mut app, &mut ui, 118, 34).lines().nth(1).unwrap().to_string();
+        assert!(top.contains("2 folders unreadable · run as administrator to include them"), "{top}");
+        press(&mut app, KeyCode::Char('a'));
+        assert!(app.confirm.is_none());
+    }
+
+    #[test]
+    fn help_shows_the_new_keys() {
+        let keys: Vec<&str> = KEYS.iter().flat_map(|(_, keys)| keys.iter().map(|(key, _)| *key)).collect();
+        for key in ["m", "x", "u", "a"] {
+            assert!(keys.contains(&key), "{key}");
+        }
     }
 
     #[test]

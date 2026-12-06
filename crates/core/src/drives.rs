@@ -142,9 +142,89 @@ pub fn disk_space(drive: &Drive) -> Space {
     }
 }
 
+/// Free space this account can use on a drive right now, in bytes.
+pub fn free_now(drive: &Drive) -> u64 {
+    disk_space(drive).available
+}
+
+/// How free space on a drive moved across a removal or a clearing: what the
+/// drive itself reports, not what spacehound meant to free. Moving something
+/// to the Recycle Bin frees nothing until the bin is emptied, and other apps
+/// write to the drive meanwhile; this tells the person what really happened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct FreeChange {
+    /// Free bytes before, as read right before acting.
+    pub before: u64,
+    /// Free bytes after, read again.
+    pub after: u64,
+}
+
+/// Changes smaller than this are other apps writing, not the removal.
+const NOISE: u64 = 1_000_000;
+
+impl FreeChange {
+    /// Reads the drive's free space again and compares it with `before`,
+    /// which [`free_now`] read right before the removal or clearing.
+    pub fn since(drive: &Drive, before: u64) -> FreeChange {
+        FreeChange { before, after: free_now(drive) }
+    }
+
+    /// Bytes gained; negative when free space went down.
+    pub fn gained(&self) -> i64 {
+        i128::from(self.after).saturating_sub(i128::from(self.before)).clamp(i64::MIN.into(), i64::MAX.into()) as i64
+    }
+
+    /// One line for the person: "6.5 GB more free space · 21.3 GB free now".
+    /// `in_bin` says the item went to the Recycle Bin, which explains why
+    /// nothing changed.
+    pub fn words(&self, in_bin: bool) -> String {
+        let now = crate::format::gb(self.after);
+        let gained = self.gained();
+        if gained.unsigned_abs() < NOISE {
+            return if in_bin {
+                format!("Free space did not change · it is in the Recycle Bin until you empty it · {now} free.")
+            } else {
+                format!("Free space did not change · {now} free.")
+            };
+        }
+        if gained > 0 {
+            format!("{} more free space · {now} free now.", crate::format::size(gained.unsigned_abs()))
+        } else {
+            format!(
+                "{} less free space · other apps wrote to the drive meanwhile · {now} free now.",
+                crate::format::size(gained.unsigned_abs())
+            )
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tells_how_free_space_moved() {
+        const GB: u64 = 1_000_000_000;
+        let change = |before: u64, after: u64| FreeChange { before, after };
+        assert_eq!(change(10 * GB, 16_500_000_000).gained(), 6_500_000_000);
+        assert_eq!(change(10 * GB, 16_500_000_000).words(false), "6.5 GB more free space · 16.5 GB free now.");
+        assert_eq!(change(10 * GB, 10 * GB + 4_096).words(false), "Free space did not change · 10.0 GB free.");
+        assert_eq!(
+            change(10 * GB, 10 * GB).words(true),
+            "Free space did not change · it is in the Recycle Bin until you empty it · 10.0 GB free."
+        );
+        assert_eq!(
+            change(10 * GB, 9 * GB).words(false),
+            "1.0 GB less free space · other apps wrote to the drive meanwhile · 9.0 GB free now."
+        );
+        assert_eq!(change(0, u64::MAX).gained(), i64::MAX);
+        // Read from a real drive: nothing removed, so next to nothing moved.
+        if let Some(drive) = list_drives().into_iter().next() {
+            let before = free_now(&drive);
+            assert!(before > 0);
+            assert!(FreeChange::since(&drive, before).gained().unsigned_abs() < 10 * GB);
+        }
+    }
 
     #[test]
     fn picks_by_number_letter_and_label() {

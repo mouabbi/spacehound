@@ -13,9 +13,59 @@ number and date. [docs/RELEASING.md](docs/RELEASING.md) explains the steps.
 
 ### Added
 
+- **Caches inside apps**: Caches now lists the cache folders inside app folders
+  (CapCut, Discord, Teams, Slack, VS Code and other Electron and Chromium apps),
+  each named after its app (*CapCut cache*). Clearing one empties it and keeps
+  the folder. Folders that hold your data (Local Storage, IndexedDB, cookies),
+  source code, links, installed programs and installer caches are never counted
+  as caches.
+- **Named caches**: the fixed caches go by their names too (*npm cache*,
+  *Chrome cache*), in both apps and in `--plain`. New caches: Yarn Berry,
+  `pnpm-cache` and NuGet's `v3-cache`.
+- **System data explained**: selecting System data lists what it is made of
+  (page file, hibernation file, swap file, previous Windows, upgrade leftovers,
+  Windows Update cache, restore points, component store, other accounts, other
+  system files, not measured), each with its size, what it is and the official
+  way to shrink it. The parts add up to the total. It removes nothing.
+- **Developer quick wins**: Developer lists the project folders that rebuild
+  (`node_modules`, Rust's `target`, Python environments, build caches and build
+  output) first, biggest first, then the WSL and Docker disks with the steps to
+  shrink them. spacehound never shrinks a disk itself.
+- **Remove several at once**: in the terminal, `m` marks items and `x` removes
+  everything marked after a second press. In the desktop app, tick items into
+  the basket and press **Review and remove**: one dialog lists each item and
+  where it goes, and a result says how much space the drive got back.
+- **Uninstall**: installed apps outside Program Files (CapCut, Discord and the
+  like) can be uninstalled from spacehound: `u` twice in the terminal, the
+  **Uninstall** button in the desktop app. It opens the app's own uninstaller,
+  or *Settings › Apps* when the app has none, and asks first.
+- **A way out of every dead end**: when folders could not be read, `a` in the
+  terminal or **Restart as administrator** in the desktop app starts spacehound
+  again as administrator. System data parts open Storage Sense or Disk Cleanup
+  (`s` and `n` in the terminal), and items Windows uninstalls open
+  *Settings › Apps*.
+- **Recycle Bin reminder**: after something goes to the Recycle Bin, both apps
+  say how much is in it and that the space comes back only once it is emptied,
+  with a way to empty it. The header and usage line show what is in the bin.
+- **Space freed**: after deleting for good, both apps say how much free space
+  the drive actually gained, as the drive reports it.
+- Clearer reasons in Caches for logs (*apps write new ones as they run*) and
+  crash reports (*only useful to the app's makers*). pnpm's store is labelled
+  `system`, with `pnpm store prune` as the way to shrink it.
+
 ### Changed
 
+- An app folder that holds caches is listed once in Apps, without its caches,
+  so nothing is counted twice. Its date still counts what changed inside its
+  caches.
+- A cache opened from another list, such as CapCut's cache opened from Apps, is
+  deleted for good as a cache instead of going to the Recycle Bin.
+- A leftover app folder that holds only caches can go to the Recycle Bin whole,
+  caches included; the confirmation shows the full size.
+
 ### Fixed
+
+- Desktop: the `installed app` tag was drawn as tall as the window.
 
 ### Removed
 

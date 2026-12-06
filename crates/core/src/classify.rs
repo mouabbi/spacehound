@@ -156,7 +156,7 @@ pub fn short_age(ms: i64) -> String {
     }
 }
 
-const BUILD_CACHES: &[&str] = &[
+pub(crate) const BUILD_CACHES: &[&str] = &[
     ".next",
     ".nuxt",
     ".turbo",
@@ -255,6 +255,12 @@ pub fn classify_with(item: &Item, category: CategoryId, usage: Option<&Usage>, n
         CategoryId::Caches if p.contains("\\temp\\") || p.ends_with("\\temp") => {
             return label(Verdict::Junk, "temporary file · safe to delete when no app is using it");
         }
+        CategoryId::Caches if lower == "logs" || lower == "log" => {
+            return label(Verdict::Junk, "logs · apps write new ones as they run");
+        }
+        CategoryId::Caches if lower == "crashdumps" || lower == "reports" || ext == "dmp" => {
+            return label(Verdict::Junk, "crash reports · only useful to the app's makers");
+        }
         CategoryId::Caches => return label(Verdict::Junk, "cache · apps rebuild it when they need it"),
         _ => {}
     }
@@ -286,6 +292,11 @@ pub fn classify_with(item: &Item, category: CategoryId, usage: Option<&Usage>, n
     }
     if p.contains("\\.cargo\\registry\\") || p.ends_with("\\.cargo\\registry") {
         return label(Verdict::Junk, "cargo's download cache · fetched again when needed");
+    }
+    // Projects hard-link their packages from it: deleting it frees little
+    // while they still use it, and pnpm knows which ones no project uses.
+    if p.ends_with("\\pnpm\\store") || p.contains("\\pnpm\\store\\") || lower == ".pnpm-store" || p.contains("\\.pnpm-store\\") {
+        return label(Verdict::System, "pnpm's package store · pnpm store prune removes what no project uses");
     }
     if p.contains("\\.nuget\\packages") {
         return label(Verdict::Junk, "nuget package cache · restored on the next build");
@@ -386,6 +397,27 @@ mod tests {
         assert_eq!(verdict("C:\\Program Files\\App", true, Apps), Verdict::System);
         assert_eq!(verdict("C:\\Users\\mo\\AppData\\Local\\Docker\\wsl\\disk\\docker_data.vhdx", false, Developer), Verdict::System);
         assert_eq!(verdict("C:\\pagefile.sys", false, System), Verdict::System);
+    }
+
+    #[test]
+    fn says_what_a_cache_holds() {
+        use CategoryId::*;
+        let reason = |path: &str, dir: bool| classify(&item(path, dir), Caches, None, now_ms()).reason;
+        assert_eq!(reason(r"C:\Users\mo\AppData\Roaming\Code\logs", true), "logs · apps write new ones as they run");
+        assert_eq!(
+            reason(r"C:\Users\mo\AppData\Roaming\discord\Crashpad\reports", true),
+            "crash reports · only useful to the app's makers"
+        );
+        assert_eq!(
+            reason(r"C:\Users\mo\AppData\Local\CrashDumps\Discord.exe.1.dmp", false),
+            "crash reports · only useful to the app's makers"
+        );
+        assert_eq!(reason(r"C:\Users\mo\AppData\Local\CapCut\User Data\Cache", true), "cache · apps rebuild it when they need it");
+        // pnpm's store is shared by projects: pnpm itself says what may go.
+        let store = classify(&item(r"C:\Users\mo\AppData\Local\pnpm\store", true), Developer, None, now_ms());
+        assert_eq!(store.verdict, Verdict::System);
+        assert!(store.reason.contains("pnpm store prune"));
+        assert_eq!(verdict(r"C:\Users\mo\.pnpm-store", true, Developer), Verdict::System);
     }
 
     #[test]

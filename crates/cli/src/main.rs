@@ -4,6 +4,7 @@
 mod app;
 mod console;
 mod input;
+mod launch;
 mod meter;
 mod plain;
 mod ui;
@@ -21,7 +22,7 @@ const HELP: &str = "spacehound: see what is filling your disk, find the culprit,
 
 Usage: spacehound [options]
 
-  (no options)   Open the interactive view.
+  (no options)   Open the interactive view; ? there lists every key.
   --dry-run      Interactive view, but clearing only pretends: nothing is deleted.
   --demo         Interactive view on a made-up PC. Reads and deletes nothing.
   --plain        Print a text summary and exit. Deletes nothing.

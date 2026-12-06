@@ -5,7 +5,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, Mo
 
 use spacehound_core::categories::CategoryId;
 
-use crate::app::{App, Pane};
+use crate::app::{App, Pane, Tool};
 use crate::ui::{Hit, Ui};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +23,12 @@ pub enum Cmd {
     Filter,
     Reveal,
     Remove,
+    Mark,
+    RemoveMarked,
+    Uninstall,
+    /// Opens Storage Sense or Disk Cleanup for the highlighted part of System data.
+    Tool(Tool),
+    Admin,
     Clear,
     Press(CategoryId),
     NextDrive,
@@ -47,6 +53,8 @@ pub fn run(app: &mut App, cmd: Cmd) {
             }
         }
         Cmd::Press(id) => app.press(id),
+        Cmd::RemoveMarked => app.remove_marked(),
+        Cmd::Admin => app.run_as_admin(),
         _ if app.pane == Pane::Sidebar => sidebar(app, cmd),
         _ => list(app, cmd),
     }
@@ -84,6 +92,9 @@ fn list(app: &mut App, cmd: Cmd) {
         Cmd::Culprit => app.go_to_culprit(),
         Cmd::Reveal => app.reveal(),
         Cmd::Remove => app.remove_item(),
+        Cmd::Mark => app.toggle_mark(),
+        Cmd::Uninstall => app.uninstall(),
+        Cmd::Tool(tool) => app.open_tool(tool),
         Cmd::Clear if app.stack.is_empty() && app.can_clear(app.selected) => app.press(app.selected),
         _ => {}
     }
@@ -124,6 +135,12 @@ pub fn key(app: &mut App, event: KeyEvent) {
         KeyCode::Char('o') | KeyCode::Char(' ') => Cmd::Reveal,
         KeyCode::Backspace | KeyCode::Delete | KeyCode::Char('d') => Cmd::Remove,
         KeyCode::Char('c') => Cmd::Clear,
+        KeyCode::Char('m') => Cmd::Mark,
+        KeyCode::Char('x') => Cmd::RemoveMarked,
+        KeyCode::Char('u') => Cmd::Uninstall,
+        KeyCode::Char('s') => Cmd::Tool(Tool::StorageSense),
+        KeyCode::Char('n') => Cmd::Tool(Tool::DiskCleanup),
+        KeyCode::Char('a') => Cmd::Admin,
         KeyCode::Char('?') => Cmd::Help,
         _ => return,
     };

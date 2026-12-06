@@ -172,6 +172,9 @@ pub fn to_text(scan: &ScanSnapshot, layout: &Layout, drive_count: usize) -> Stri
         for item in scan.items(c.id).iter().take(5) {
             let shown = if c.id == spacehound_core::CategoryId::Trash {
                 recycle::display_name(&item.path)
+            } else if let Some(name) = layout.root_name(&item.path) {
+                // "CapCut cache", then where it is: its folder alone is called Cache.
+                format!("{name}  {}", tilde(&item.path, &layout.home))
             } else {
                 tilde(&item.path, &layout.home)
             };
@@ -242,6 +245,16 @@ mod tests {
 
         let text = to_text(&scan, &layout, 1);
         assert!(text.contains('\u{FFFD}'), "{text}");
+    }
+
+    #[test]
+    fn caches_go_by_their_names() {
+        let drive = demo::demo_drives().remove(0);
+        let layout = demo::demo_layout(&drive);
+        let scan = demo::start_demo_scan(&layout).wait();
+        let text = to_text(&scan, &layout, 1);
+        assert!(text.contains(r"CapCut cache  ~\AppData\Local\CapCut\User Data\Cache"), "{text}");
+        assert!(text.contains(r"  ~\AppData\Local\Temp\WinGet"), "{text}");
     }
 
     #[test]
