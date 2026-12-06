@@ -6,7 +6,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::browse::cannot_remove;
 use crate::classify::BUILD_CACHES;
@@ -14,8 +14,9 @@ use crate::layout::{Env, Layout};
 use crate::paths::name;
 use crate::scan::ScanSnapshot;
 use crate::sys::{Hive, RegKey, file_bytes};
+use crate::t;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DevKind {
     /// A JavaScript project's packages.
@@ -34,17 +35,17 @@ impl DevKind {
     /// What it is and how it comes back, in the words of the labels.
     pub fn reason(self) -> &'static str {
         match self {
-            DevKind::NodeModules => "rebuilds with npm install",
-            DevKind::RustTarget => "build output · rebuilds with cargo build",
-            DevKind::PythonEnv => "python environment · recreate with pip install",
-            DevKind::BuildCache => "build cache · rebuilds itself",
-            DevKind::BuildOutput => "build output · rebuilds from source",
+            DevKind::NodeModules => t!("reason.node_modules"),
+            DevKind::RustTarget => t!("reason.rust_target"),
+            DevKind::PythonEnv => t!("reason.python_env"),
+            DevKind::BuildCache => t!("reason.build_cache"),
+            DevKind::BuildOutput => t!("reason.build_output"),
         }
     }
 }
 
 /// One project folder that rebuilds.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DevFolder {
     pub path: PathBuf,
     pub size: u64,
@@ -133,24 +134,16 @@ pub struct VirtualDisk {
 
 /// The steps to shrink a disk: free space inside first, then compact the file.
 pub fn shrink_steps(kind: DiskKind, name: &str, path: &Path) -> Vec<String> {
-    let compact = format!(
-        "Compact the file in an administrator terminal: diskpart, then select vdisk file=\"{}\", attach vdisk readonly, compact vdisk, detach vdisk.",
-        path.display()
-    );
+    let compact = t!("disk.compact", file = path.display());
     match kind {
         DiskKind::Wsl => vec![
-            format!("Delete what you no longer need inside {name}: deleting there does not shrink the disk by itself."),
-            "Run wsl --shutdown so the disk is not in use.".into(),
-            format!("On WSL 2.0 or later, wsl --manage {name} --set-sparse true gives space back on its own from then on."),
+            t!("disk.wsl.inside", name = name),
+            t!("disk.wsl.shutdown").into(),
+            t!("disk.wsl.sparse", name = name),
             compact,
-            format!("To remove {name} and its disk for good: wsl --unregister {name}."),
+            t!("disk.wsl.unregister", name = name),
         ],
-        DiskKind::Docker => vec![
-            "Run docker system prune to remove stopped containers, unused networks, dangling images and build cache; add -a for every unused image.".into(),
-            "Quit Docker Desktop, then run wsl --shutdown so the disk is not in use.".into(),
-            compact,
-            "Docker Desktop › Troubleshoot › Clean / Purge data empties it completely.".into(),
-        ],
+        DiskKind::Docker => vec![t!("disk.docker.prune").into(), t!("disk.docker.quit").into(), compact, t!("disk.docker.purge").into()],
     }
 }
 

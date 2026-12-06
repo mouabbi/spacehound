@@ -11,22 +11,37 @@ use serde::Serialize;
 
 use crate::paths::{at_or_inside, inside, key};
 use crate::sys::{Hive, RegKey, is_link};
+use crate::t;
 
 /// Why an installed app's folder is left alone, for the "Can't remove" line.
-pub const INSTALLED_REFUSAL: &str = "Installed app · uninstall it in Settings › Apps or with its own uninstaller.";
+pub fn installed_refusal() -> &'static str {
+    t!("refuse.installed_app")
+}
 /// The label's reason for an installed app's folder.
-pub const INSTALLED_REASON: &str = "installed app · uninstall it in settings › apps or with its own uninstaller";
+pub fn installed_reason() -> &'static str {
+    t!("reason.installed_app")
+}
 /// What the tag beside an installed app's folder says, in both apps.
-pub const INSTALLED_TAG: &str = "installed app";
+pub fn installed_tag() -> &'static str {
+    t!("tag.installed")
+}
 /// Why a folder holding one installed app, but not the app's own, is left alone.
-pub const HOLDS_APP_REFUSAL: &str = "It holds an installed app · uninstall it in Settings › Apps first.";
+pub fn holds_app_refusal() -> &'static str {
+    t!("refuse.holds_app")
+}
 /// Why a folder holding several installed apps is left alone: there is no
 /// one app to uninstall (AppData\Local\Programs, D:\Tools).
-pub const HOLDS_APPS_REFUSAL: &str = "It holds installed apps · uninstall them in Settings › Apps first.";
+pub fn holds_apps_refusal() -> &'static str {
+    t!("refuse.holds_apps")
+}
 /// Why a Package Cache folder, and what is inside it, is left alone.
-pub const INSTALLER_CACHE_REFUSAL: &str = "Installer cache · programs need it to repair or uninstall themselves.";
+pub fn installer_cache_refusal() -> &'static str {
+    t!("refuse.installer_cache")
+}
 /// The label's reason for a Package Cache folder and what is inside it.
-pub const INSTALLER_CACHE_REASON: &str = "installer cache · programs need it to repair or uninstall themselves";
+pub fn installer_cache_reason() -> &'static str {
+    t!("reason.installer_cache")
+}
 
 /// True for a Package Cache folder (ProgramData\Package Cache, AppData\Local\
 /// Package Cache) and anything inside it. Visual C++, .NET and Python

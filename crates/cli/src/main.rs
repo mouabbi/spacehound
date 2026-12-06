@@ -18,29 +18,56 @@ use ratatui::crossterm::terminal::SetTitle;
 
 use app::{App, Options};
 
-const HELP: &str = "spacehound: see what is filling your disk, find the culprit, and clear what is safe to clear.
+use spacehound_core::i18n::{self, Lang};
+use spacehound_core::t;
 
-Usage: spacehound [options]
+/// The help, in the language chosen: each option and what it does, the
+/// words lined up in one column.
+fn help() -> String {
+    let options = [
+        (t!("help.no_options"), t!("help.interactive")),
+        ("--dry-run", t!("help.dry_run")),
+        ("--demo", t!("help.demo")),
+        ("--light", t!("help.light")),
+        ("--plain", t!("help.plain")),
+        ("--json", t!("help.json")),
+        ("--drives", t!("help.drives")),
+        ("--drive <d>", t!("help.drive")),
+        ("--lang <en|fr>", t!("help.lang")),
+        ("-h, --help", t!("help.help")),
+        ("-V, --version", t!("help.version")),
+    ];
+    let width = options.iter().map(|(flag, _)| flag.chars().count()).max().unwrap_or(0);
+    let mut text = format!("{}\n\n{}\n\n", t!("help.about"), t!("help.usage"));
+    for (flag, words) in options {
+        let mut lines = words.lines();
+        text += &format!("  {flag:<width$}  {}\n", lines.next().unwrap_or(""));
+        for more in lines {
+            text += &format!("  {:width$}  {more}\n", "");
+        }
+    }
+    text
+}
 
-  (no options)   Open the interactive view; ? there lists every key.
-  --dry-run      Interactive view, but clearing only pretends: nothing is deleted.
-  --demo         Interactive view on a made-up PC. Reads and deletes nothing.
-  --plain        Print a text summary and exit. Deletes nothing.
-  --json         Print the summary as JSON and exit. Deletes nothing.
-  --drives       List the drives and exit.
-  --drive <d>    Start on drive <d>: its number from --drives, its letter
-                 (D or D:), its label, or any path on it.
-  -h, --help     Show this help.
-  -V, --version  Show the version.
-";
+/// The value given with an option, as `--name x` or `--name=x`.
+fn value_of(args: &[String], name: &str) -> Option<String> {
+    let joined = format!("{name}=");
+    args.iter()
+        .enumerate()
+        .find_map(|(i, a)| if a == name { args.get(i + 1).cloned() } else { a.strip_prefix(&joined).map(str::to_string) })
+}
+
+/// The language to speak: --lang when given, else the one Windows uses.
+fn language(args: &[String]) -> Result<Lang, String> {
+    match value_of(args, "--lang") {
+        Some(id) => Lang::parse(&id).ok_or_else(|| t!("cli.unknown_lang", lang = id)),
+        None => Ok(Lang::system()),
+    }
+}
 
 /// The value given with --drive, as `--drive x` or `--drive=x`.
 fn drive_arg(args: &[String]) -> Option<String> {
-    args.iter().enumerate().find_map(
-        |(i, a)| {
-            if a == "--drive" { args.get(i + 1).cloned() } else { a.strip_prefix("--drive=").map(str::to_string) }
-        },
-    )
+    value_of(args, "--drive")
 }
 
 fn main() {
@@ -58,25 +85,32 @@ fn main() {
 /// else the exit code after printing something.
 fn run(args: &[String]) -> Option<i32> {
     let has = |flag: &str| args.iter().any(|a| a == flag);
+    match language(args) {
+        Ok(lang) => i18n::set(lang),
+        Err(error) => {
+            eprintln!("spacehound: {error}");
+            return Some(2);
+        }
+    }
 
     if has("-h") || has("--help") {
-        print!("{HELP}");
+        print!("{}", help());
         return Some(0);
     }
     if has("-V") || has("--version") {
         println!("spacehound {}", env!("CARGO_PKG_VERSION"));
         return Some(0);
     }
-    let known = ["--dry-run", "--demo", "--plain", "--json", "--drives", "--drive"];
+    let known = ["--dry-run", "--demo", "--light", "--plain", "--json", "--drives", "--drive", "--lang"];
     let mut skip_next = false;
     for arg in args {
         if std::mem::take(&mut skip_next) {
             continue;
         }
-        if arg == "--drive" {
+        if arg == "--drive" || arg == "--lang" {
             skip_next = true;
-        } else if !known.contains(&arg.as_str()) && !arg.starts_with("--drive=") {
-            eprintln!("spacehound: unknown option {arg}\n\n{HELP}");
+        } else if !known.contains(&arg.as_str()) && !arg.starts_with("--drive=") && !arg.starts_with("--lang=") {
+            eprintln!("spacehound: {}\n\n{}", t!("cli.unknown_option", arg = arg), help());
             return Some(2);
         }
     }
@@ -92,17 +126,18 @@ fn run(args: &[String]) -> Option<i32> {
     }
 
     if !stdout().is_terminal() {
-        eprintln!("spacehound: the interactive view needs a terminal; use --plain or --json for scripts");
+        eprintln!("spacehound: {}", t!("cli.needs_terminal"));
         return Some(1);
     }
-    if let Err(error) = interactive(opts) {
+    let light = has("--light") || console::light_background();
+    if let Err(error) = interactive(opts, light) {
         eprintln!("spacehound: {error}");
         return Some(1);
     }
     None
 }
 
-fn interactive(opts: Options) -> std::io::Result<()> {
+fn interactive(opts: Options, light: bool) -> std::io::Result<()> {
     console::pick_glyphs();
     // A crash prints its message once the terminal is restored; keep it readable.
     let report = std::panic::take_hook();
@@ -121,7 +156,7 @@ fn interactive(opts: Options) -> std::io::Result<()> {
     };
     let _ = execute!(stdout(), EnableMouseCapture, SetTitle("spacehound"));
     let mut app = App::new(opts);
-    let mut ui = ui::Ui::default();
+    let mut ui = ui::Ui { light, ..ui::Ui::default() };
 
     let result = (|| -> std::io::Result<()> {
         loop {
@@ -151,4 +186,40 @@ fn interactive(opts: Options) -> std::io::Result<()> {
     let _ = execute!(stdout(), DisableMouseCapture);
     ratatui::restore();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn picks_the_language_from_the_command_line() {
+        assert_eq!(language(&args(&["--lang", "fr"])), Ok(Lang::Fr));
+        assert_eq!(language(&args(&["--demo", "--lang=en"])), Ok(Lang::En));
+        assert_eq!(language(&args(&["--lang", "FR-ca"])), Ok(Lang::Fr));
+        assert!(language(&args(&["--lang", "de"])).is_err());
+        assert_eq!(language(&args(&["--demo"])), Ok(Lang::system()));
+        assert_eq!(drive_arg(&args(&["--lang", "fr", "--drive", "D"])).as_deref(), Some("D"));
+    }
+
+    #[test]
+    fn the_help_lines_up_in_both_languages() {
+        for lang in Lang::ALL {
+            let text = i18n::scoped(lang, help);
+            // Every description starts in the same column, continuation lines too.
+            // "--lang <en|fr>" is the longest option: descriptions start two spaces after it.
+            let column = 2 + "--lang <en|fr>".len() + 2;
+            let rows: Vec<Vec<char>> = text.lines().filter(|l| l.starts_with("  ")).map(|l| l.chars().collect()).collect();
+            assert!(rows.len() > 11, "{text}");
+            for row in rows {
+                assert!(row[column - 2..column] == [' ', ' '] && row[column] != ' ', "{lang:?}: {}", row.iter().collect::<String>());
+            }
+            assert!(text.contains("--lang <en|fr>") && text.lines().all(|l| l.chars().count() <= 100), "{text}");
+        }
+        assert!(i18n::scoped(Lang::Fr, help).contains("Affiche cette aide."));
+    }
 }

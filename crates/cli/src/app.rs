@@ -9,18 +9,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use spacehound_core::apps::{self, INSTALLED_TAG, InstalledApps};
+use spacehound_core::apps::{self, InstalledApps, installed_tag};
 use spacehound_core::browse::{self, Culprit, ListHandle};
 use spacehound_core::categories::{CLEARABLE, CategoryId};
-use spacehound_core::classify::{Label, Usage, UsageKind, Verdict, classify_with, now_ms};
+use spacehound_core::classify::{Label, Usage, UsageKind, Verdict, classify_with, now_ms, program_reason};
 use spacehound_core::developer::{self, DevFolder, VirtualDisk};
 use spacehound_core::drives::{self, Drive, FreeChange, Space};
 use spacehound_core::format::{gb, size, tilde};
 use spacehound_core::layout::{self, Env, Layout};
 use spacehound_core::paths::{at_or_inside, inside, key, name};
+use spacehound_core::saved::{self, SavedScan};
 use spacehound_core::scan::{self, Item, Phase, ScanHandle, ScanSnapshot};
 use spacehound_core::system_data::{self, PartKind, SystemFacts, SystemPart};
-use spacehound_core::{clean, demo, recycle};
+use spacehound_core::{clean, demo, recycle, t, tn};
 
 use crate::launch;
 
@@ -97,9 +98,9 @@ impl Uninstall {
     /// right away" (its uninstaller asks nothing more), "open Settings › Apps".
     pub fn words(&self) -> String {
         match self {
-            Uninstall::Own { name, command } if apps::removes_at_once(command) => format!("uninstall {name} right away"),
-            Uninstall::Own { name, .. } => format!("uninstall {name}"),
-            Uninstall::Settings { .. } => "open Settings › Apps".into(),
+            Uninstall::Own { name, command } if apps::removes_at_once(command) => t!("uninstall.right_away", name = name),
+            Uninstall::Own { name, .. } => t!("uninstall.own", name = name),
+            Uninstall::Settings { .. } => t!("uninstall.open_settings").into(),
         }
     }
 }
@@ -115,16 +116,16 @@ pub enum Tool {
 impl Tool {
     pub fn name(self) -> &'static str {
         match self {
-            Tool::StorageSense => "Storage Sense",
-            Tool::DiskCleanup => "Disk Cleanup",
+            Tool::StorageSense => t!("tool.storage_sense"),
+            Tool::DiskCleanup => t!("tool.disk_cleanup"),
         }
     }
 
     /// The key that opens it, and what the key says: "s open storage sense".
     pub fn key(self) -> (&'static str, &'static str) {
         match self {
-            Tool::StorageSense => ("s", "open storage sense"),
-            Tool::DiskCleanup => ("n", "open disk cleanup"),
+            Tool::StorageSense => ("s", t!("key.storage_sense")),
+            Tool::DiskCleanup => ("n", t!("key.disk_cleanup")),
         }
     }
 
@@ -132,6 +133,96 @@ impl Tool {
     pub fn for_part(part: &SystemPart) -> Vec<Tool> {
         let shrink = part.shrink.unwrap_or_default();
         [Tool::StorageSense, Tool::DiskCleanup].into_iter().filter(|t| shrink.contains(t.name())).collect()
+    }
+}
+
+/// The order of the list: s goes from one to the next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Sort {
+    /// Biggest first, the order the scan and the folder listings give.
+    #[default]
+    Size,
+    /// Untouched longest first, so what is probably unused comes up; items
+    /// without a telling date go last, biggest first.
+    LastUsed,
+    /// A to Z by the name shown.
+    Name,
+}
+
+impl Sort {
+    pub fn next(self) -> Sort {
+        match self {
+            Sort::Size => Sort::LastUsed,
+            Sort::LastUsed => Sort::Name,
+            Sort::Name => Sort::Size,
+        }
+    }
+
+    /// What the list header says: "by size".
+    pub fn words(self) -> &'static str {
+        match self {
+            Sort::Size => t!("sort.size"),
+            Sort::LastUsed => t!("sort.last_used"),
+            Sort::Name => t!("sort.name"),
+        }
+    }
+}
+
+/// Which items the list shows, by what they are: t goes from one to the next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ItemType {
+    #[default]
+    All,
+    Videos,
+    Archives,
+    Installers,
+    DiskImages,
+    Folders,
+}
+
+const VIDEOS: &[&str] = &["mp4", "mkv", "mov", "avi", "wmv", "webm", "m4v", "flv", "mpg", "mpeg", "3gp", "mts", "m2ts", "vob"];
+const ARCHIVES: &[&str] = &["zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "zst", "cab"];
+const INSTALLERS: &[&str] = &["msi", "msix", "msixbundle", "appx", "appxbundle", "msu"];
+const DISK_IMAGES: &[&str] = &["iso", "img", "vhd", "vhdx", "vmdk", "qcow2", "vdi", "wim", "esd", "dmg"];
+
+impl ItemType {
+    pub fn next(self) -> ItemType {
+        match self {
+            ItemType::All => ItemType::Videos,
+            ItemType::Videos => ItemType::Archives,
+            ItemType::Archives => ItemType::Installers,
+            ItemType::Installers => ItemType::DiskImages,
+            ItemType::DiskImages => ItemType::Folders,
+            ItemType::Folders => ItemType::All,
+        }
+    }
+
+    /// What the list header says: "videos".
+    pub fn words(self) -> &'static str {
+        match self {
+            ItemType::All => t!("type.all"),
+            ItemType::Videos => t!("type.videos"),
+            ItemType::Archives => t!("type.archives"),
+            ItemType::Installers => t!("type.installers"),
+            ItemType::DiskImages => t!("type.disk_images"),
+            ItemType::Folders => t!("type.folders"),
+        }
+    }
+
+    /// True when the item is of this type. Files go by their extension; an
+    /// installer is also a program whose name says setup or install.
+    pub fn matches(self, item: &Item) -> bool {
+        let lower = name(&item.path).to_lowercase();
+        let ext = lower.rsplit_once('.').map_or("", |(_, ext)| ext);
+        let file_of = |list: &[&str]| !item.dir && list.contains(&ext);
+        match self {
+            ItemType::All => true,
+            ItemType::Folders => item.dir,
+            ItemType::Videos => file_of(VIDEOS),
+            ItemType::Archives => file_of(ARCHIVES),
+            ItemType::Installers => file_of(INSTALLERS) || (file_of(&["exe"]) && (lower.contains("setup") || lower.contains("install"))),
+            ItemType::DiskImages => file_of(DISK_IMAGES),
+        }
     }
 }
 
@@ -215,6 +306,10 @@ enum Job {
 
 /// Longest list the detail pane draws.
 pub const MAX_ROWS: usize = 150;
+/// Why nothing is removed while saved results are on screen.
+pub fn refreshing() -> &'static str {
+    t!("note.refreshing")
+}
 /// Sizes below this are not worth suggesting.
 const WORTH_CLEARING: u64 = 50_000_000;
 const CONFIRM_FOR: Duration = Duration::from_secs(4);
@@ -270,6 +365,19 @@ pub struct App {
     pub disks: Vec<VirtualDisk>,
     /// True when spacehound already runs as administrator.
     pub elevated: bool,
+    /// The drive's last finished scan, on screen while a fresh one runs
+    /// ("results from 2 hours ago · refreshing"); None once that one is done.
+    /// Its items may be gone or have changed size since, so nothing is
+    /// removed or cleared until the fresh scan is in.
+    pub saved: Option<SavedScan>,
+    /// Where the fresh scan is, while the saved one is on screen.
+    pub refresh_at: String,
+    /// Words the list is filtered by: only names that contain them.
+    pub search: String,
+    /// True while the search line takes the keys.
+    pub searching: bool,
+    pub sort: Sort,
+    pub item_type: ItemType,
 
     /// The drive the extras on screen were read for.
     extras_for: Option<String>,
@@ -325,6 +433,12 @@ impl App {
             wins: Vec::new(),
             disks: Vec::new(),
             elevated: launch::is_elevated(),
+            saved: None,
+            refresh_at: String::new(),
+            search: String::new(),
+            searching: false,
+            sort: Sort::default(),
+            item_type: ItemType::default(),
             extras_for: None,
             scans: HashMap::new(),
             scan_handle: None,
@@ -352,13 +466,13 @@ impl App {
 
     /// Added to what a key would delete when nothing is deleted for real:
     /// the same words as usual, so the dry run shows what a real run does.
-    pub fn marker(&self) -> &'static str {
+    pub fn marker(&self) -> String {
         if self.opts.demo {
-            " (demo)"
+            format!(" {}", t!("mode.demo_marker"))
         } else if self.opts.dry_run {
-            " (dry run)"
+            format!(" {}", t!("mode.dry_marker"))
         } else {
-            ""
+            String::new()
         }
     }
 
@@ -384,7 +498,7 @@ impl App {
 
     /// "Demo" or "Dry run", for what a key would have done.
     fn mode(&self) -> &'static str {
-        if self.opts.demo { "Demo" } else { "Dry run" }
+        if self.opts.demo { t!("mode.demo") } else { t!("mode.dry") }
     }
 
     // ---- background work ------------------------------------------------------
@@ -397,18 +511,31 @@ impl App {
                 self.scan_version = version;
                 let snap = handle.snapshot();
                 let done = snap.phase == Phase::Done;
+                if !done && self.saved.is_some() {
+                    // The saved results stay on screen until these are complete.
+                    self.refresh_at = snap.current;
+                    return self.tick_rest();
+                }
+                if done && let Some(saved) = self.saved.take() {
+                    self.refreshed(&saved);
+                }
                 self.scan = snap;
                 if done {
                     if let Some(drive) = self.drives.get(self.drive) {
                         self.scans.insert(drive.id.clone(), self.scan.clone());
                     }
                     self.scan_handle = None;
+                    self.clamp_row();
                     self.ask_extras();
                     self.touch();
                 }
             }
         }
+        self.tick_rest();
+    }
 
+    /// [`App::tick`] past the scan: listings, jobs, timers.
+    fn tick_rest(&mut self) {
         if let Some(handle) = &self.list_handle {
             let version = handle.version();
             if version != self.list_version {
@@ -456,9 +583,9 @@ impl App {
                     let short = first_line(&error);
                     let name = self.display_name(&item.path);
                     self.note = Some(if short.is_empty() {
-                        format!("Could not remove {name}.")
+                        t!("note.could_not_remove", name = name)
                     } else {
-                        format!("Could not remove {name}: {short}")
+                        t!("note.could_not_remove_why", name = name, why = short)
                     });
                 }
             },
@@ -581,6 +708,10 @@ impl App {
         let demo = self.opts.demo;
         let category = self.selected;
         let depth = self.stack.len() + 1;
+        // Kept with the drive's saved scan, so the next start shows it at
+        // once. Not while a scan runs: the scan it ends with is saved
+        // without culprits, in place of the one this would be added to.
+        let remember = self.layout.as_ref().filter(|l| !demo && l.remembers_scans() && self.scan_handle.is_none()).map(|l| l.drive.clone());
         std::thread::spawn(move || {
             let culprit = if demo {
                 std::thread::sleep(Duration::from_millis(350));
@@ -589,7 +720,10 @@ impl App {
                 browse::find_culprit(&item.path, &cancel)
             };
             if !cancel.load(Ordering::Relaxed) {
-                let _ = tx.send(Job::Culprit { path: item.path, culprit });
+                let _ = tx.send(Job::Culprit { path: item.path.clone(), culprit: culprit.clone() });
+                if let Some(drive) = remember {
+                    saved::remember_culprit(&drive, &item.path, &culprit);
+                }
             }
         });
     }
@@ -614,6 +748,9 @@ impl App {
         if let Some(handle) = self.scan_handle.take() {
             handle.cancel();
         }
+        // Shown only while its fresh scan runs.
+        self.saved = None;
+        self.refresh_at.clear();
         self.stop_listing();
         self.confirm = None;
         self.drop_culprit_work();
@@ -640,7 +777,7 @@ impl App {
         let current = self.drives.get(self.drive).map(|d| d.id.clone());
         self.drives = if self.opts.demo { demo::demo_drives() } else { drives::list_drives() };
         if self.drives.is_empty() {
-            self.note = Some("No drives found.".into());
+            self.note = Some(t!("note.no_drives").into());
             return;
         }
         let keep = current.and_then(|id| self.drives.iter().position(|d| d.id == id));
@@ -651,19 +788,27 @@ impl App {
                 if asked.is_none()
                     && let Some(wanted) = &self.opts.drive
                 {
-                    self.note = Some(format!("No drive matches {wanted}."));
+                    self.note = Some(t!("note.no_drive_matches", drive = wanted));
                 }
                 asked.and_then(|id| self.drives.iter().position(|d| d.id == id)).unwrap_or(0)
             }
             None => 0,
         };
+        // At the start, the scan kept from last time shows at once. Asked
+        // for a rescan, the user wants it measured now, not an older picture.
+        let use_saved = self.first_load;
         self.first_load = false;
-        self.load();
+        self.load(use_saved);
     }
 
-    /// Works out the drive's layout, then shows its last scan or measures it.
-    fn load(&mut self) {
+    /// Works out the drive's layout, then shows its last scan or measures
+    /// it. With `use_saved`, the scan kept from an earlier run shows while
+    /// the drive is measured afresh.
+    fn load(&mut self, use_saved: bool) {
         let Some(drive) = self.drives.get(self.drive).cloned() else { return };
+        // Real drives only: the demo's drives have real letters. Read before
+        // the layout, which takes longer.
+        let saved = if use_saved && !self.opts.demo && !self.scans.contains_key(&drive.id) { saved::load(&drive) } else { None };
         let layout = if self.opts.demo { demo::demo_layout(&drive) } else { layout::layout_for(&drive) };
         // Read again by layout_for, so an app installed since is seen. The
         // made-up PC's own apps (Discord), so labels and refusals there say
@@ -678,6 +823,9 @@ impl App {
         } else {
             Some(scan::start_scan(&layout))
         };
+        if let Some(saved) = saved {
+            self.show_saved(saved);
+        }
         if handle.is_some() {
             self.scan_started = Instant::now();
         }
@@ -687,12 +835,48 @@ impl App {
         self.ask_extras();
     }
 
+    /// Puts a scan kept from an earlier run on screen while the fresh scan
+    /// runs, with the culprits found after it.
+    pub fn show_saved(&mut self, saved: SavedScan) {
+        self.scan = saved.snapshot();
+        for (path, culprit) in &saved.culprits {
+            self.culprits.insert(path.clone(), CulpritState::Done(culprit.clone()));
+        }
+        self.refresh_at.clear();
+        self.saved = Some(saved);
+        self.touch();
+    }
+
+    /// The fresh scan is in, in place of the saved one: what was worked out
+    /// from the saved one is worked out again. Culprits found while it ran
+    /// stay; those read from the file are found again if still on screen.
+    fn refreshed(&mut self, saved: &SavedScan) {
+        for (path, culprit) in &saved.culprits {
+            if matches!(self.culprits.get(path), Some(CulpritState::Done(shown)) if shown == culprit) {
+                self.culprits.remove(path);
+            }
+        }
+        self.refresh_at.clear();
+        self.extras_for = None;
+        // No longer true.
+        if self.note.as_deref() == Some(refreshing()) {
+            self.note = None;
+        }
+    }
+
+    /// True once the scan on screen is complete and fresh: removing and
+    /// clearing go by its sizes.
+    pub fn settled(&self) -> bool {
+        self.scan.phase == Phase::Done && self.saved.is_none()
+    }
+
     fn reset_view(&mut self) {
         self.stack.clear();
         self.children.clear();
         self.listing = false;
         self.row = 0;
         self.scroll = 0;
+        self.forget_search();
     }
 
     /// Shows another drive, by index.
@@ -704,8 +888,9 @@ impl App {
         if next == self.drive {
             return;
         }
-        // Keep what this drive's scan knows, removals included.
-        if self.scan.phase == Phase::Done {
+        // Keep what this drive's scan knows, removals included; not the
+        // saved results of an unfinished refresh, which would never be refreshed.
+        if self.settled() {
             self.scans.insert(self.drives[self.drive].id.clone(), self.scan.clone());
         }
         self.stop_work();
@@ -716,7 +901,7 @@ impl App {
         self.forget_extras();
         self.reset_view();
         self.pane = Pane::Sidebar;
-        self.load();
+        self.load(true);
     }
 
     pub fn next_drive(&mut self, step: isize) {
@@ -828,13 +1013,119 @@ impl App {
         classify_with(item, self.selected, usage, now_ms(), &self.apps)
     }
 
-    /// Every entry of the list on screen, including those past the drawing limit.
+    /// Every entry of the list on screen, including those past the drawing
+    /// limit: only those of the type asked for, whose names contain the
+    /// words searched for, and junk or unused ones with the junk filter on;
+    /// in the order asked for.
     pub fn all_entries(&self) -> Vec<Item> {
-        let list = self.listed();
-        if !self.junk_only {
-            return list;
+        let mut list = self.listed();
+        let words = self.search.to_lowercase();
+        list.retain(|i| self.item_type.matches(i) && (words.is_empty() || self.display_name(&i.path).to_lowercase().contains(&words)));
+        if self.junk_only {
+            list.retain(|i| matches!(self.label(i).verdict, Verdict::Junk | Verdict::Unused));
         }
-        list.into_iter().filter(|i| matches!(self.label(i).verdict, Verdict::Junk | Verdict::Unused)).collect()
+        self.sort_entries(&mut list);
+        list
+    }
+
+    /// Puts the list in the order asked for. Sorting is stable, so equals
+    /// stay biggest first; Developer's quick wins stay above its other items.
+    fn sort_entries(&self, list: &mut [Item]) {
+        let win_first = |item: &Item| self.developer_view() && self.is_win(&item.path);
+        match self.sort {
+            Sort::Size => {}
+            Sort::LastUsed => {
+                // Undated after dated: i64::MAX sorts last.
+                let used = |item: &Item| self.usage.get(&item.path).filter(|u| u.kind.telling()).map_or(i64::MAX, |u| u.at);
+                list.sort_by_cached_key(|item| (!win_first(item), used(item)));
+            }
+            Sort::Name => list.sort_by_cached_key(|item| (!win_first(item), self.display_name(&item.path).to_lowercase())),
+        }
+    }
+
+    /// The length of the list before the search, the type and the junk filter.
+    pub fn unfiltered_count(&self) -> usize {
+        self.listed().len()
+    }
+
+    /// True when the list can be searched, sorted and filtered by type:
+    /// every list but System data's parts.
+    pub fn sortable(&self) -> bool {
+        !self.system_view()
+    }
+
+    /// Opens the search line: the keys type into it from now on.
+    pub fn open_search(&mut self) {
+        if !self.sortable() {
+            return;
+        }
+        self.confirm = None;
+        self.searching = true;
+        self.pane = Pane::List;
+    }
+
+    pub fn type_search(&mut self, c: char) {
+        self.search.push(c);
+        self.list_changed();
+    }
+
+    /// Takes the last character off the search; on an empty one, closes the line.
+    pub fn erase_search(&mut self) {
+        if self.search.pop().is_some() {
+            self.list_changed();
+        } else {
+            self.searching = false;
+        }
+    }
+
+    /// Closes the search line, keeping the list filtered by it.
+    pub fn close_search(&mut self) {
+        self.searching = false;
+    }
+
+    /// Empties the search and closes its line: the whole list again.
+    pub fn clear_search(&mut self) {
+        self.searching = false;
+        if !self.search.is_empty() {
+            self.search.clear();
+            self.list_changed();
+        }
+    }
+
+    /// Another list is on screen: the search was for the one before.
+    fn forget_search(&mut self) {
+        self.searching = false;
+        self.search.clear();
+    }
+
+    /// The next order, with the highlighted item still highlighted.
+    pub fn cycle_sort(&mut self) {
+        if !self.sortable() {
+            return;
+        }
+        let current = self.entries().get(self.row).map(|i| i.path.clone());
+        self.sort = self.sort.next();
+        self.confirm = None;
+        self.row = current.and_then(|path| self.entries().iter().position(|i| i.path == path)).unwrap_or(0);
+        self.scroll = 0;
+        self.touch();
+    }
+
+    /// The next type of item to show.
+    pub fn cycle_type(&mut self) {
+        if !self.sortable() {
+            return;
+        }
+        self.item_type = self.item_type.next();
+        self.list_changed();
+    }
+
+    /// The list now holds other rows: back to its top.
+    fn list_changed(&mut self) {
+        self.confirm = None;
+        self.row = 0;
+        self.scroll = 0;
+        self.touch();
     }
 
     /// What the detail pane draws.
@@ -926,6 +1217,7 @@ impl App {
         self.stop_listing();
         self.drop_culprit_work();
         self.confirm = None;
+        self.forget_search();
         self.stack.push(Level { path: item.path.clone(), size: item.size });
         self.pane = Pane::List;
         self.row = 0;
@@ -1016,20 +1308,23 @@ impl App {
     /// Why an item cannot be removed, or None.
     pub fn blocked(&self, item: Option<&Item>) -> Option<String> {
         if self.selected == CategoryId::System {
-            return Some("Windows manages System data · the label says how to shrink it.".into());
+            return Some(t!("refuse.system_data").into());
         }
-        let Some(item) = item else { return Some("Nothing selected.".into()) };
-        let Some(layout) = &self.layout else { return Some("Still working out this drive.".into()) };
+        let Some(item) = item else { return Some(t!("note.nothing_selected").into()) };
+        let Some(layout) = &self.layout else { return Some(t!("note.still_working").into()) };
         if let Some(why) = &layout.look_only {
             return Some(capitalize(why) + ".");
         }
-        if self.opts.demo {
+        let why = if self.opts.demo {
             // The made-up PC has no installers to ask; go by the label
             // instead, as the desktop app does.
             let label = self.label(item);
-            return (label.verdict == Verdict::System).then(|| capitalize(&label.reason) + ".");
-        }
-        browse::cannot_remove(&item.path, layout)
+            (label.verdict == Verdict::System).then(|| capitalize(&label.reason) + ".")
+        } else {
+            browse::cannot_remove(&item.path, layout)
+        };
+        // What always stops it first; then the saved results, which may be out of date.
+        why.or_else(|| self.saved.is_some().then(|| refreshing().to_string()))
     }
 
     pub fn reveal(&mut self) {
@@ -1040,12 +1335,12 @@ impl App {
         };
         let Some(path) = path else { return };
         if self.opts.demo {
-            self.note = Some(format!("Demo: would show {} in Explorer.", self.short(&path)));
+            self.note = Some(t!("note.demo_reveal", path = self.short(&path)));
             return;
         }
         self.note = Some(match browse::reveal(&path) {
-            Ok(()) => format!("Showing {} in Explorer.", self.display_name(&path)),
-            Err(_) => format!("Could not show {} in Explorer.", self.short(&path)),
+            Ok(()) => t!("note.revealed", name = self.display_name(&path)),
+            Err(_) => t!("note.reveal_failed", path = self.short(&path)),
         });
     }
 
@@ -1064,7 +1359,7 @@ impl App {
     /// "8.3 GB is in the recycle bin · c in Recycle Bin to empty it": moving
     /// something there frees nothing until the bin is emptied.
     pub fn bin_words(&self) -> String {
-        format!("{} is in the recycle bin · c in Recycle Bin to empty it", gb(self.scan.size(CategoryId::Trash)))
+        t!("note.bin_holds", size = gb(self.scan.size(CategoryId::Trash)))
     }
 
     /// How the highlighted item is uninstalled, when it is an installed app:
@@ -1090,7 +1385,7 @@ impl App {
         // An installed program by where it is (Program Files, the demo's
         // apps): its own folder, not one inside it.
         let label = self.label(item);
-        let installed = label.tag() == INSTALLED_TAG || label.reason.starts_with("installed program");
+        let installed = label.tag() == installed_tag() || label.reason == program_reason();
         (installed && self.stack.is_empty()).then_some(Uninstall::Settings { name: shown })
     }
 
@@ -1110,11 +1405,11 @@ impl App {
         }
         self.confirm = None;
         let what = match &how {
-            Uninstall::Own { name, .. } => format!("the uninstaller of {name}"),
-            Uninstall::Settings { .. } => "Settings › Apps".into(),
+            Uninstall::Own { name, .. } => t!("uninstall.uninstaller_of", name = name),
+            Uninstall::Settings { .. } => t!("uninstall.settings").into(),
         };
         if self.pretend() {
-            self.note = Some(format!("{}: would open {what}.", self.mode()));
+            self.note = Some(t!("note.would_open", mode = self.mode(), what = what));
             return;
         }
         let result = match &how {
@@ -1122,9 +1417,9 @@ impl App {
             Uninstall::Settings { .. } => launch::open(launch::APPS_SETTINGS),
         };
         self.note = Some(match (result, how) {
-            (Ok(()), Uninstall::Own { .. }) => format!("Opened {what} · r to rescan once it is done."),
-            (Ok(()), Uninstall::Settings { name }) => format!("Opened Settings › Apps · uninstall {name} there, then r to rescan."),
-            (Err(error), _) => format!("Could not open {what}: {error}."),
+            (Ok(()), Uninstall::Own { name, .. }) => t!("note.opened_uninstaller", name = name),
+            (Ok(()), Uninstall::Settings { name }) => t!("note.opened_settings", name = name),
+            (Err(error), _) => t!("note.open_failed", what = what, error = error),
         });
     }
 
@@ -1142,7 +1437,7 @@ impl App {
             return;
         }
         if self.opts.demo {
-            self.note = Some(format!("Demo: would open {}.", tool.name()));
+            self.note = Some(t!("note.would_open", mode = t!("mode.demo"), what = tool.name()));
             return;
         }
         let result = match tool {
@@ -1153,8 +1448,8 @@ impl App {
             }
         };
         self.note = Some(match result {
-            Ok(()) => format!("Opened {}.", tool.name()),
-            Err(error) => format!("Could not open {}: {error}.", tool.name()),
+            Ok(()) => t!("note.opened", what = tool.name()),
+            Err(error) => t!("note.open_failed", what = tool.name(), error = error),
         });
     }
 
@@ -1176,12 +1471,12 @@ impl App {
         }
         self.confirm = None;
         if self.opts.demo {
-            self.note = Some("Demo: would start again as administrator.".into());
+            self.note = Some(t!("note.demo_admin").into());
             return;
         }
         match launch::restart_as_admin() {
             Ok(()) => self.quit = true,
-            Err(error) => self.note = Some(format!("Did not start as administrator: {error}.")),
+            Err(error) => self.note = Some(t!("note.admin_failed", error = error)),
         }
     }
 
@@ -1192,6 +1487,7 @@ impl App {
 
     /// First press arms, a second press within a few seconds removes.
     pub fn remove_item(&mut self) {
+        // While saved results are on screen, blocked() says why nothing goes.
         if self.action.is_some() || self.removing.is_some() || self.scan.phase != Phase::Done {
             return;
         }
@@ -1244,8 +1540,9 @@ impl App {
         self.removing = None;
         let name = self.display_name(&item.path);
         if self.opts.dry_run && !self.opts.demo {
-            let verb = if for_good { "delete" } else { "move to the Recycle Bin" };
-            self.note = Some(format!("Dry run: would {verb} {name} ({}).", size(self.whole_size(&item))));
+            let size = size(self.whole_size(&item));
+            self.note =
+                Some(if for_good { t!("note.dry_delete", name = name, size = size) } else { t!("note.dry_bin", name = name, size = size) });
             return;
         }
         let old_unmeasured = self.scan.unmeasured();
@@ -1256,25 +1553,20 @@ impl App {
         // What the drive says, not what spacehound meant to free.
         let said = |change: Option<FreeChange>| change.map(|c| c.words(false));
         self.note = Some(match taken {
-            Taken::Lost(went) => format!("Deleted {name} ({}): Windows did not keep it in the Recycle Bin.", size(went)),
-            Taken::Unsure(went) => format!(
-                "Removed {name} ({}): it went to the Recycle Bin, or Windows deleted it for good if it was too big for it.",
-                size(went)
-            ),
+            Taken::Lost(went) => t!("note.lost", name = name, size = size(went)),
+            Taken::Unsure(went) => t!("note.unsure", name = name, size = size(went)),
             // A running app holds a file or two of its cache open.
             Taken::Partly { freed, left } => match said(change) {
-                Some(words) => format!("Deleted {} of {name} · {left} · {words}", size(freed)),
-                None => format!("Deleted {} of {name} · {left}.", size(freed)),
+                Some(words) => t!("note.partly_words", size = size(freed), name = name, left = left, words = words),
+                None => t!("note.partly", size = size(freed), name = name, left = left),
             },
-            Taken::Done(went) if self.pretend() => {
-                let verb = if for_good { "deleted" } else { "moved to the Recycle Bin" };
-                format!("Demo, nothing changed. Would have {verb} {name} ({}).", size(went))
-            }
+            Taken::Done(went) if self.pretend() && for_good => t!("note.demo_deleted", name = name, size = size(went)),
+            Taken::Done(went) if self.pretend() => t!("note.demo_binned", name = name, size = size(went)),
             Taken::Done(went) if for_good => match said(change) {
-                Some(words) => format!("Deleted {name} ({}) · {words}", size(went)),
-                None => format!("Deleted {name} ({}).", size(went)),
+                Some(words) => t!("note.deleted_words", name = name, size = size(went), words = words),
+                None => t!("note.deleted", name = name, size = size(went)),
             },
-            Taken::Done(went) => format!("Moved {name} ({}) to the Recycle Bin · {}.", size(went), self.bin_words()),
+            Taken::Done(went) => t!("note.binned", name = name, size = size(went), bin = self.bin_words()),
         });
     }
 
@@ -1451,14 +1743,7 @@ impl App {
     pub fn marks_go(&self) -> String {
         let for_good = self.marks.iter().filter(|m| m.for_good).count();
         let to_bin = self.marks.len() - for_good;
-        let mut parts = Vec::new();
-        if to_bin > 0 {
-            parts.push(format!("{to_bin} to the recycle bin"));
-        }
-        if for_good > 0 {
-            parts.push(format!("{for_good} deleted for good"));
-        }
-        parts.join(", ")
+        go_words(to_bin, for_good)
     }
 
     /// Marks the highlighted item, or unmarks it. Only what may be removed
@@ -1484,7 +1769,7 @@ impl App {
         let item_key = key(&item.path);
         let name = self.display_name(&item.path);
         if let Some(outer) = self.marks.iter().find(|m| inside(&item_key, &key(&m.item.path))) {
-            self.note = Some(format!("{name} is inside {}, which is marked already.", outer.name));
+            self.note = Some(t!("note.inside_marked", name = name, outer = outer.name));
             return;
         }
         // A folder marked takes what is inside it along.
@@ -1496,7 +1781,7 @@ impl App {
     /// First press arms, a second press within a few seconds removes
     /// everything marked, one after another.
     pub fn remove_marked(&mut self) {
-        if self.marks.is_empty() || self.action.is_some() || self.removing.is_some() || self.scan.phase != Phase::Done {
+        if self.marks.is_empty() || self.action.is_some() || self.removing.is_some() || !self.settled() {
             return;
         }
         if self.confirm == Some(Confirm::Marked) {
@@ -1575,26 +1860,23 @@ impl App {
         self.touch();
 
         let done = to_bin + for_good;
-        let mut go = Vec::new();
-        if to_bin > 0 {
-            go.push(format!("{to_bin} to the recycle bin"));
-        }
-        if for_good > 0 {
-            go.push(format!("{for_good} deleted for good"));
-        }
-        let go = go.join(", ");
+        let go = go_words(to_bin, for_good);
         if self.pretend() {
-            let verb = if dry_run { "Dry run: would remove" } else { "Demo, nothing changed. Would have removed" };
-            self.note = Some(format!("{verb} {done} ({}): {go}.", size(bytes)));
+            let size = size(bytes);
+            self.note = Some(if dry_run {
+                t!("note.dry_remove", n = done, size = size, go = go)
+            } else {
+                t!("note.demo_remove", n = done, size = size, go = go)
+            });
             return;
         }
         let mut parts = Vec::new();
         if done == 0 {
-            parts.push(format!("Could not remove the {total} marked"));
+            parts.push(t!("note.remove_none", n = total));
         } else if failed.is_empty() {
-            parts.push(format!("Removed {done} ({})", size(bytes)));
+            parts.push(tn!("note.removed_n", done, size = size(bytes)));
         } else {
-            parts.push(format!("Removed {done} of {total} ({})", size(bytes)));
+            parts.push(tn!("note.removed_n_of", done, total = total, size = size(bytes)));
         }
         // What the drive says: moving to the Recycle Bin frees nothing yet.
         if let Some(change) = change.filter(|_| for_good > 0) {
@@ -1604,12 +1886,10 @@ impl App {
             parts.push(self.bin_words());
         }
         if let Some((name, left)) = partly.first() {
-            let more = if partly.len() > 1 { format!(" and {} more", partly.len() - 1) } else { String::new() };
-            parts.push(format!("{name}{more}: {left}"));
+            parts.push(t!("note.left", name = and_more(name, partly.len()), left = left));
         }
         if let Some((name, why)) = failed.first() {
-            let more = if failed.len() > 1 { format!(" and {} more", failed.len() - 1) } else { String::new() };
-            parts.push(format!("{name}{more} not removed: {}", why.to_lowercase()));
+            parts.push(tn!("note.not_removed", failed.len(), name = and_more(name, failed.len()), why = why.to_lowercase()));
         }
         self.note = Some(parts.join(" · ") + ".");
     }
@@ -1621,18 +1901,28 @@ impl App {
         if let Some(action) = &self.action {
             return Some(action.id);
         }
-        if self.scan.phase != Phase::Done {
+        if !self.settled() {
             return None;
         }
         CLEARABLE.into_iter().find(|id| self.scan.size(*id) >= WORTH_CLEARING)
     }
 
     pub fn can_clear(&self, id: CategoryId) -> bool {
+        self.worth_clearing(id) && self.saved.is_none()
+    }
+
+    /// True when the category is one that is cleared as a whole and holds
+    /// enough to bother, whether or not it can be cleared right now.
+    pub fn worth_clearing(&self, id: CategoryId) -> bool {
         self.layout.as_ref().is_some_and(|l| l.look_only.is_none()) && id.clearable() && self.scan.size(id) >= WORTH_CLEARING
     }
 
     /// First press arms, a second press within a few seconds clears.
     pub fn press(&mut self, id: CategoryId) {
+        if self.saved.is_some() && self.worth_clearing(id) {
+            self.note = Some(refreshing().into());
+            return;
+        }
         if self.action.is_some() || self.removing.is_some() || self.scan.phase != Phase::Done || !self.can_clear(id) {
             return;
         }
@@ -1730,15 +2020,18 @@ impl App {
             // Cleared along with the rest.
             self.marks.retain(|m| m.category != id);
         }
-        let outcome = if dry_run { "would be cleared" } else { "cleared (estimated)" };
-        let mut note = format!("{}: {} {outcome}.", id.name(), size(freed));
+        let mut note = if dry_run {
+            t!("note.would_clear", name = id.name(), size = size(freed))
+        } else {
+            t!("note.cleared", name = id.name(), size = size(freed))
+        };
         if !skipped.is_empty() {
             let count = skipped.len();
             let mut whys = skipped;
             whys.sort_unstable();
             whys.dedup();
-            let items = if count == 1 { "item was" } else { "items were" };
-            note += &format!(" {count} {items} left alone ({}).", whys.join(", "));
+            note += " ";
+            note += &tn!("note.left_alone", count, whys = whys.join(", "));
         }
         if let Some(drive) = self.drives.get(self.drive) {
             self.scans.insert(drive.id.clone(), self.scan.clone());
@@ -1752,6 +2045,23 @@ impl App {
     pub fn stop(&mut self) {
         self.stop_work();
     }
+}
+
+/// Where marked items go: "2 to the recycle bin, 1 deleted for good".
+fn go_words(to_bin: usize, for_good: usize) -> String {
+    let mut parts = Vec::new();
+    if to_bin > 0 {
+        parts.push(t!("marks.to_bin", n = to_bin));
+    }
+    if for_good > 0 {
+        parts.push(tn!("marks.for_good", for_good));
+    }
+    parts.join(", ")
+}
+
+/// "CapCut cache and 2 more", or the name alone when it is the only one.
+fn and_more(name: &str, count: usize) -> String {
+    if count > 1 { t!("note.and_more", name = name, n = count - 1) } else { name.to_string() }
 }
 
 /// "Read-only drive" from "read-only drive".
@@ -1774,7 +2084,7 @@ fn first_line(error: &str) -> String {
 /// still be there, and still be something spacehound may remove.
 fn remove_one(item: &Item, category: CategoryId, for_good: bool, layout: &Layout) -> Result<Landed, String> {
     if std::fs::symlink_metadata(&item.path).is_err() {
-        return Err("It is not there any more.".into());
+        return Err(t!("error.gone").into());
     }
     if let Some(why) = browse::cannot_remove(&item.path, layout) {
         return Err(why);
@@ -1972,7 +2282,7 @@ mod tests {
         let mut app = measured(false);
         app.select(CategoryId::Apps, Pane::List);
         let discord = item(&app, CategoryId::Apps, "Discord");
-        assert_eq!(app.label(&discord).tag(), INSTALLED_TAG);
+        assert_eq!(app.label(&discord).tag(), installed_tag());
         let why = app.blocked(Some(&discord)).unwrap();
         assert!(why.starts_with("Installed app · uninstall it"), "{why}");
         // Its own uninstaller, which removes it at once: the armed line says so.
@@ -2061,6 +2371,75 @@ mod tests {
         assert_eq!(app.confirm, Some(Confirm::Uninstall(folder.path.clone())));
         app.uninstall();
         assert_eq!(app.note.as_deref(), Some("Dry run: would open the uninstaller of CapCut."));
+    }
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::*;
+
+    #[test]
+    fn item_types_go_by_extension() {
+        let file = |path: &str| Item { path: PathBuf::from(path), size: 1, dir: false };
+        let folder = |path: &str| Item { path: PathBuf::from(path), size: 1, dir: true };
+        let cases = [
+            (file(r"C:\v\Final.MP4"), ItemType::Videos),
+            (file(r"C:\v\clip.mkv"), ItemType::Videos),
+            (file(r"C:\d\Archive.zip"), ItemType::Archives),
+            (file(r"C:\d\logs.tar.gz"), ItemType::Archives),
+            (file(r"C:\d\node-v22.msi"), ItemType::Installers),
+            (file(r"C:\d\VSCodeUserSetup-x64.exe"), ItemType::Installers),
+            (file(r"C:\d\Win11_24H2.iso"), ItemType::DiskImages),
+            (file(r"C:\wsl\ext4.vhdx"), ItemType::DiskImages),
+            (folder(r"C:\d\renders.mp4"), ItemType::Folders),
+        ];
+        for (item, wanted) in &cases {
+            for kind in [ItemType::Videos, ItemType::Archives, ItemType::Installers, ItemType::DiskImages, ItemType::Folders] {
+                assert_eq!(kind.matches(item), kind == *wanted, "{:?} as {kind:?}", item.path);
+            }
+            assert!(ItemType::All.matches(item));
+        }
+        // A program that is not an installer, a file with no extension.
+        assert!(!ItemType::Installers.matches(&file(r"C:\d\game.exe")));
+        assert!(!ItemType::Archives.matches(&file(r"C:\d\zip")));
+    }
+
+    #[test]
+    fn sort_and_type_go_round() {
+        let mut sort = Sort::default();
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            seen.push(sort.words());
+            sort = sort.next();
+        }
+        assert_eq!((seen, sort), (vec!["by size", "by last used", "by name"], Sort::Size));
+        let mut kind = ItemType::default();
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            seen.push(kind.words());
+            kind = kind.next();
+        }
+        assert_eq!(seen, ["all", "videos", "archives", "installers", "disk images", "folders"]);
+        assert_eq!(kind, ItemType::All);
+    }
+
+    #[test]
+    fn saved_results_are_never_kept_as_the_drives_scan() {
+        let mut done = App::new(Options { demo: true, dry_run: false, drive: None });
+        let start = Instant::now();
+        while done.scan.phase != Phase::Done && start.elapsed() < Duration::from_secs(10) {
+            done.tick();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let saved = SavedScan::new(&done.scan, 'C', now_ms());
+        let mut app = App::new(Options { demo: true, dry_run: false, drive: None });
+        app.show_saved(saved);
+        assert!(!app.settled() && app.scan.phase == Phase::Done);
+        // Away and back before the refresh is in: measured again, not the saved results as if fresh.
+        app.set_drive(1);
+        assert!(app.saved.is_none());
+        app.set_drive(0);
+        assert!(app.saved.is_none() && app.scan.phase != Phase::Done);
     }
 }
 

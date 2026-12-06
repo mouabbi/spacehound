@@ -9,13 +9,17 @@
 //! what this side listed, and leaves slow work to background threads.
 
 mod engine;
+mod settings;
 mod shell;
 
+use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
 use tauri::{AppHandle, Manager, PhysicalSize, State, WebviewWindow};
 
 use engine::{Confirmation, Engine, Options, Tool, View, parse_category};
+use settings::{Settings, Theme};
+use spacehound_core::i18n;
 
 type Shared<'a> = State<'a, Mutex<Engine>>;
 
@@ -76,6 +80,13 @@ fn filter(state: Shared<'_>, junk: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Narrows the item list to names holding `query` and items of these kinds,
+/// in this order ("size", "used", "name").
+#[tauri::command(async)]
+fn find(state: Shared<'_>, query: String, sort: String, kinds: Vec<String>) -> Result<(), String> {
+    engine(&state).set_find(&query, &sort, &kinds)
+}
+
 #[tauri::command(async)]
 fn reveal(state: Shared<'_>, path: String) -> Result<(), String> {
     engine(&state).reveal(&path)
@@ -130,6 +141,38 @@ fn open_tool(state: Shared<'_>, tool: String) -> Result<(), String> {
     engine(&state).open_tool(tool)
 }
 
+/// Light, dark, or as Windows is ("system"): for the page, which follows it,
+/// and for the window's frame.
+#[tauri::command(async)]
+fn set_theme(window: WebviewWindow, state: Shared<'_>, theme: String) -> Result<(), String> {
+    let theme = Theme::parse(&theme)?;
+    engine(&state).set_theme(theme)?;
+    window.set_theme(theme.window()).map_err(|e| e.to_string())
+}
+
+/// Switches the language both sides speak. The page then asks for its
+/// [`strings`] again; names worked out during the scan follow at the next one.
+#[tauri::command(async)]
+fn set_language(state: Shared<'_>, language: String) -> Result<(), String> {
+    let mut engine = engine(&state);
+    engine.set_language(&language)?;
+    i18n::set(engine.language());
+    Ok(())
+}
+
+/// Every text the page shows itself, in the language spoken now: one
+/// catalog for both apps.
+#[tauri::command(async)]
+fn strings() -> HashMap<&'static str, &'static str> {
+    i18n::catalog(i18n::current())
+}
+
+/// The first-run tour was closed, skipped or finished.
+#[tauri::command(async)]
+fn tour_seen(state: Shared<'_>) -> Result<(), String> {
+    engine(&state).tour_seen()
+}
+
 /// Starts spacehound again as administrator, so it can read every folder,
 /// and closes this one. Windows asks first. The engine is not held while it
 /// asks, so the window keeps drawing.
@@ -173,17 +216,35 @@ fn fit_to_screen(window: &WebviewWindow) {
     }
 }
 
+/// The language `--lang fr` or `--lang=fr` asks for; an unknown one is ignored
+/// rather than keeping the window from opening.
+fn lang_arg(args: &[String]) -> Option<i18n::Lang> {
+    let value = args.iter().position(|a| a == "--lang").and_then(|i| args.get(i + 1)).map(String::as_str);
+    let value = value.or_else(|| args.iter().find_map(|a| a.strip_prefix("--lang=")));
+    value.and_then(i18n::Lang::parse)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |flag: &str| args.iter().any(|a| a == flag);
     let demo = has("--demo") || std::env::var("SPACEHOUND_DEMO").is_ok_and(|v| v == "1");
-    let engine = Engine::new(Options { demo, dry_run: has("--dry-run"), elevated: shell::is_elevated() });
+    // Before anything is put in words, the scan's names included: --lang for
+    // this run, else the chosen language, else Windows' own. --lang is not
+    // saved, as in the terminal app.
+    let file = Settings::file();
+    let chosen = file.as_deref().map(Settings::load_from).unwrap_or_default();
+    i18n::set(lang_arg(&args).unwrap_or_else(|| chosen.lang()));
+    let engine = Engine::new(Options { demo, dry_run: has("--dry-run"), elevated: shell::is_elevated() }).with_settings(file);
+    let theme = engine.theme();
 
     let result = tauri::Builder::default()
         .manage(Mutex::new(engine))
-        .setup(|app| {
+        .setup(move |app| {
             if let Some(window) = app.get_webview_window("main") {
                 fit_to_screen(&window);
+                if theme != Theme::System {
+                    let _ = window.set_theme(theme.window());
+                }
             }
             Ok(())
         })
@@ -197,6 +258,7 @@ fn main() {
             culprit,
             focus,
             filter,
+            find,
             reveal,
             ask_remove,
             ask_clear,
@@ -207,6 +269,10 @@ fn main() {
             ask_basket,
             ask_uninstall,
             open_tool,
+            set_theme,
+            set_language,
+            strings,
+            tour_seen,
             restart_as_admin
         ])
         .run(tauri::generate_context!());
@@ -219,6 +285,15 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_language_from_the_command_line() {
+        let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert_eq!(lang_arg(&args(&["--demo", "--lang", "fr"])), Some(i18n::Lang::Fr));
+        assert_eq!(lang_arg(&args(&["--lang=en"])), Some(i18n::Lang::En));
+        assert_eq!(lang_arg(&args(&["--lang", "xx"])), None);
+        assert_eq!(lang_arg(&args(&["--demo"])), None);
+    }
 
     #[test]
     fn a_window_too_big_for_the_screen_is_made_to_fit() {

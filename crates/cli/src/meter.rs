@@ -49,6 +49,9 @@ pub fn targets(scan: &ScanSnapshot) -> [f64; 10] {
 pub struct Meter {
     shown: [f64; 10],
     frame: u32,
+    /// Drawn for a light background: no white glints, which would turn
+    /// into dark specks there (see `ui::for_light`).
+    pub light: bool,
 }
 
 impl Meter {
@@ -104,7 +107,7 @@ impl Meter {
                         }
                         if scanning && col + 1 == filled && (self.frame / 6).is_multiple_of(2) {
                             Style::default().fg(Color::Rgb(255, 255, 255))
-                        } else if k > 0.93 && level >= 1.0 {
+                        } else if k > 0.93 && level >= 1.0 && !self.light {
                             Style::default().fg(Color::Rgb(235, 235, 235))
                         } else {
                             Style::default().fg(shade(color, level * (0.55 + k * 0.45)))
@@ -120,9 +123,10 @@ impl Meter {
     }
 }
 
-/// A small run of dots: lit ones in the given color with the odd bright one,
-/// unlit ones for the rest. The same look as the big meter.
-pub fn dots(buf: &mut Buffer, at: Position, count: u16, fraction: f64, color: (u8, u8, u8), seed: u32, dim: bool) {
+/// A small run of dots: lit ones in the given color with the odd bright one
+/// (none with `light`), unlit ones for the rest. The same look as the big meter.
+#[allow(clippy::too_many_arguments)]
+pub fn dots(buf: &mut Buffer, at: Position, count: u16, fraction: f64, color: (u8, u8, u8), seed: u32, dim: bool, light: bool) {
     let Position { x, y } = at;
     let lit = if fraction > 0.0 { ((fraction * count as f64).round() as u16).max(1) } else { 0 };
     for i in 0..count {
@@ -132,7 +136,7 @@ pub fn dots(buf: &mut Buffer, at: Position, count: u16, fraction: f64, color: (u
         let k = hash(i as u32 + seed * 31, seed);
         let (symbol, style) = if i >= lit {
             (OFF, Style::default().fg(UNLIT))
-        } else if k > 0.9 && !dim {
+        } else if k > 0.9 && !dim && !light {
             (console::dot(), Style::default().fg(Color::Rgb(255, 255, 255)))
         } else {
             (console::dot(), Style::default().fg(shade(color, if dim { 0.4 } else { 0.55 + k * 0.45 })))

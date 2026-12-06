@@ -52,6 +52,30 @@ number and date. [docs/RELEASING.md](docs/RELEASING.md) explains the steps.
 - Clearer reasons in Caches for logs (*apps write new ones as they run*) and
   crash reports (*only useful to the app's makers*). pnpm's store is labelled
   `system`, with `pnpm store prune` as the way to shrink it.
+- **Opens with your last results**: each drive's last finished scan is kept,
+  so both apps show it at once (*results from 2 hours ago · refreshing*) while
+  a fresh scan runs. Nothing can be removed or cleared until the fresh scan is
+  in.
+- **English and French**: both apps follow the Windows display language (any
+  French Windows gives French). `--lang en|fr` picks one for a run, and the
+  desktop app's Settings keeps a choice. French uses a comma decimal and
+  Go/Mo/Ko.
+- **Search, sort and types**: every list can be searched by name, sorted by
+  size, last used (oldest first) or name, and narrowed to videos, archives,
+  installers, disk images or folders. In the terminal: `/` searches (`Enter`
+  keeps it, `Esc` clears it), `s` sorts and `t` picks a type.
+- **Light theme**: the desktop app follows the Windows light or dark setting
+  and changes with it, or keeps *System*, *Light* or *Dark* from Settings (the
+  gear). The terminal app has `--light` for light terminals, picked on its own
+  when `COLORFGBG` says the background is light.
+- **Map view** in the desktop app: the list's items as boxes sized by what they
+  hold. Click a folder to open it.
+- **A short tour** in the desktop app on first launch: what the labels mean,
+  what is never touched and how dry run works. The `?` button opens it again.
+- Desktop: better keyboard and screen-reader support. Every button has a name,
+  the disk bar is one `Tab` stop moved with the arrow keys, dialogs keep the
+  focus inside, `Esc` closes Settings and the tour, and `Ctrl+F` jumps to the
+  search.
 
 ### Changed
 
@@ -62,6 +86,13 @@ number and date. [docs/RELEASING.md](docs/RELEASING.md) explains the steps.
   deleted for good as a cache instead of going to the Recycle Bin.
 - A leftover app folder that holds only caches can go to the Recycle Bin whole,
   caches included; the confirmation shows the full size.
+- Scans list folders with fewer calls into Windows, and use more threads while
+  the disk is not cached yet, so they finish somewhat sooner.
+- The desktop app no longer always opens dark: by default it follows Windows.
+  Choose *Dark* in Settings for the old look.
+- Terminal: `s` now sorts the list. Inside System data's parts it still opens
+  Storage Sense.
+- `--json` names follow the language; category ids stay the same.
 
 ### Fixed
 

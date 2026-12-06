@@ -1,10 +1,15 @@
-/* spacehound desktop: dark, system fonts only. */
+/* spacehound desktop: light or dark, as Windows is or as chosen in the
+   settings; system fonts only. Every colour is a token below, so the two
+   themes cannot drift apart. Text tokens keep at least 4.5:1 against the
+   backgrounds they are used on, in both themes. */
 
 :root {
   --bg: #0b0b0c;
   --side: #101012;
   --panel: #131316;
   --raised: #1a1a1f;
+  --dialog: #16161a;
+  --sunken: #0e0e10;
   --line: #222226;
   --line-strong: #2e2e35;
   --fg: #e6e6e6;
@@ -16,12 +21,131 @@
   --amber: #fbbf24;
   --red: #f87171;
   --link: #9db4ff;
+  --link-hover: #c7d4ff;
+  --focus: #fbbf24;
+  --brand: #fbbf24;
+  --scroll: #3a3a42;
+
+  /* Surfaces */
+  --hover: #16161a;
+  --current: #1c1c21;
+  --selected: #1f2a2a;
+  --track: #2a2a30;
+  --chip: #26262c;
+  --chip-line: #34343c;
+  --chip-hover: #2e2e35;
+  --system: #b4b4bc;
+  --basket: #17150e;
+  --overlay: rgba(0, 0, 0, 0.6);
+  --shadow: rgba(0, 0, 0, 0.5);
+
+  /* Amber: dry run, unused, the Recycle Bin, warnings */
+  --amber-bg: #1d1a10;
+  --amber-line: #3a2f10;
+  --amber-fill: #3a2f10;
+  --amber-edge: #5a4818;
+  --amber-hover: #4a3c14;
+  --dry-bg: #2a220c;
+  /* Green: safe to clear */
+  --green-bg: #13201a;
+  --green-line: #1f3a2b;
+  --green-panel: #101a14;
+  --green-rule: #1a2a20;
+  --on-green: #06130b;
+  --green-hover: #6ee79a;
+  /* Blue: notes, installed apps */
+  --blue-bg: #121826;
+  --blue-line: #26324d;
+  --app-bg: #1c2540;
+  /* Red: junk, errors, deleting for good */
+  --red-bg: #2a1212;
+  --red-line: #5a2020;
+  --red-text: #fca5a5;
+  --red-fill: #3a1616;
+  --red-btn: #3a1414;
+  --red-hover: #4a1818;
+  /* Tier tags */
+  --tier-safe: rgba(74, 222, 128, 0.1);
+  --tier-review: rgba(251, 191, 36, 0.1);
+  --tier-keep: rgba(255, 255, 255, 0.06);
+  /* Drive meters: graphics, not text */
+  --meter-ok: #4ade80;
+  --meter-high: #fbbf24;
+  --meter-full: #f87171;
+
   --mono: "Cascadia Mono", "Cascadia Code", Consolas, monospace;
   color-scheme: dark;
 }
 
+/* Light: chosen in the settings, or Windows is light and nothing was chosen. */
+:root[data-theme="light"] {
+  --bg: #f4f4f6;
+  --side: #ebebef;
+  --panel: #ffffff;
+  --raised: #f5f5f8;
+  --dialog: #ffffff;
+  --sunken: #f0f0f4;
+  --line: #e1e1e7;
+  --line-strong: #c9c9d2;
+  --fg: #1b1b1f;
+  --bright: #000000;
+  --soft: #36363d;
+  --muted: #4f4f58;
+  --faint: #5c5c66;
+  --green: #11713a;
+  --amber: #8a5300;
+  --red: #b42318;
+  --link: #1f4fd1;
+  --link-hover: #173ea6;
+  --focus: #1f4fd1;
+  --brand: #b86e00;
+  --scroll: #c0c0c8;
+
+  --hover: #e3e3e9;
+  --current: #ffffff;
+  --selected: #dcecee;
+  --track: #d9d9e0;
+  --chip: #ececf1;
+  --chip-line: #d0d0d8;
+  --chip-hover: #e2e2e9;
+  --system: #4a4a55;
+  --basket: #fdf6e6;
+  --overlay: rgba(20, 20, 30, 0.35);
+  --shadow: rgba(0, 0, 0, 0.18);
+
+  --amber-bg: #fdf4e3;
+  --amber-line: #f0d9a8;
+  --amber-fill: #f9e7c0;
+  --amber-edge: #e2bd6e;
+  --amber-hover: #f5dca6;
+  --dry-bg: #fbecc9;
+  --green-bg: #eaf6ee;
+  --green-line: #bfe3cb;
+  --green-panel: #f1f9f3;
+  --green-rule: #d5ecdc;
+  --on-green: #ffffff;
+  --green-hover: #0c5a2d;
+  --blue-bg: #eef3ff;
+  --blue-line: #c9d6f5;
+  --app-bg: #e3eaff;
+  --red-bg: #fdecec;
+  --red-line: #f1c0c0;
+  --red-text: #a3191b;
+  --red-fill: #fbe0e0;
+  --red-btn: #fdecec;
+  --red-hover: #f9d7d7;
+  --tier-safe: rgba(17, 113, 58, 0.1);
+  --tier-review: rgba(138, 83, 0, 0.1);
+  --tier-keep: rgba(0, 0, 0, 0.06);
+  --meter-ok: #16a34a;
+  --meter-high: #d97706;
+  --meter-full: #dc2626;
+
+  color-scheme: light;
+}
+
 * { box-sizing: border-box; }
-* { scrollbar-width: thin; scrollbar-color: #3a3a42 transparent; }
+* { scrollbar-width: thin; scrollbar-color: var(--scroll) transparent; }
 
 html, body {
   margin: 0;
@@ -33,10 +157,17 @@ html, body {
   overflow: hidden;
 }
 
-button { font: inherit; cursor: pointer; color: inherit; }
+button, select, input { font: inherit; color: inherit; }
+button { cursor: pointer; }
 button:disabled { cursor: default; opacity: 0.5; }
-button:focus-visible, input:focus-visible, .card:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
+/* The focus is always visible, whatever has it. */
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 [hidden] { display: none !important; }
+/* Read out, not shown. */
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden;
+  clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
 
 .mono { font-family: var(--mono); }
 .muted { color: var(--muted); }
@@ -46,7 +177,7 @@ button:focus-visible, input:focus-visible, .card:focus-visible { outline: 2px so
   background: none; border: 0; padding: 0; color: var(--link);
   text-decoration: underline; text-underline-offset: 2px;
 }
-.link:hover { color: #c7d4ff; }
+.link:hover { color: var(--link-hover); }
 
 /* By id: "app" is also the class of an installed app's tag. */
 #app { display: flex; height: 100vh; }
@@ -58,30 +189,33 @@ button:focus-visible, input:focus-visible, .card:focus-visible { outline: 2px so
   padding: 20px 16px; display: flex; flex-direction: column; gap: 20px; overflow-y: auto;
 }
 .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 17px; letter-spacing: -0.01em; padding: 0 8px; }
+.brand svg { stroke: var(--brand); }
 .drives { display: flex; flex-direction: column; gap: 6px; }
-.side-label { font-size: 12px; color: var(--faint); text-transform: uppercase; letter-spacing: 0.06em; padding: 0 8px 4px; }
+.side-label { margin: 0; font-size: 12px; font-weight: 400; color: var(--faint); text-transform: uppercase; letter-spacing: 0.06em; padding: 0 8px 4px; }
 .drive-list { display: flex; flex-direction: column; gap: 6px; }
 
 .drive {
   text-align: left; background: transparent; border: 1px solid transparent; border-radius: 10px;
   padding: 12px; display: flex; flex-direction: column; gap: 8px;
 }
-.drive:hover { background: #16161a; }
-.drive.current { background: #1c1c21; border-color: var(--line-strong); }
+.drive:hover { background: var(--hover); }
+.drive.current { background: var(--current); border-color: var(--line-strong); }
 .drive-top { display: flex; justify-content: space-between; gap: 8px; }
 .drive-name { font-weight: 600; }
 .drive-tag { color: var(--faint); font-size: 12px; }
 .drive-usage { font-size: 12px; color: var(--muted); }
-.meter { height: 6px; background: #2a2a30; border-radius: 3px; overflow: hidden; display: block; }
-.meter > span { display: block; height: 100%; }
+.meter { height: 6px; background: var(--track); border-radius: 3px; overflow: hidden; display: block; }
+.meter > span { display: block; height: 100%; background: var(--meter-ok); }
+.meter > span.high { background: var(--meter-high); }
+.meter > span.full { background: var(--meter-full); }
 
 .side-foot { margin-top: auto; display: flex; flex-direction: column; gap: 10px; padding: 0 8px; }
 .toggle {
   display: flex; align-items: center; gap: 10px; color: var(--soft); min-height: 44px; cursor: pointer;
   margin: 0 -8px; padding: 6px 8px; border: 1px solid transparent; border-radius: 8px;
 }
-.toggle:hover { background: #16161a; }
-.toggle.on { background: #1d1a10; border-color: #3a2f10; color: var(--amber); font-weight: 600; }
+.toggle:hover { background: var(--hover); }
+.toggle.on { background: var(--amber-bg); border-color: var(--amber-line); color: var(--amber); font-weight: 600; }
 .toggle input { accent-color: var(--amber); width: 16px; height: 16px; margin: 0; flex: none; }
 .toggle-text { display: flex; flex-direction: column; line-height: 1.35; }
 .toggle-hint { font-size: 12px; font-weight: 400; color: var(--faint); }
@@ -89,11 +223,18 @@ button:focus-visible, input:focus-visible, .card:focus-visible { outline: 2px so
   background: transparent; border: 1px solid var(--line-strong); border-radius: 8px; color: var(--soft);
   padding: 10px 12px; text-align: left; display: flex; align-items: center; gap: 8px; min-height: 44px;
 }
-.ghost:hover:not(:disabled) { background: #16161a; }
-.version { font-size: 12px; color: #6f6f76; }
+.ghost:hover:not(:disabled) { background: var(--hover); }
+/* The version, with the settings and help buttons beside it. */
+.side-end { display: flex; align-items: center; gap: 4px; }
+.version { flex: 1; font-size: 12px; color: var(--faint); }
+.icon-btn {
+  flex: none; width: 36px; height: 36px; display: inline-flex; align-items: center; justify-content: center;
+  background: transparent; border: 1px solid transparent; border-radius: 8px; color: var(--soft); padding: 0;
+}
+.icon-btn:hover:not(:disabled) { background: var(--hover); border-color: var(--line-strong); }
 
 .pill { border-radius: 8px; padding: 8px 10px; font-size: 12px; line-height: 1.4; }
-.pill.demo { background: #1d1a10; color: var(--amber); border: 1px solid #3a2f10; }
+.pill.demo { background: var(--amber-bg); color: var(--amber); border: 1px solid var(--amber-line); }
 
 /* ---- main ------------------------------------------------------------------- */
 
@@ -117,20 +258,20 @@ button:focus-visible, input:focus-visible, .card:focus-visible { outline: 2px so
 }
 .sub { margin: 6px 0 0; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .badge { font-size: 12px; font-weight: 600; border-radius: 999px; padding: 3px 10px; letter-spacing: 0; }
-.badge.dry { background: #3a2f10; color: var(--amber); }
+.badge.dry { background: var(--amber-fill); color: var(--amber); }
 
 .safe-box {
-  display: flex; align-items: center; gap: 12px; background: #13201a; border: 1px solid #1f3a2b;
+  display: flex; align-items: center; gap: 12px; background: var(--green-bg); border: 1px solid var(--green-line);
   border-radius: 12px; padding: 10px 12px 10px 16px;
 }
 .safe-size { color: var(--green); font-weight: 700; font-size: 18px; }
 .safe-word { color: var(--soft); }
 .safe-none { color: var(--faint); padding: 10px 0; }
 .btn-green {
-  background: var(--green); color: #06130b; border: 0; border-radius: 8px; padding: 10px 16px;
+  background: var(--green); color: var(--on-green); border: 0; border-radius: 8px; padding: 10px 16px;
   font-weight: 600; min-height: 44px;
 }
-.btn-green:hover:not(:disabled) { background: #6ee79a; }
+.btn-green:hover:not(:disabled) { background: var(--green-hover); }
 
 /* One line each, so the item list keeps its room; the tooltip has the rest.
    Errors and notes may wrap: they are read once and closed. */
@@ -144,11 +285,14 @@ button:focus-visible, input:focus-visible, .card:focus-visible { outline: 2px so
 .banner .text { flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .banner .path { flex: 1 1 0; min-width: 0; font-family: var(--mono); font-size: 12px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .banner.error .text, .banner.note .text { white-space: normal; }
-.banner.info { border-color: #26324d; background: #121826; }
-.banner.error { border-color: #5a2020; background: #2a1212; color: #fca5a5; }
-.banner.warn { border-color: #3a2f10; background: #1d1a10; color: var(--amber); }
-.banner.work, .banner.scan { border-color: #2e2e35; }
-.banner.dry { border-color: #5a4818; background: #2a220c; color: var(--amber); font-weight: 600; }
+.banner.info { border-color: var(--blue-line); background: var(--blue-bg); }
+.banner.error { border-color: var(--red-line); background: var(--red-bg); color: var(--red-text); }
+.banner.warn { border-color: var(--amber-line); background: var(--amber-bg); color: var(--amber); }
+.banner.work, .banner.scan { border-color: var(--line-strong); }
+/* A scan kept from an earlier run is on screen: said in amber, as nothing can be removed yet. */
+.banner.scan.kept { border-color: var(--amber-line); background: var(--amber-bg); color: var(--amber); }
+.banner.kept .path { color: var(--amber); opacity: 1; }
+.banner.dry { border-color: var(--amber-edge); background: var(--dry-bg); color: var(--amber); font-weight: 600; }
 .close { background: none; border: 0; color: inherit; font-size: 18px; line-height: 1; padding: 2px 6px; opacity: 0.7; }
 /* A banner's own button keeps the banner one line high. */
 .banner .small-btn { flex: none; }
@@ -156,13 +300,13 @@ button:focus-visible, input:focus-visible, .card:focus-visible { outline: 2px so
 .close:hover { opacity: 1; }
 
 .spinner {
-  width: 14px; height: 14px; border-radius: 50%; border: 2px solid #3a3a42; border-top-color: var(--amber);
+  width: 14px; height: 14px; border-radius: 50%; border: 2px solid var(--scroll); border-top-color: var(--amber);
   animation: spin 0.8s linear infinite; flex: none;
 }
 @keyframes spin { to { transform: rotate(360deg); } }
 
 /* A scan's moving bar along the banner's bottom edge: busy, with no percent to promise. */
-.sweep { position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: #26262c; overflow: hidden; }
+.sweep { position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: var(--chip); overflow: hidden; }
 .sweep::after {
   content: ""; position: absolute; top: 0; bottom: 0; left: 0; width: 30%; background: var(--amber);
   animation: sweep 1.4s ease-in-out infinite;
@@ -182,7 +326,10 @@ button:focus-visible, input:focus-visible, .card:focus-visible { outline: 2px so
 .seg { border: 0; padding: 0; min-width: 0; height: 100%; transition: width 0.25s ease; }
 .seg:hover { filter: brightness(1.15); }
 .seg.selected { outline: 2px solid var(--fg); outline-offset: -2px; }
-.seg.free { flex: 1 1 auto; background: #1c1c21; cursor: default; }
+/* The bar clips what is outside it, so a segment's focus ring is drawn inside. */
+.seg:focus-visible { outline: 3px solid var(--focus); outline-offset: -3px; box-shadow: inset 0 0 0 5px var(--bg); }
+.seg.free { flex: 1 1 auto; background: var(--current); cursor: default; }
+:root[data-theme="light"] .seg.free { background: var(--track); }
 .hint { font-size: 12px; color: var(--faint); min-height: 16px; }
 .usage .hint { flex: 0 0 170px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
@@ -198,8 +345,10 @@ button:focus-visible, input:focus-visible, .card:focus-visible { outline: 2px so
   display: flex; align-items: center; gap: 12px; background: transparent; border: 0;
   padding: 7px 12px; border-radius: 8px; min-height: 38px; text-align: left;
 }
-.cat:hover { background: #18181c; }
-.cat.selected { background: #1f2a2a; color: var(--bright); font-weight: 600; }
+.cat:hover { background: var(--hover); }
+.cat.selected { background: var(--selected); color: var(--bright); font-weight: 600; }
+/* Inside the scrolling list, the ring is drawn inside so it is not cut off. */
+.cat:focus-visible { outline-offset: -2px; }
 .swatch { width: 10px; height: 10px; border-radius: 3px; flex: none; }
 .cat-name { flex: 1; }
 .cat-size { font-family: var(--mono); color: var(--soft); }
@@ -227,23 +376,54 @@ button:focus-visible, input:focus-visible, .card:focus-visible { outline: 2px so
 .facts { font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .facts .junk { color: var(--red); }
 .facts .unused { color: var(--amber); }
-.about { display: flex; align-items: baseline; gap: 16px; color: var(--faint); font-size: 13px; }
+.about { flex: none; display: flex; align-items: center; gap: 12px; color: var(--faint); font-size: 13px; min-height: 28px; }
+.list-tools { flex: none; display: flex; align-items: center; gap: 8px; }
 .about-text { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* A label, not a control: no border, no hover, the tooltip says what it means. */
 .tier {
   flex: none; font-size: 11px; font-weight: 500; margin-left: 10px; padding: 2px 8px; border-radius: 999px;
   vertical-align: 3px; cursor: default; user-select: none; white-space: nowrap;
 }
-.tier.safe { color: var(--green); background: rgba(74, 222, 128, 0.1); }
-.tier.review { color: var(--amber); background: rgba(251, 191, 36, 0.1); }
-.tier.keep { color: var(--muted); background: rgba(255, 255, 255, 0.06); }
+.tier.safe { color: var(--green); background: var(--tier-safe); }
+.tier.review { color: var(--amber); background: var(--tier-review); }
+.tier.keep { color: var(--muted); background: var(--tier-keep); }
 .head-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 
-.filter { display: flex; background: #0e0e10; border: 1px solid var(--line-strong); border-radius: 8px; padding: 3px; }
+.filter { display: flex; background: var(--sunken); border: 1px solid var(--line-strong); border-radius: 8px; padding: 3px; }
 .filter button { background: transparent; color: var(--soft); border: 0; border-radius: 6px; padding: 6px 12px; }
-.filter button.on { background: #26262c; color: var(--bright); }
+.filter button.on { background: var(--chip); color: var(--bright); }
+.filter.small button { padding: 3px 8px; display: inline-flex; align-items: center; }
 
 .count { flex: none; font-size: 12px; color: var(--faint); white-space: nowrap; }
+
+/* ---- finding things: search, kinds, order, list or map ---------------------- */
+
+/* Kept out of the redrawn part, so typing is never interrupted. */
+.finder { flex: none; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.search {
+  flex: 1 1 150px; max-width: 260px; min-width: 120px; display: flex; align-items: center; gap: 6px;
+  background: var(--sunken); border: 1px solid var(--line-strong); border-radius: 8px; padding: 0 4px 0 8px; height: 32px;
+}
+.search:focus-within { border-color: var(--focus); }
+.search svg { flex: none; stroke: var(--faint); }
+.search input { flex: 1; min-width: 0; border: 0; background: transparent; padding: 4px 0; outline: none; }
+.search input::placeholder { color: var(--faint); opacity: 1; }
+/* The box shows the focus around itself; the input inside needs no second ring. */
+.search input:focus-visible { outline: none; }
+.search .clear-search { flex: none; background: none; border: 0; color: var(--faint); font-size: 16px; line-height: 1; padding: 2px 6px; border-radius: 6px; }
+.search .clear-search:hover { color: var(--fg); }
+.chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.chip {
+  border: 1px solid var(--line-strong); background: transparent; color: var(--soft); border-radius: 999px;
+  padding: 3px 10px; font-size: 12px; min-height: 28px;
+}
+.chip:hover:not(:disabled) { background: var(--hover); }
+.chip[aria-pressed="true"] { background: var(--chip); border-color: var(--focus); color: var(--bright); font-weight: 600; }
+.sort { display: flex; align-items: center; gap: 6px; color: var(--faint); font-size: 12px; }
+.sort select {
+  background: var(--sunken); color: var(--fg); border: 1px solid var(--line-strong); border-radius: 6px;
+  padding: 3px 6px; font-size: 13px; height: 28px;
+}
 
 .items { display: flex; flex-direction: column; gap: 8px; }
 .card {
@@ -251,7 +431,7 @@ button:focus-visible, input:focus-visible, .card:focus-visible { outline: 2px so
   display: flex; flex-direction: column; gap: 4px; cursor: pointer;
 }
 .card:hover { border-color: var(--line-strong); }
-.card.open { background: var(--raised); border-color: #34343c; padding: 12px 14px; cursor: default; }
+.card.open { background: var(--raised); border-color: var(--chip-line); padding: 12px 14px; cursor: default; }
 .card.gone { opacity: 0.5; }
 .row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; min-width: 0; }
 .name { font-weight: 600; word-break: break-all; }
@@ -261,26 +441,45 @@ button:focus-visible, input:focus-visible, .card:focus-visible { outline: 2px so
 .small { color: var(--muted); font-size: 13px; }
 .stale { color: var(--amber); }
 .tag { border-radius: 999px; padding: 1px 10px; font-size: 12px; font-weight: 600; white-space: nowrap; }
-.tag.junk { background: #3a1616; color: var(--red); }
-.tag.unused { background: #3a2f10; color: var(--amber); }
-.tag.system { background: #26262c; color: #b4b4bc; }
-.tag.app { background: #1c2540; color: var(--link); }
+.tag.junk { background: var(--red-fill); color: var(--red); }
+.tag.unused { background: var(--amber-fill); color: var(--amber); }
+.tag.system { background: var(--chip); color: var(--system); }
+.tag.app { background: var(--app-bg); color: var(--link); }
 .culprit { font-size: 13px; color: var(--soft); font-family: var(--mono); display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .culprit .junk { color: var(--red); }
 .culprit .unused { color: var(--amber); }
-.culprit .system { color: #b4b4bc; }
+.culprit .system { color: var(--system); }
 .culprit .link { font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
 .actions { display: flex; gap: 8px; margin-top: 4px; flex-wrap: wrap; align-items: center; }
 .btn {
-  background: #26262c; color: var(--fg); border: 1px solid #34343c; border-radius: 8px;
+  background: var(--chip); color: var(--fg); border: 1px solid var(--chip-line); border-radius: 8px;
   padding: 8px 14px; min-height: 40px;
 }
-.btn:hover:not(:disabled) { background: #2e2e35; }
-.btn.danger { background: #3a1414; color: #fca5a5; border-color: #5a2020; }
-.btn.danger:hover:not(:disabled) { background: #4a1818; }
-.btn.warn { background: #3a2f10; color: var(--amber); border-color: #5a4818; }
-.btn.warn:hover:not(:disabled) { background: #4a3c14; }
+.btn:hover:not(:disabled) { background: var(--chip-hover); }
+.btn.danger { background: var(--red-btn); color: var(--red-text); border-color: var(--red-line); }
+.btn.danger:hover:not(:disabled) { background: var(--red-hover); }
+.btn.warn { background: var(--amber-fill); color: var(--amber); border-color: var(--amber-edge); }
+.btn.warn:hover:not(:disabled) { background: var(--amber-hover); }
+.btn.primary { background: var(--link); color: var(--panel); border-color: var(--link); font-weight: 600; }
+.btn.primary:hover:not(:disabled) { background: var(--link-hover); }
 .why { color: var(--faint); font-size: 13px; }
+
+/* ---- map: the list as boxes the size of what they hold ------------------------ */
+
+.map { position: relative; width: 100%; height: 100%; min-height: 240px; }
+.tile {
+  position: absolute; overflow: hidden; border: 1px solid var(--panel); border-radius: 4px; padding: 4px 6px;
+  text-align: left; display: flex; flex-direction: column; justify-content: flex-start; gap: 1px;
+  color: var(--fg); font-size: 12px; line-height: 1.25; cursor: pointer;
+}
+.tile:hover { filter: brightness(1.12); }
+:root[data-theme="light"] .tile:hover { filter: brightness(0.96); }
+.tile.open { box-shadow: inset 0 0 0 2px var(--fg); }
+/* Inside the map, which clips nothing but is tight: the ring goes inside. */
+.tile:focus-visible { outline: 2px solid var(--focus); outline-offset: -3px; z-index: 1; }
+.tile .tile-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tile .tile-size { font-family: var(--mono); color: var(--soft); white-space: nowrap; }
+.map-note { color: var(--faint); font-size: 12px; padding: 6px 2px 0; }
 
 /* ---- basket ----------------------------------------------------------------- */
 
@@ -289,7 +488,7 @@ button:focus-visible, input:focus-visible, .card:focus-visible { outline: 2px so
 /* Under the list, inside the panel, so the list above keeps scrolling on its own. */
 .basket {
   flex: none; display: flex; align-items: center; gap: 16px; margin: 0 -20px; padding: 10px 20px;
-  border-top: 1px solid var(--line-strong); background: #17150e;
+  border-top: 1px solid var(--line-strong); background: var(--basket);
 }
 .basket-text { flex: 1; min-width: 0; color: var(--amber); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
@@ -300,32 +499,32 @@ button:focus-visible, input:focus-visible, .card:focus-visible { outline: 2px so
 .how { margin-top: 2px; gap: 6px 8px; }
 .shrink { flex: 1 1 100%; min-width: 0; color: var(--soft); font-size: 13px; }
 
-.quick { border: 1px solid #1f3a2b; background: #101a14; border-radius: 10px; padding: 8px 14px; display: flex; flex-direction: column; }
+.quick { border: 1px solid var(--green-line); background: var(--green-panel); border-radius: 10px; padding: 8px 14px; display: flex; flex-direction: column; }
 .quick-head { display: flex; align-items: baseline; gap: 12px; padding: 2px 0 6px; font-size: 13px; }
-.quick-sub { font-size: 13px; padding: 10px 0 4px; border-top: 1px solid #1a2a20; }
+.quick-sub { font-size: 13px; padding: 10px 0 4px; border-top: 1px solid var(--green-rule); }
 .quick-sub + .quick-row { border-top: 0; }
 .quick-title { color: var(--green); font-weight: 600; font-size: 14px; }
-.quick-row { display: flex; align-items: flex-start; gap: 12px; padding: 7px 0; border-top: 1px solid #1a2a20; }
+.quick-row { display: flex; align-items: flex-start; gap: 12px; padding: 7px 0; border-top: 1px solid var(--green-rule); }
 .quick-row > .pick, .quick-row > svg, .quick-row > .pick-space { margin-top: 2px; }
 .quick-words { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .quick-words .row { gap: 10px; }
 .quick-words .mono { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .steps { margin: 6px 0 2px; padding-left: 20px; color: var(--soft); font-size: 13px; line-height: 1.5; display: flex; flex-direction: column; gap: 4px; }
 .steps li { word-break: break-word; }
-.empty { color: var(--faint); padding: 20px 4px; }
+.empty { color: var(--faint); padding: 20px 4px; display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
 .more { color: var(--faint); font-size: 13px; padding: 4px; }
 
-/* ---- confirmation ----------------------------------------------------------- */
+/* ---- dialogs ------------------------------------------------------------------ */
 
 .overlay {
-  position: fixed; inset: 0; background: rgba(0, 0, 0, 0.6);
+  position: fixed; inset: 0; background: var(--overlay);
   display: flex; align-items: center; justify-content: center; padding: 24px; z-index: 10;
 }
 /* Capped at the overlay's height and scrollable, so a tall dialog (long path, many targets, a zoomed
    small window) never pushes its buttons off-screen; .overlay itself does not scroll. */
 .dialog {
-  width: min(520px, 100%); max-height: 100%; overflow-y: auto; background: #16161a; border: 1px solid var(--line-strong); border-radius: 14px;
-  padding: 24px; display: flex; flex-direction: column; gap: 14px; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);
+  width: min(520px, 100%); max-height: 100%; overflow-y: auto; background: var(--dialog); border: 1px solid var(--line-strong); border-radius: 14px;
+  padding: 24px; display: flex; flex-direction: column; gap: 14px; box-shadow: 0 20px 60px var(--shadow);
 }
 .dialog h2 { margin: 0; font-size: 18px; word-break: break-all; }
 .dialog p { margin: 0; color: var(--soft); line-height: 1.5; word-break: break-word; }
@@ -334,18 +533,50 @@ button:focus-visible, input:focus-visible, .card:focus-visible { outline: 2px so
 /* flex: none keeps the list at its own size (up to 180px, then it scrolls) instead of being the one
    item that shrinks to nothing when the dialog runs out of height. */
 .targets {
-  flex: none; list-style: none; margin: 0; padding: 10px 12px; background: #0e0e10; border: 1px solid var(--line-strong);
+  flex: none; list-style: none; margin: 0; padding: 10px 12px; background: var(--sunken); border: 1px solid var(--line-strong);
   border-radius: 8px; display: flex; flex-direction: column; gap: 6px; max-height: 180px; overflow-y: auto;
 }
 .target { display: flex; align-items: baseline; gap: 16px; }
 .target-text { flex: 1; min-width: 0; color: var(--bright); word-break: break-all; }
 .target-size { font-family: var(--mono); color: var(--soft); white-space: nowrap; }
-.fate { flex: none; font-size: 12px; border-radius: 999px; padding: 0 8px; white-space: nowrap; color: var(--soft); background: #26262c; }
-.fate.bin { color: var(--amber); background: #3a2f10; }
-.fate.gone { color: #fca5a5; background: #3a1616; }
+.fate { flex: none; font-size: 12px; border-radius: 999px; padding: 0 8px; white-space: nowrap; color: var(--soft); background: var(--chip); }
+.fate.bin { color: var(--amber); background: var(--amber-fill); }
+.fate.gone { color: var(--red-text); background: var(--red-fill); }
 .fate.failed { color: var(--red); background: transparent; white-space: normal; flex: 0 1 auto; }
 .bin-line { display: flex; align-items: center; gap: 12px; color: var(--amber); }
 .bin-line span { flex: 1; }
+
+/* Settings: one group per choice. */
+.dialog.settings h2, .dialog.tour h2 { word-break: normal; }
+.setting { border: 0; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.setting legend, .setting > label { font-weight: 600; padding: 0; margin-bottom: 2px; }
+.choices { display: flex; gap: 6px; flex-wrap: wrap; }
+.choices label {
+  display: inline-flex; align-items: center; gap: 8px; border: 1px solid var(--line-strong); border-radius: 8px;
+  padding: 8px 12px; cursor: pointer; color: var(--soft); min-height: 40px;
+}
+.choices label:hover { background: var(--hover); }
+.choices label:has(input:checked) { border-color: var(--focus); color: var(--bright); background: var(--chip); }
+.choices input { accent-color: var(--focus); margin: 0; }
+.setting select {
+  background: var(--sunken); color: var(--fg); border: 1px solid var(--line-strong); border-radius: 8px;
+  padding: 8px 10px; min-height: 40px; max-width: 260px;
+}
+.setting .hint { font-size: 12px; }
+
+/* The first-run tour: a few short screens. */
+.dialog.tour { width: min(560px, 100%); }
+.tour-step { font-size: 12px; color: var(--faint); text-transform: uppercase; letter-spacing: 0.06em; }
+.tour-page { display: flex; flex-direction: column; gap: 12px; }
+.tour-list { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 10px; color: var(--soft); line-height: 1.45; }
+.tour-list li { display: flex; gap: 10px; align-items: baseline; }
+.tour-list .tag, .tour-list .tier { flex: none; min-width: 92px; text-align: center; margin: 0; }
+.tour-list .tier { font-size: 12px; padding: 2px 8px; }
+.tour-actions { display: flex; align-items: center; gap: 10px; margin-top: 6px; }
+.tour-actions .spacer { flex: 1; }
+.dots { display: flex; gap: 6px; }
+.dots span { width: 8px; height: 8px; border-radius: 50%; background: var(--track); }
+.dots span.on { background: var(--focus); }
 
 /* ---- smaller windows -------------------------------------------------------- */
 
@@ -370,4 +601,5 @@ button:focus-visible, input:focus-visible, .card:focus-visible { outline: 2px so
   .cats { flex: 1 1 260px; max-width: 340px; max-height: none; overflow: visible; }
   .detail { flex: 999 1 440px; align-self: auto; overflow: visible; }
   .detail-list { overflow: visible; }
+  .map { height: 360px; }
 }

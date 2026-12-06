@@ -12,6 +12,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::format::{capacity, gb};
+use crate::t;
 
 /// One finished scan of a drive.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -116,7 +117,7 @@ pub struct ProgressWords {
 impl ProgressWords {
     /// "measuring · 38 GB of about 214 GB · 12s · about 40s left".
     pub fn line(&self) -> String {
-        let mut parts = vec!["measuring", &self.amount, &self.elapsed];
+        let mut parts = vec![t!("scan.measuring"), &self.amount, &self.elapsed];
         parts.extend(self.left.as_deref());
         parts.join(" · ")
     }
@@ -128,8 +129,11 @@ impl ProgressWords {
 /// share of the bytes can read 55% after 8 seconds of 52. Folders the drive
 /// counts differently can take the count past what it says is used.
 pub fn progress_words(measured: u64, used: u64, elapsed: Duration, estimate: Option<&Estimate>) -> ProgressWords {
-    let amount =
-        if used > 0 && measured <= used { format!("{} of about {}", rough_gb(measured), capacity(used)) } else { rough_gb(measured) };
+    let amount = if used > 0 && measured <= used {
+        t!("scan.of_about", done = rough_gb(measured), total = capacity(used))
+    } else {
+        rough_gb(measured)
+    };
     ProgressWords { amount, measured: rough_gb(measured), elapsed: elapsed_words(elapsed), left: estimate.map(|e| time_left(e.remaining)) }
 }
 
@@ -142,11 +146,11 @@ pub fn rough_gb(bytes: u64) -> String {
 pub fn elapsed_words(elapsed: Duration) -> String {
     let s = elapsed.as_secs();
     if s < 60 {
-        format!("{s}s")
+        t!("time.secs", s = s)
     } else if s < 3600 {
-        format!("{}m {}s", s / 60, s % 60)
+        t!("time.mins_secs", m = s / 60, s = s % 60)
     } else {
-        format!("{}h {}m", s / 3600, s % 3600 / 60)
+        t!("time.hours_mins", h = s / 3600, m = s % 3600 / 60)
     }
 }
 
@@ -156,14 +160,14 @@ pub fn time_left(remaining: Duration) -> String {
     let secs = remaining.as_secs_f64().ceil() as u64;
     let round_up = |step: u64| secs.div_ceil(step) * step;
     match secs {
-        0 => "almost done".into(),
-        1..=5 => "a few seconds left".into(),
-        6..=59 => format!("about {}s left", round_up(5)),
+        0 => t!("scan.almost_done").into(),
+        1..=5 => t!("scan.seconds_left").into(),
+        6..=59 => t!("scan.left", time = t!("time.secs", s = round_up(5))),
         60..=299 => match round_up(10) {
-            whole if whole % 60 == 0 => format!("about {}m left", whole / 60),
-            rounded => format!("about {}m {}s left", rounded / 60, rounded % 60),
+            whole if whole % 60 == 0 => t!("scan.left", time = t!("time.mins", m = whole / 60)),
+            rounded => t!("scan.left", time = t!("time.mins_secs", m = rounded / 60, s = rounded % 60)),
         },
-        _ => format!("about {}m left", round_up(60) / 60),
+        _ => t!("scan.left", time = t!("time.mins", m = round_up(60) / 60)),
     }
 }
 

@@ -43,6 +43,8 @@ A terminal app and a desktop app for Windows 10 and 11, written in Rust.
 | **Labels with reasons** | Each item is tagged `junk`, `unused`, `system` or `installed app`, or left as yours, with a one-line reason: *rebuilds with npm install*, *installer · not needed once installed*, *hibernation file · powercfg /h off (as administrator) removes it*. |
 | **Last used** | Every item shows when it was last opened or changed, so a folder nobody has touched in two years stands out. A folder is dated by the newest change inside it, and an app's folder by when you last started the app. |
 | **Every drive** | C:, your other internal drives and USB drives each get their own scan. |
+| **Opens at once** | Each drive's last scan is kept, so the apps show it right away (*results from 2 hours ago · refreshing*) while a fresh scan runs. Nothing can be removed until the fresh scan is in. |
+| **Search, sort, types** | Search any list by name, sort it by size, last used or name, and show only videos, archives, installers, disk images or folders. The desktop app also draws the list as a map of boxes sized by what they hold. |
 | **Caches inside apps** | Finds the caches inside app folders and lists each under its app's name: *CapCut cache*, *Discord cache*, *npm cache*. The app stays; only its cache is cleared. |
 | **System data explained** | Splits System data into its parts (page file, hibernation file, previous Windows, Windows Update cache, restore points and more), each with its size and the official way to shrink it. |
 | **Developer quick wins** | Lists the project folders that rebuild (`node_modules`, `target`, `.venv`, build caches) biggest first, and the WSL and Docker disks with the steps to shrink them. |
@@ -50,6 +52,7 @@ A terminal app and a desktop app for Windows 10 and 11, written in Rust.
 | **Several at once** | Mark items in the terminal (`m`, then `x`) or tick them into the desktop app's basket, confirm once, and see how much space the drive got back. |
 | **A next step everywhere** | Installed apps get an **Uninstall** button that opens their own uninstaller. Unreadable folders get **Restart as administrator**, and System data opens Storage Sense or Disk Cleanup. |
 | **Terminal or window** | A keyboard-and-mouse terminal app, and a desktop app with an installer. Both use the same core and the same safety rules. |
+| **English and French** | Both apps follow the Windows display language, or `--lang en` / `--lang fr`. The desktop app follows the Windows light or dark theme, or keeps your choice from Settings; the terminal app has `--light`. |
 | **Small and quick** | The terminal app is one `.exe` with no runtime to install. Folders are measured in parallel. |
 | **Scriptable** | `--plain` prints a text summary and `--json` prints it as JSON, for scripts and reports. |
 | **Try it without risk** | `--demo` opens a made-up PC; `--dry-run` scans your real disk but only pretends to clear. |
@@ -117,6 +120,8 @@ spacehound --plain      # print a text summary and exit
 spacehound --json       # print the summary as JSON and exit
 spacehound --drives     # list the drives and exit
 spacehound --drive D    # start on drive D: (its number, letter, label or any path on it)
+spacehound --light      # colors for a light terminal background
+spacehound --lang fr    # words in French (en for English); without it, the Windows language
 spacehound --help       # show the options
 spacehound --version    # show the version
 ```
@@ -131,12 +136,15 @@ spacehound --version    # show the version
 | `←` / `h` / `Esc` | | go up a level |
 | `g` | | jump to the culprit |
 | `f` | show only junk and unused | show only junk and unused |
+| `/` | | search names: type, `Enter` keeps it, `Esc` clears it |
+| `s` | | sort by size, last used (oldest first) or name |
+| `t` | | show one type only: videos, archives, installers, disk images or folders |
 | `o` / `Space` | | show in Explorer |
 | `Del` / `Backspace` / `d` | | move to the Recycle Bin, or delete for good in Caches and the Recycle Bin (press twice). A cache is deleted for good wherever it is opened from |
 | `m` | | mark or unmark the item |
 | `x` | remove everything marked (press twice) | remove everything marked (press twice) |
 | `u` | | uninstall an installed app with its own uninstaller, or open *Settings › Apps* (press twice) |
-| `s` / `n` | | open Storage Sense / Disk Cleanup, on a part of System data that names it |
+| `s` / `n` | | open Storage Sense / Disk Cleanup, in System data's parts, on a part that names it |
 | `a` | start again as administrator, when some folders could not be read (press twice) | the same |
 | `c` | clear Caches or empty the Recycle Bin (press twice) | the same, while the list shows Caches or the Recycle Bin itself (not a folder inside) |
 | `v` / `V` / `1`–`9` | next / previous / drive 1–9 | next / previous / drive 1–9 |
@@ -149,6 +157,10 @@ Drives are numbered as `spacehound --drives` lists them.
 
 The mouse works too: the drive names, the disk meter, categories, rows, the breadcrumb and every action on screen are clickable, and the wheel scrolls.
 
+At start and when you switch drives, the terminal app shows the drive's last scan at once (*results from 2 hours ago · refreshing*) and measures again behind it. Until the new scan is in, removing and clearing are refused. `r` always measures afresh.
+
+On a light terminal background, start with `--light`. It is picked on its own when the terminal sets `COLORFGBG`; Windows Terminal does not, so there you need the flag.
+
 ### Desktop app
 
 The desktop app shows the same scan in a window. If its usual size does not fit your screen, it opens maximized. Click a drive on the left, then a category or a block of the disk bar. Click an item to see its details and actions; double-click a folder, or press **Open**, to look inside. Each item has **Show in Explorer**, folders also have **Open**, and when an item may be removed there is **Move to Recycle Bin** (or **Delete for good** in Caches and the Recycle Bin). The **Junk & unused** filter hides everything else, and the green button at the top clears everything that is safe to clear.
@@ -158,10 +170,14 @@ The desktop app shows the same scan in a window. If its usual size does not fit 
 - Selecting **System data** shows its parts instead of files, each with what it is and how to shrink it, and a button for Storage Sense or Disk Cleanup where they help.
 - Selecting **Developer** shows the quick wins first: project folders that rebuild, to tick, and the WSL and Docker disks with **How to shrink**.
 - When folders could not be read, the banner has **Restart as administrator**. After something goes to the Recycle Bin, a banner says how much is in it, with **Empty Recycle Bin**.
+- Above every list, search by name, pick an order in **Sort** (size, last used or name) and click the chips to show only videos, archives, installers, disk images or folders. **Map** draws the list as boxes sized by what they hold; click a folder to open it.
+- The first time it shows a drive, the app opens with that drive's last scan and an amber banner (*Results from 2 hours ago · refreshing*). Ticking and removing wait until the fresh scan is in.
+- The gear opens **Settings**: the theme (*System* follows Windows, or *Light* or *Dark*) and the language (English or Français). Without a choice, the language follows Windows.
+- A short tour explains the labels and what is never touched on first launch. The **?** button opens it again.
 - Every removal opens a confirmation dialog first. *Cancel* has the focus.
 - The **Dry run** checkbox makes removals only pretend, and a banner stays at the top while it is on. Started with `--dry-run`, dry run stays on for the whole session.
 - To try it on the demo PC, run `& "$env:LOCALAPPDATA\spacehound\spacehound-desktop.exe" --demo` in PowerShell (that is where the setup `.exe` installs it).
-- `↑` `↓` move through the list, `Home` `End` jump to the first or last item, and `Enter` opens one.
+- `↑` `↓` move through the list, `Home` `End` jump to the first or last item, and `Enter` opens one. `Ctrl+F` jumps to the search, and on the disk bar the arrow keys move between categories. Every button has a name for screen readers.
 - `Backspace` or `Alt+←` goes up one folder. (In the terminal app, `Backspace` removes instead; use `←` or `Esc` to go up there.)
 
 ## How it works
@@ -245,6 +261,7 @@ spacehound deletes files, so the rules are strict. Both apps share them, because
 - **Caches and Recycle Bin items** are deleted for good. Apps rebuild caches when they need them. Files an app is still using are left alone. A cache inside an app is emptied and its folder kept, wherever it is opened from.
 - **Everything else** goes to the Recycle Bin, the same way Explorer's Delete does, so you can restore it. If Windows would have to delete something for good (for example, too big for the bin), it asks first. The space comes back once the bin is emptied, and both apps say so.
 - Every removal needs a second keypress or a click in a confirmation dialog, and every item is checked again right before it is removed. Removing several items at once confirms once for all, with each item listed.
+- While the apps show a drive's last scan from an earlier run, nothing can be removed or cleared: they wait for the fresh scan, so nothing is removed on the strength of old sizes.
 
 **What it opens, and only when you ask**
 
@@ -272,7 +289,7 @@ spacehound deletes files, so the rules are strict. Both apps share them, because
 
 spacehound makes no network requests of its own: it sends no telemetry and does not check for updates. The desktop app's window is only allowed to talk to the app itself.
 
-On your PC, it reads (and never changes) Windows' list of installed programs and their uninstall commands, the Start menu's record of when each program was last started, to label and date app folders, and the list of WSL distributions, to find their disks. It keeps one small file of its own, `%LOCALAPPDATA%\spacehound\scans.json`, which keeps how long the last scan of each drive took and how much it measured.
+On your PC, it reads (and never changes) Windows' list of installed programs and their uninstall commands, the Start menu's record of when each program was last started, to label and date app folders, and the list of WSL distributions, to find their disks. It keeps a few small files of its own in `%LOCALAPPDATA%\spacehound`: `scans.json`, which keeps how long the last scan of each drive took and how much it measured; one `scan-<volume serial>.json` per drive with that drive's last finished scan (sizes, and the names and paths of its biggest items), so the apps can open with it at once; and, for the desktop app, `settings.json` with the theme, the language and whether the tour was seen. Deleting them is safe: spacehound just starts afresh.
 
 ## FAQ
 
@@ -309,7 +326,7 @@ The installers are not code-signed yet, so SmartScreen does not recognize them. 
 <details>
 <summary><b>How is the desktop app different from the terminal app?</b></summary>
 
-They show the same scan, categories, labels and culprits, and follow the same safety rules. The terminal app is a single `.exe` that runs in any terminal and adds `--plain`, `--json` and `--drives` for scripts. The desktop app has an installer, a window, and confirmation dialogs instead of a second keypress.
+They show the same scan, categories, labels and culprits, and follow the same safety rules. The terminal app is a single `.exe` that runs in any terminal and adds `--plain`, `--json` and `--drives` for scripts. The desktop app has an installer, a window, a map view, a light theme that follows Windows, and confirmation dialogs instead of a second keypress.
 </details>
 
 ## Roadmap
@@ -344,6 +361,8 @@ crates/
     developer.rs   project folders that rebuild, WSL and Docker disks
     launches.rs    when each program was last started
     history.rs     how long the last scan of each drive took
+    saved.rs       each drive's last finished scan, to open with at once
+    i18n.rs        English and French words (the catalogs are in i18n/)
     browse.rs      folder listing, culprits, last-used dates, reveal, remove
     clean.rs       clearing a whole category
     recycle.rs     reading the Recycle Bin
@@ -364,8 +383,9 @@ crates/
     src/           the Rust side, calling into core
       main.rs      the commands the window may call
       engine.rs    state and actions, mirroring the terminal app
-      engine/      the view the window draws, and the basket
+      engine/      the view the window draws, the basket, search and sort
       shell.rs     opening uninstallers, Settings and spacehound as administrator
+      settings.rs  the theme, language and tour, kept between runs
     ui/            the window: plain HTML, CSS and JavaScript, no build step
 ```
 

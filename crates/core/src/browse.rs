@@ -9,8 +9,9 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
 
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 
-use crate::apps::{HOLDS_APP_REFUSAL, HOLDS_APPS_REFUSAL, INSTALLED_REFUSAL, INSTALLER_CACHE_REFUSAL, is_installer_cache};
+use crate::apps::{holds_app_refusal, holds_apps_refusal, installed_refusal, installer_cache_refusal, is_installer_cache};
 use crate::categories::CategoryId;
 use crate::classify::{Usage, UsageKind, is_whole};
 use crate::launches::{self, Launch};
@@ -19,6 +20,7 @@ use crate::paths::{at_or_inside, inside, key};
 use crate::recycle;
 use crate::scan::{Item, dir_size, modified_ms};
 use crate::sys::{self, file_bytes, is_link, is_link_path};
+use crate::{t, tn};
 
 /// Folder sizes measured on the way to a culprit. Opening one of those
 /// folders later reuses them, so diving in is instant.
@@ -166,7 +168,7 @@ pub fn list_folder(path: &Path) -> ListHandle {
 
 // ---- culprits -------------------------------------------------------------------
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Culprit {
     /// Folders, then maybe one file, each holding most of the one before it.
     /// Empty when the space is spread out.
@@ -367,17 +369,13 @@ pub fn cannot_remove(path: &Path, layout: &Layout) -> Option<String> {
         return Some(why.into());
     }
     if !layout.is_known(&target) && !layout.is_named_root(&target) {
-        return Some("Outside the folders spacehound looks at.".into());
+        return Some(t!("refuse.outside").into());
     }
     if layout.through_link(&target) {
-        return Some(LINK_REFUSAL.into());
+        return Some(t!("refuse.link").into());
     }
     None
 }
-
-const LINK_REFUSAL: &str = "It is reached through a junction or link · spacehound leaves it alone.";
-const SEALED_REFUSAL: &str =
-    "It is inside a folder that keeps your keys, browser profiles or Windows settings · spacehound leaves what is inside alone.";
 
 /// Why removing this path could take more than the item itself, or reach
 /// into a sealed folder (keys, browser profiles), or None. Checked again
@@ -387,25 +385,25 @@ pub fn risky(path: &Path, layout: &Layout) -> Option<&'static str> {
     // A named root is a cache listed as one item ("CapCut cache"): nothing
     // needs the folder, and removing it as an item empties it.
     if layout.is_protected(&target) && !layout.is_named_root(&target) {
-        return Some("Windows or your account needs this folder.");
+        return Some(t!("refuse.needed"));
     }
     // Same order as the labels, so the label and the refusal say the same thing.
     if is_installer_cache(&target) {
-        return Some(INSTALLER_CACHE_REFUSAL);
+        return Some(installer_cache_refusal());
     }
     if layout.apps().app_at(&target).is_some() {
-        return Some(INSTALLED_REFUSAL);
+        return Some(installed_refusal());
     }
     if layout.is_sealed_in(&target) {
-        return Some(SEALED_REFUSAL);
+        return Some(t!("refuse.sealed"));
     }
     if layout.holds_needed(&target) {
-        return Some("It holds folders Windows or your account needs.");
+        return Some(t!("refuse.holds_needed"));
     }
     let held = layout.apps().apps_in(path);
     if let Some(first) = held.first() {
         let one = held.iter().all(|app| app.name == first.name);
-        return Some(if one { HOLDS_APP_REFUSAL } else { HOLDS_APPS_REFUSAL });
+        return Some(if one { holds_app_refusal() } else { holds_apps_refusal() });
     }
     // A folder around caches listed on their own (a leftover app folder in
     // AppData holding its old `Cache`) goes whole, caches and all: what
@@ -413,10 +411,10 @@ pub fn risky(path: &Path, layout: &Layout) -> Option<&'static str> {
     // out of Caches too. Any other root inside (a category's own folder)
     // would go with it unseen.
     if layout.holds_root(&target) && !layout.holds_only_named_roots(&target) {
-        return Some("It holds folders spacehound measures on their own · remove things inside them instead.");
+        return Some(t!("refuse.holds_roots"));
     }
     if has_odd_name(path) {
-        return Some("Its name ends in a dot or a space, which Windows reads as another name · spacehound leaves it alone.");
+        return Some(t!("refuse.odd_name"));
     }
     None
 }
@@ -467,7 +465,7 @@ pub fn move_to_recycle_bin(path: &Path, layout: &Layout) -> Result<(), String> {
         return Err(why);
     }
     if via_link(path) {
-        return Err("it is reached through a junction or link".into());
+        return Err(t!("error.link").into());
     }
     crate::sys::recycle(path)
 }
@@ -504,7 +502,7 @@ pub enum Deleted {
     /// app holds open. `freed` bytes went.
     Partly {
         freed: u64,
-        /// Why each thing left was left: [`crate::clean::IN_USE`] and the like.
+        /// Why each thing left was left: [`crate::clean::in_use()`] and the like.
         left: Vec<&'static str>,
     },
 }
@@ -517,11 +515,9 @@ impl Deleted {
         let mut whys = left.clone();
         whys.sort_unstable();
         whys.dedup();
-        let items = if count == 1 { "1 item".to_string() } else { format!("{count} items") };
-        let stay = if count == 1 { "stays" } else { "stay" };
         Some(match whys.as_slice() {
-            [why] => format!("{items} {why} {stay}"),
-            _ => format!("{items} {stay} ({})", whys.join(", ")),
+            [why] => tn!("left.one_why", count, why = why),
+            _ => tn!("left.whys", count, whys = whys.join(", ")),
         })
     }
 }
@@ -535,19 +531,19 @@ pub fn delete_for_good(path: &Path, category: CategoryId, layout: &Layout) -> Re
         return empty_named_root(path, layout);
     }
     if !deletes_for_good(category) || !layout.inside_category(category, path) {
-        return Err("only caches and things in the Recycle Bin are deleted for good".into());
+        return Err(t!("error.not_for_good").into());
     }
     if let Some(why) = cannot_remove(path, layout) {
         return Err(why);
     }
     if via_link(path) {
-        return Err("it is reached through a junction or link".into());
+        return Err(t!("error.link").into());
     }
     let gone = remove_all(path);
     if category == CategoryId::Trash {
         drop_record(path, layout);
     }
-    if gone { Ok(Deleted::All) } else { Err("some of it is in use".into()) }
+    if gone { Ok(Deleted::All) } else { Err(t!("error.in_use").into()) }
 }
 
 /// Empties a cache listed as one item ("CapCut cache"), keeping the folder
@@ -560,7 +556,7 @@ fn empty_named_root(path: &Path, layout: &Layout) -> Result<Deleted, String> {
         return Err(why);
     }
     if via_link(path) {
-        return Err("it is reached through a junction or link".into());
+        return Err(t!("error.link").into());
     }
     let items = crate::clean::plan_folder(path, CategoryId::Caches, &[], layout);
     let result = crate::clean::clean(CategoryId::Caches, &items, layout, false, |_, _| {});
@@ -569,7 +565,7 @@ fn empty_named_root(path: &Path, layout: &Layout) -> Result<Deleted, String> {
     } else if result.freed > 0 {
         Ok(Deleted::Partly { freed: result.freed, left: result.skipped.iter().map(|s| s.why).collect() })
     } else {
-        Err("some of it is in use".into())
+        Err(t!("error.in_use").into())
     }
 }
 
@@ -753,12 +749,12 @@ mod tests {
             InstalledApp { name: "Discord".into(), folder: local.join("Discord"), uninstall: None },
         ]);
         let l = layout(base, vec![Root::new(local.clone(), CategoryId::Apps)], vec![]).with_apps(Arc::new(apps));
-        let refused = |path: PathBuf| assert_eq!(cannot_remove(&path, &l).as_deref(), Some(INSTALLED_REFUSAL), "{}", path.display());
+        let refused = |path: PathBuf| assert_eq!(cannot_remove(&path, &l).as_deref(), Some(installed_refusal()), "{}", path.display());
         refused(local.join("CapCut"));
         refused(local.join("CapCut\\Apps"));
         refused(local.join("discord"));
         assert!(move_to_recycle_bin(&local.join("CapCut"), &l).is_err());
-        assert_eq!(risky(&local.join("Discord"), &l), Some(INSTALLED_REFUSAL));
+        assert_eq!(risky(&local.join("Discord"), &l), Some(installed_refusal()));
         // Its cache, and anything inside the app's own folder, stay removable.
         assert!(cannot_remove(&local.join("CapCut\\User Data\\Cache"), &l).is_none());
         assert!(cannot_remove(&local.join("CapCut\\User Data"), &l).is_none());
@@ -784,22 +780,22 @@ mod tests {
         ]);
         let l = layout(base, vec![Root::new(base.to_path_buf(), CategoryId::Documents)], vec![]).with_apps(Arc::new(apps.clone()));
         let refusal = |path: PathBuf| cannot_remove(&path, &l);
-        assert_eq!(refusal(tools.clone()).as_deref(), Some(HOLDS_APPS_REFUSAL));
-        assert_eq!(refusal(tools.join("Viewer")).as_deref(), Some(HOLDS_APP_REFUSAL), "holds Viewer\\bin, is not named after it");
-        assert_eq!(refusal(tools.join("Editor")).as_deref(), Some(INSTALLED_REFUSAL));
+        assert_eq!(refusal(tools.clone()).as_deref(), Some(holds_apps_refusal()));
+        assert_eq!(refusal(tools.join("Viewer")).as_deref(), Some(holds_app_refusal()), "holds Viewer\\bin, is not named after it");
+        assert_eq!(refusal(tools.join("Editor")).as_deref(), Some(installed_refusal()));
         for path in [cache.clone(), cache.join("{1}"), cache.join("{1}\\vc_redist.x64.exe")] {
-            assert_eq!(refusal(path.clone()).as_deref(), Some(INSTALLER_CACHE_REFUSAL), "{}", path.display());
+            assert_eq!(refusal(path.clone()).as_deref(), Some(installer_cache_refusal()), "{}", path.display());
         }
         // The label agrees: an app only where the refusal says it is one.
         let label = |path: &Path| {
             let item = Item { path: path.to_path_buf(), size: 1, dir: true };
             classify_with(&item, CategoryId::Documents, None, now_ms(), &apps).reason
         };
-        assert_eq!(label(&tools.join("Editor")), crate::apps::INSTALLED_REASON);
-        assert_ne!(label(&tools), crate::apps::INSTALLED_REASON);
-        assert_ne!(label(&tools.join("Viewer")), crate::apps::INSTALLED_REASON);
-        assert_eq!(label(&cache), crate::apps::INSTALLER_CACHE_REASON);
-        assert_eq!(label(&cache.join("{2}")), crate::apps::INSTALLER_CACHE_REASON);
+        assert_eq!(label(&tools.join("Editor")), crate::apps::installed_reason());
+        assert_ne!(label(&tools), crate::apps::installed_reason());
+        assert_ne!(label(&tools.join("Viewer")), crate::apps::installed_reason());
+        assert_eq!(label(&cache), crate::apps::installer_cache_reason());
+        assert_eq!(label(&cache.join("{2}")), crate::apps::installer_cache_reason());
     }
 
     #[test]
@@ -843,7 +839,7 @@ mod tests {
         .seal(vec![home.join(".ssh"), home.join(".gnupg"), chrome.clone(), local.join("Microsoft")]);
         let refused = |path: PathBuf| {
             let why = cannot_remove(&path, &l).unwrap_or_else(|| panic!("{} should be refused", path.display()));
-            assert_eq!(why, SEALED_REFUSAL, "{}", path.display());
+            assert_eq!(why, t!("refuse.sealed"), "{}", path.display());
         };
         refused(home.join(".ssh\\id_ed25519"));
         refused(home.join(".gnupg\\private-keys-v1.d\\ABC.key"));
@@ -915,7 +911,7 @@ mod tests {
         assert_eq!(cannot_remove(&local.join("Televzr"), &l), None);
         assert_eq!(risky(&local.join("Televzr"), &l), None);
         // Installed, it is the app's, whatever caches it holds.
-        assert_eq!(cannot_remove(&local.join("Chatty"), &l).as_deref(), Some(INSTALLED_REFUSAL));
+        assert_eq!(cannot_remove(&local.join("Chatty"), &l).as_deref(), Some(installed_refusal()));
         let why = cannot_remove(&local.join("Mixed"), &l).unwrap();
         assert!(why.contains("measures on their own"), "{why}");
     }
@@ -937,7 +933,7 @@ mod tests {
         // The running app holds its index open.
         let held = fs::OpenOptions::new().read(true).share_mode(0).open(cache.join("index")).unwrap();
         let done = delete_for_good(&cache, CategoryId::Caches, &l).unwrap();
-        assert_eq!(done, Deleted::Partly { freed: 9_000, left: vec![crate::clean::IN_USE] });
+        assert_eq!(done, Deleted::Partly { freed: 9_000, left: vec![crate::clean::in_use()] });
         assert_eq!(done.left_words().as_deref(), Some("1 item in use stays"));
         assert!(!cache.join("Cache_Data").exists() && cache.join("index").exists());
         // All of it in use: nothing went, which is a failure.

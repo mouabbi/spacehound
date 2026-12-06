@@ -35,6 +35,16 @@ pub enum Cmd {
     PrevDrive,
     Drive(usize),
     Rescan,
+    /// Opens the search line.
+    Search,
+    /// Closes the search line, keeping its filter.
+    CloseSearch,
+    /// Empties the search: the whole list again.
+    ClearSearch,
+    /// The next order of the list.
+    Sort,
+    /// The next type of item to show.
+    Type,
     Help,
     Quit,
 }
@@ -45,6 +55,11 @@ pub fn run(app: &mut App, cmd: Cmd) {
         Cmd::Help => app.help = !app.help,
         Cmd::Rescan => app.rescan(),
         Cmd::Filter => app.toggle_junk_only(),
+        Cmd::Search => app.open_search(),
+        Cmd::CloseSearch => app.close_search(),
+        Cmd::ClearSearch => app.clear_search(),
+        Cmd::Sort => app.cycle_sort(),
+        Cmd::Type => app.cycle_type(),
         Cmd::NextDrive => app.next_drive(1),
         Cmd::PrevDrive => app.next_drive(-1),
         Cmd::Drive(index) => {
@@ -67,7 +82,8 @@ fn sidebar(app: &mut App, cmd: Cmd) {
         Cmd::Down => app.move_category(1),
         Cmd::Open | Cmd::Tab => app.set_pane(Pane::List),
         Cmd::Clear => {
-            if app.can_clear(app.selected) {
+            // While refreshing, press says why it waits.
+            if app.worth_clearing(app.selected) {
                 app.press(app.selected);
             } else if let Some(id) = app.suggestion() {
                 app.press(id);
@@ -95,17 +111,22 @@ fn list(app: &mut App, cmd: Cmd) {
         Cmd::Mark => app.toggle_mark(),
         Cmd::Uninstall => app.uninstall(),
         Cmd::Tool(tool) => app.open_tool(tool),
-        Cmd::Clear if app.stack.is_empty() && app.can_clear(app.selected) => app.press(app.selected),
+        Cmd::Clear if app.stack.is_empty() && app.worth_clearing(app.selected) => app.press(app.selected),
         _ => {}
     }
 }
 
 pub fn key(app: &mut App, event: KeyEvent) {
     let ctrl = event.modifiers.contains(KeyModifiers::CONTROL);
-    if ctrl && matches!(event.code, KeyCode::Char('c') | KeyCode::Char('C')) {
+    let alt = event.modifiers.contains(KeyModifiers::ALT);
+    if ctrl && !alt && matches!(event.code, KeyCode::Char('c') | KeyCode::Char('C')) {
         return run(app, Cmd::Quit);
     }
-    if ctrl || event.modifiers.contains(KeyModifiers::ALT) {
+    // AltGr arrives as Ctrl+Alt: on a French or German keyboard it types \ @ and others into a search.
+    if app.searching && !app.help && (ctrl == alt) {
+        return search_key(app, event.code);
+    }
+    if ctrl || alt {
         return;
     }
     // The list of keys covers the view: ?, q and Esc close it, nothing else acts.
@@ -119,6 +140,13 @@ pub fn key(app: &mut App, event: KeyEvent) {
         KeyCode::Char('q') => Cmd::Quit,
         KeyCode::Char('r') => Cmd::Rescan,
         KeyCode::Char('f') => Cmd::Filter,
+        KeyCode::Char('/') => Cmd::Search,
+        // In System data's parts, s opens Storage Sense, which shrinks some of them; they have no order to change.
+        KeyCode::Char('s') if app.system_view() => Cmd::Tool(Tool::StorageSense),
+        KeyCode::Char('s') => Cmd::Sort,
+        KeyCode::Char('t') => Cmd::Type,
+        // Esc empties a search before it goes back.
+        KeyCode::Esc if !app.search.is_empty() => Cmd::ClearSearch,
         KeyCode::Char('v') => Cmd::NextDrive,
         KeyCode::Char('V') => Cmd::PrevDrive,
         KeyCode::Char(d @ '1'..='9') => Cmd::Drive(d as usize - '1' as usize),
@@ -138,13 +166,28 @@ pub fn key(app: &mut App, event: KeyEvent) {
         KeyCode::Char('m') => Cmd::Mark,
         KeyCode::Char('x') => Cmd::RemoveMarked,
         KeyCode::Char('u') => Cmd::Uninstall,
-        KeyCode::Char('s') => Cmd::Tool(Tool::StorageSense),
         KeyCode::Char('n') => Cmd::Tool(Tool::DiskCleanup),
         KeyCode::Char('a') => Cmd::Admin,
         KeyCode::Char('?') => Cmd::Help,
         _ => return,
     };
     run(app, cmd);
+}
+
+/// Keys while the search line is open: characters type into it, the arrows
+/// still move through the list. Enter keeps the search, Esc empties it.
+fn search_key(app: &mut App, code: KeyCode) {
+    match code {
+        KeyCode::Char(c) => app.type_search(c),
+        KeyCode::Backspace => app.erase_search(),
+        KeyCode::Enter => app.close_search(),
+        KeyCode::Esc => app.clear_search(),
+        KeyCode::Up => app.move_row(-1),
+        KeyCode::Down => app.move_row(1),
+        KeyCode::PageUp => app.move_row(-10),
+        KeyCode::PageDown => app.move_row(10),
+        _ => {}
+    }
 }
 
 pub fn mouse(app: &mut App, ui: &Ui, event: MouseEvent) {
@@ -220,5 +263,36 @@ mod tests {
         assert!(!app.help);
         press(&mut app, KeyCode::Char('q'));
         assert!(app.quit);
+    }
+
+    #[test]
+    fn the_search_line_takes_altgr_but_ctrl_c_still_quits() {
+        let mut app = App::new(Options { demo: true, dry_run: false, drive: None });
+        app.select(CategoryId::Documents, Pane::List);
+        press(&mut app, KeyCode::Char('/'));
+        // AltGr+è types \ on a French keyboard: Windows sends it as Ctrl+Alt.
+        key(&mut app, KeyEvent::new(KeyCode::Char('\\'), KeyModifiers::CONTROL | KeyModifiers::ALT));
+        // Alt alone is not typing.
+        key(&mut app, KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
+        press(&mut app, KeyCode::Char('d'));
+        assert_eq!(app.search, "\\d");
+        assert!(app.searching && !app.quit && app.confirm.is_none(), "d typed, not remove");
+        key(&mut app, KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn backspace_on_an_empty_search_closes_it() {
+        let mut app = App::new(Options { demo: true, dry_run: false, drive: None });
+        app.select(CategoryId::Documents, Pane::List);
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Char('a'));
+        press(&mut app, KeyCode::Backspace);
+        assert!(app.searching);
+        press(&mut app, KeyCode::Backspace);
+        assert!(!app.searching);
+        // The keys act again.
+        press(&mut app, KeyCode::Char('f'));
+        assert!(app.junk_only);
     }
 }

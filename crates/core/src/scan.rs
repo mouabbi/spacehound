@@ -5,11 +5,11 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use rayon::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::categories::{CategoryId, PerCategory};
 use crate::developer::{self, DevFolder};
@@ -17,9 +17,10 @@ use crate::drives::{Space, disk_space};
 use crate::history::{self, Estimate, PastScan};
 use crate::layout::Layout;
 use crate::paths::{inside, key, name};
-use crate::sys::{file_bytes, is_link};
+use crate::saved::{self, SavedScan};
+use crate::sys::list_dir;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Item {
     pub path: PathBuf,
     pub size: u64,
@@ -147,27 +148,25 @@ type Noted = Mutex<Vec<DevFolder>>;
 /// is given. Nothing inside a noted folder is noted again: a node_modules
 /// holds hundreds more.
 fn measure_dir(path: &Path, cancel: &AtomicBool, noted: Option<&Noted>) -> Measure {
-    let entries = match fs::read_dir(path) {
-        Ok(entries) => entries,
-        Err(error) => return Measure { bytes: 0, denied: error.kind() == ErrorKind::PermissionDenied, newest: None },
-    };
+    if cancel.load(Ordering::Relaxed) {
+        return Measure { bytes: 0, denied: false, newest: None };
+    }
     let mut bytes = 0;
     let mut newest = None;
     let mut folders = Vec::new();
-    for entry in entries.flatten() {
-        if cancel.load(Ordering::Relaxed) {
-            break;
+    let listed = list_dir(path, |entry| {
+        if entry.is_link() {
+            return;
         }
-        let Ok(md) = entry.metadata() else { continue };
-        if is_link(&md) {
-            continue;
-        }
-        newest = newest.max(modified_ms(&md));
-        if md.is_dir() {
-            folders.push(entry.path());
+        newest = newest.max(entry.modified_ms());
+        if entry.is_dir() {
+            folders.push(entry.path_in(path));
         } else {
-            bytes += file_bytes(&md);
+            bytes += entry.bytes();
         }
+    });
+    if let Err(error) = listed {
+        return Measure { bytes: 0, denied: error.kind() == ErrorKind::PermissionDenied, newest: None };
     }
     let (inner, inner_newest) = folders
         .par_iter()
@@ -218,37 +217,33 @@ fn measure_without_roots(
     cancel: &AtomicBool,
     noted: Option<&Noted>,
 ) -> Around {
-    let entries = match fs::read_dir(path) {
-        Ok(entries) => entries,
-        Err(error) => {
-            let measure = Measure { bytes: 0, denied: error.kind() == ErrorKind::PermissionDenied, newest: None };
-            return Around { measure, inner: Vec::new() };
-        }
-    };
     let mut bytes = 0;
     let mut newest = None;
     let mut folders = Vec::new();
     let mut holders = Vec::new();
     let mut roots = Vec::new();
-    for entry in entries.flatten() {
-        let Ok(md) = entry.metadata() else { continue };
-        if is_link(&md) {
-            continue;
+    let listed = list_dir(path, |entry| {
+        if entry.is_link() {
+            return;
         }
-        newest = newest.max(modified_ms(&md));
-        let child = entry.path();
-        if !md.is_dir() {
-            bytes += file_bytes(&md);
-            continue;
+        newest = newest.max(entry.modified_ms());
+        if !entry.is_dir() {
+            bytes += entry.bytes();
+            return;
         }
+        let child = entry.path_in(path);
         let child_key = key(&child);
         if layout.is_root(&child_key) {
             if let Some((path, category)) = held.iter().find(|(p, _)| key(p) == child_key) {
                 roots.push((path.clone(), *category));
             }
-            continue;
+            return;
         }
         if layout.holds_root(&child_key) { holders.push(child) } else { folders.push(child) }
+    });
+    if let Err(error) = listed {
+        let measure = Measure { bytes: 0, denied: error.kind() == ErrorKind::PermissionDenied, newest: None };
+        return Around { measure, inner: Vec::new() };
     }
     let parts: Vec<Measure> = folders.par_iter().map(|f| measure_noting(f, cancel, noted)).collect();
     let mut inner: Vec<Inner> =
@@ -373,12 +368,37 @@ fn hand_named_roots_to_their_folders(layout: &Layout, units: &mut Vec<Unit>) {
     }
 }
 
-/// Starts measuring a drive on background threads.
+/// The threads that list folders, twice as many as the processors (at
+/// least 4, at most 16). Listing a folder Windows has not cached yet, as on
+/// the first scan after starting the PC, mostly waits on the disk: more
+/// threads keep more requests in flight. Once everything is cached the
+/// processors are the limit, and more threads than this only queue for the
+/// same locks inside Windows. None when the threads cannot be made: the
+/// work then runs on rayon's shared threads.
+fn walkers() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get() * 2).clamp(4, 16);
+        rayon::ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("spacehound-walker-{i}")).build().ok()
+    })
+    .as_ref()
+}
+
+/// Runs `work` on the [`walkers`], so every folder it measures in parallel does too.
+fn on_walkers<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+    match walkers() {
+        Some(pool) => pool.install(work),
+        None => work(),
+    }
+}
+
+/// Starts measuring a drive on background threads. A real drive's finished
+/// scan is kept (see [`saved`]) so the apps can open with it next time.
 pub fn start_scan(layout: &Layout) -> ScanHandle {
     let handle = ScanHandle::new();
     let layout = layout.clone();
     let worker = handle.clone();
-    std::thread::spawn(move || run(&layout, &worker));
+    std::thread::spawn(move || on_walkers(|| run(&layout, &worker)));
     handle
 }
 
@@ -456,6 +476,7 @@ fn run(layout: &Layout, handle: &ScanHandle) {
     // may not read.
     let after = disk_space(&layout.drive);
     let mut measured = 0;
+    let mut kept = None;
     handle.update(|s| {
         if after.total > 0 {
             s.space = after;
@@ -464,57 +485,63 @@ fn run(layout: &Layout, handle: &ScanHandle) {
         let rest = s.unmeasured();
         s.sizes[CategoryId::System.index()] += rest;
         s.current.clear();
-        s.phase = Phase::Done;
+        if layout.remembers_scans() {
+            kept = Some(SavedScan::new(s, layout.drive.letter, saved::now_ms()));
+        }
     });
-    if layout.remembers_scans() {
+    // Kept before the scan says it is done: `spacehound --json` exits the
+    // moment it is, which would stop this thread halfway through writing.
+    if let Some(kept) = kept {
         history::remember_scan(layout.drive.letter, PastScan { seconds: started.elapsed().as_secs_f64(), bytes: measured });
+        saved::save(&layout.drive, &kept);
     }
+    handle.update(|s| s.phase = Phase::Done);
 }
 
 /// Lists a folder: loose files are counted at once, each subfolder is queued
 /// to be measured. Subfolders that hold another root are opened instead, so
 /// the inner root is not counted twice.
 fn expand(layout: &Layout, handle: &ScanHandle, path: &Path, category: CategoryId, hidden: Option<CategoryId>, units: &mut Vec<Unit>) {
+    if handle.cancelled() {
+        return;
+    }
     let parent = key(path);
-    let entries = match fs::read_dir(path) {
-        Ok(entries) => entries,
-        Err(error) => {
-            if error.kind() == ErrorKind::PermissionDenied && category != CategoryId::System {
-                handle.update(|s| s.blocked.push(path.to_path_buf()));
-            }
-            return;
-        }
-    };
     let mut files = Vec::new();
-    for entry in entries.flatten() {
-        if handle.cancelled() {
+    let mut inner = Vec::new();
+    let listed = list_dir(path, |entry| {
+        if entry.is_link() {
             return;
         }
-        let child = entry.path();
+        let child = entry.path_in(path);
         let child_key = key(&child);
         if layout.is_root(&child_key) || layout.skip(&child_key) {
-            continue;
+            return;
         }
-        let Ok(md) = entry.metadata() else { continue };
-        if is_link(&md) {
-            continue;
-        }
-        let Some(kind) = layout.place(&parent, &name(&child), category, hidden) else { continue };
-        if md.is_dir() {
+        let Some(kind) = layout.place(&parent, &name(&child), category, hidden) else { return };
+        if entry.is_dir() {
             if layout.holds_only_named_roots(&child_key) {
                 // An app folder around its caches: still one item, without them.
                 units.push(Unit::new(child, kind, true));
             } else if layout.holds_root(&child_key) {
-                expand(layout, handle, &child, kind, None, units);
+                inner.push((child, kind));
             } else {
                 units.push(Unit::new(child, kind, false));
             }
         } else {
-            let bytes = file_bytes(&md);
+            let bytes = entry.bytes();
             if bytes > 0 {
                 files.push((kind, Item { path: child, size: bytes, dir: false }));
             }
         }
+    });
+    if let Err(error) = listed {
+        if error.kind() == ErrorKind::PermissionDenied && category != CategoryId::System {
+            handle.update(|s| s.blocked.push(path.to_path_buf()));
+        }
+        return;
+    }
+    for (child, kind) in inner {
+        expand(layout, handle, &child, kind, None, units);
     }
     if !files.is_empty() {
         handle.update(|s| {
@@ -529,7 +556,7 @@ fn expand(layout: &Layout, handle: &ScanHandle, path: &Path, category: CategoryI
 /// Measures one category again, after something was removed from it.
 pub fn measure(category: CategoryId, layout: &Layout) -> u64 {
     let cancel = AtomicBool::new(false);
-    layout.roots_of(category).map(|root| dir_size(&root.path, &cancel).bytes).sum()
+    on_walkers(|| layout.roots_of(category).map(|root| dir_size(&root.path, &cancel).bytes).sum())
 }
 
 #[cfg(test)]
@@ -594,6 +621,92 @@ mod tests {
         assert!((used.at - fresh).abs() < 60_000, "{used:?}");
         crate::browse::forget_sizes(&base);
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Bytes and newest change in a folder, the plain way: `fs::read_dir`
+    /// and each entry's metadata, links skipped. What the scan must agree with.
+    fn plain_measure(path: &Path) -> (u64, Option<i64>) {
+        let (mut bytes, mut newest) = (0, None);
+        for entry in fs::read_dir(path).unwrap().flatten() {
+            let md = entry.metadata().unwrap();
+            if crate::sys::is_link(&md) {
+                continue;
+            }
+            newest = newest.max(modified_ms(&md));
+            if md.is_dir() {
+                let (b, n) = plain_measure(&entry.path());
+                bytes += b;
+                newest = newest.max(n);
+            } else {
+                bytes += crate::sys::file_bytes(&md);
+            }
+        }
+        (bytes, newest)
+    }
+
+    #[test]
+    fn measures_as_metadata_does_and_never_follows_a_junction() {
+        use crate::test_util::{junction, set_age, temp_folder, verbatim};
+        let base = temp_folder("scan-same");
+        let dir = base.join("tree");
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("big.bin"), vec![0u8; 50_000]).unwrap();
+        for i in 0..30u64 {
+            let sub = dir.join(format!("d{}", i % 7)).join(format!("e{}", i % 3));
+            fs::create_dir_all(&sub).unwrap();
+            fs::write(sub.join(format!("f{i}.bin")), vec![0u8; (i * 37) as usize]).unwrap();
+            set_age(&sub.join(format!("f{i}.bin")), 10 + i);
+        }
+        // Deeper than plain Windows paths allow.
+        let mut deep = dir.join("deep");
+        while deep.as_os_str().len() < 300 {
+            deep.push("a-folder-name-of-some-length");
+        }
+        fs::create_dir_all(verbatim(&deep)).unwrap();
+        fs::write(verbatim(&deep.join("far.bin")), vec![0u8; 999]).unwrap();
+        let linked = junction(&dir.join("d0").join("link"), &outside);
+        // Every folder dated now, after the last change inside it: a parent
+        // lists its folders' times as Windows last wrote them down there,
+        // which may trail a change made a moment ago.
+        fn date_folders(dir: &Path) {
+            for entry in fs::read_dir(dir).unwrap().flatten() {
+                if entry.file_type().unwrap().is_dir() {
+                    date_folders(&entry.path());
+                    set_age(&entry.path(), 1);
+                }
+            }
+        }
+        date_folders(&dir);
+        let measure = dir_size(&dir, &AtomicBool::new(false));
+        let expected: u64 = (0..30u64).map(|i| i * 37).sum::<u64>() + 999;
+        assert_eq!(measure.bytes, expected, "junction to 50 KB followed: {linked}");
+        assert_eq!((measure.bytes, measure.newest), plain_measure(&dir));
+        assert!(!measure.denied);
+        fs::remove_dir_all(verbatim(&base)).unwrap();
+    }
+
+    /// Times a read-only scan of the system drive and prints what it found:
+    /// `cargo test -p spacehound-core --release -- --ignored --nocapture times_a_scan`.
+    /// Like the apps, it keeps the finished scan for the next start.
+    #[test]
+    #[ignore = "reads the whole system drive"]
+    fn times_a_scan_of_the_system_drive() {
+        let started = Instant::now();
+        let drives = crate::drives::list_drives();
+        let Some(drive) = drives.first() else { return };
+        let layout = crate::layout::layout_for(drive);
+        let laid_out = started.elapsed();
+        let started = Instant::now();
+        let scan = start_scan(&layout).wait();
+        println!("layout {:.2}s · scan {:.2}s · measured {}", laid_out.as_secs_f64(), started.elapsed().as_secs_f64(), scan.measured);
+        for category in CategoryId::ALL {
+            println!("{:<12} {:>15}", category.name(), scan.size(category));
+        }
+        let started = Instant::now();
+        let kept = saved::load(drive).expect("the finished scan was kept");
+        println!("kept scan read in {:.1}ms · {}", started.elapsed().as_secs_f64() * 1000.0, kept.age_words(saved::now_ms()));
+        assert_eq!(kept.sizes, scan.sizes);
     }
 
     #[test]

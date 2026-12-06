@@ -39,7 +39,7 @@ pub fn demo_layout(drive: &Drive) -> Layout {
         Root::new(drive.root.clone(), Documents),
     ];
     // Its caches go by name, as a real scan's do.
-    roots.extend(DEMO_CACHES.iter().map(|(path, name)| Root::named(PathBuf::from(path), Caches, *name)));
+    roots.extend(DEMO_CACHES.iter().map(|(path, app)| Root::named(PathBuf::from(path), Caches, crate::t!("cache.of", app = app))));
     Layout::new(LayoutParts { drive: drive.clone(), home, roots, look_only: None, skip: vec![], protected: vec![], managed: vec![] })
         .with_apps(apps)
 }
@@ -54,13 +54,13 @@ fn demo_apps() -> std::sync::Arc<InstalledApps> {
 
 const DEMO_DISCORD: &str = "C:\\Users\\you\\AppData\\Local\\Discord";
 
-/// The made-up PC's caches listed as one item each, and their names.
+/// The made-up PC's caches listed as one item each, and the apps they are of.
 const DEMO_CACHES: [(&str, &str); 5] = [
-    ("C:\\Users\\you\\AppData\\Local\\CapCut\\User Data\\Cache", "CapCut cache"),
-    ("C:\\Users\\you\\AppData\\Local\\npm-cache", "npm cache"),
-    ("C:\\Users\\you\\AppData\\Roaming\\discord\\Cache", "Discord cache"),
-    ("C:\\Users\\you\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Cache", "Chrome cache"),
-    ("C:\\Users\\you\\AppData\\Local\\pip\\Cache", "pip cache"),
+    ("C:\\Users\\you\\AppData\\Local\\CapCut\\User Data\\Cache", "CapCut"),
+    ("C:\\Users\\you\\AppData\\Local\\npm-cache", "npm"),
+    ("C:\\Users\\you\\AppData\\Roaming\\discord\\Cache", "Discord"),
+    ("C:\\Users\\you\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Cache", "Chrome"),
+    ("C:\\Users\\you\\AppData\\Local\\pip\\Cache", "pip"),
 ];
 
 /// What the made-up PC's System data is made of, as the real one would be

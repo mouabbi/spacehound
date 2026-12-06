@@ -48,7 +48,7 @@ pub fn launch(what: &Launch) -> Result<(), String> {
         Launch::Command(command) => {
             let (program, args) = split_command(command);
             if program.is_empty() {
-                return Err("the app lists no uninstaller".into());
+                return Err(spacehound_core::t!("shell.no_uninstaller").into());
             }
             execute(None, &program, &args)
         }
@@ -122,15 +122,15 @@ fn execute(verb: Option<&str>, file: &str, args: &str) -> Result<(), String> {
     match code {
         c if c > 32 => Ok(()),
         // SE_ERR_ACCESSDENIED: also what a "No" to the administrator prompt returns.
-        5 => Err("Windows said no, or the administrator prompt was turned down".into()),
-        2 | 3 => Err("the program is not there any more".into()),
-        c => Err(format!("Windows could not open it (code {c})")),
+        5 => Err(spacehound_core::t!("shell.denied").into()),
+        2 | 3 => Err(spacehound_core::t!("shell.gone").into()),
+        c => Err(spacehound_core::t!("shell.failed", code = c)),
     }
 }
 
 #[cfg(not(windows))]
 fn execute(_verb: Option<&str>, _file: &str, _args: &str) -> Result<(), String> {
-    Err("only on Windows".into())
+    Err(spacehound_core::t!("shell.only_windows").into())
 }
 
 #[cfg(test)]
