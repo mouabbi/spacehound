@@ -5,6 +5,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
+use crate::apps::{INSTALLED_REASON, INSTALLED_TAG, INSTALLER_CACHE_REASON, InstalledApps, is_installer_cache};
 use crate::categories::CategoryId;
 use crate::layout::DRIVE_MANAGED;
 use crate::paths::{key, name};
@@ -25,10 +26,45 @@ pub enum Verdict {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UsageKind {
-    /// The file was read after it last changed.
+    /// The file was read after it last changed. Only when Windows keeps
+    /// last-access times, which most PCs no longer do.
     Opened,
-    /// Only the modification time is known.
+    /// The last change: a file's modified time, or for a folder the newest
+    /// modified time of anything inside it.
     Changed,
+    /// A program inside this folder was started then, later than anything
+    /// in it changed. Windows records that for programs started from
+    /// Explorer, the Start menu or the taskbar.
+    AppOpened,
+    /// Only the folder's own modified time is known, as what is inside was
+    /// not measured yet. It moves only when something is added or taken out,
+    /// so it never makes a folder "unused" on its own.
+    FolderOnly,
+}
+
+impl UsageKind {
+    /// "opened", "app opened", "changed": for "opened 3 days ago".
+    pub fn verb(self) -> &'static str {
+        match self {
+            UsageKind::Opened => "opened",
+            UsageKind::AppOpened => "app opened",
+            UsageKind::Changed | UsageKind::FolderOnly => "changed",
+        }
+    }
+
+    /// "not opened", "app not opened", "not touched": for "not touched in 2 years".
+    pub fn not_verb(self) -> &'static str {
+        match self {
+            UsageKind::Opened => "not opened",
+            UsageKind::AppOpened => "app not opened",
+            UsageKind::Changed | UsageKind::FolderOnly => "not touched",
+        }
+    }
+
+    /// True when the time says how long something has gone unused.
+    pub fn telling(self) -> bool {
+        self != UsageKind::FolderOnly
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,11 +74,39 @@ pub struct Usage {
     pub kind: UsageKind,
 }
 
+impl Usage {
+    /// "app opened 3 days ago", "changed today".
+    pub fn text(&self, now: i64) -> String {
+        format!("{} {}", self.kind.verb(), ago(now - self.at))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Label {
     pub verdict: Verdict,
     /// Short, lowercase reason, e.g. "rebuilds with npm install".
     pub reason: String,
+}
+
+impl Label {
+    /// The tag beside an item, the same in both apps: "junk", "unused",
+    /// "system", "installed app", or nothing for your own things. An app
+    /// installed in AppData is not Windows': it is yours to uninstall.
+    pub fn tag(&self) -> &'static str {
+        match self.verdict {
+            Verdict::System if self.reason == INSTALLED_REASON => INSTALLED_TAG,
+            Verdict::Junk => "junk",
+            Verdict::Unused => "unused",
+            Verdict::System => "system",
+            Verdict::Yours => "",
+        }
+    }
+}
+
+/// A reason without the words its tag already says: "uninstall it in
+/// settings › apps or with its own uninstaller" beside an "installed app" tag.
+pub fn after_tag<'a>(reason: &'a str, tag: &str) -> &'a str {
+    reason.strip_prefix(tag).and_then(|rest| rest.strip_prefix(" · ")).filter(|_| !tag.is_empty()).unwrap_or(reason)
 }
 
 fn label(verdict: Verdict, reason: impl Into<String>) -> Label {
@@ -166,13 +230,20 @@ fn drive_managed(p: &str) -> Option<&'static str> {
     })
 }
 
-/// Decides what an item probably is.
+/// Decides what an item probably is, knowing the apps installed on this PC.
 pub fn classify(item: &Item, category: CategoryId, usage: Option<&Usage>, now: i64) -> Label {
+    classify_with(item, category, usage, now, &crate::apps::installed())
+}
+
+/// [`classify`] with the installed apps given.
+pub fn classify_with(item: &Item, category: CategoryId, usage: Option<&Usage>, now: i64, apps: &InstalledApps) -> Label {
     let p = key(&item.path);
     let lower = name(&item.path).to_lowercase();
     let ext = extension(&lower);
+    // A folder's own date alone says nothing about what is inside.
+    let usage = usage.filter(|u| u.kind.telling());
     let since = usage.map(|u| now - u.at);
-    let verb = |u: &Usage| if u.kind == UsageKind::Opened { "not opened" } else { "not touched" };
+    let verb = |u: &Usage| u.kind.not_verb();
     let untouched = match (usage, since) {
         (Some(u), Some(s)) if s > 30 * DAY => format!(" · {} in {}", verb(u), age(s)),
         _ => String::new(),
@@ -189,6 +260,21 @@ pub fn classify(item: &Item, category: CategoryId, usage: Option<&Usage>, now: i
     }
     if let Some(reason) = drive_managed(&p) {
         return label(Verdict::System, reason);
+    }
+    // Before the installed apps, whose words would repeat the refusal these
+    // folders get as a whole: everything in them is an installed program.
+    if p.contains("\\program files\\") || p.contains("\\program files (x86)\\") || p.contains("\\appdata\\local\\programs\\") {
+        return label(Verdict::System, "installed program · uninstall it in settings › apps");
+    }
+    // Installers run their own copy there again to repair or uninstall.
+    if is_installer_cache(&p) {
+        return label(Verdict::System, INSTALLER_CACHE_REASON);
+    }
+    // An app installed in AppData (CapCut, Discord) goes with its uninstaller;
+    // what is inside it, like its cache, is labelled as usual. A folder that
+    // only holds apps is not one: its refusal says why it stays.
+    if item.dir && apps.app_at(&p).is_some() {
+        return label(Verdict::System, INSTALLED_REASON);
     }
 
     // Things that rebuild themselves.
@@ -235,9 +321,6 @@ pub fn classify(item: &Item, category: CategoryId, usage: Option<&Usage>, now: i
     if p.contains("\\.rustup\\toolchains") {
         return label(Verdict::System, "rustup manages this · rustup toolchain uninstall removes one");
     }
-    if p.contains("\\program files\\") || p.contains("\\program files (x86)\\") || p.contains("\\appdata\\local\\programs\\") {
-        return label(Verdict::System, "installed program · uninstall it in settings › apps");
-    }
     if p.contains("\\appdata\\local\\packages\\") {
         return label(Verdict::System, "store app data · reset or uninstall the app in settings › apps");
     }
@@ -270,8 +353,7 @@ pub fn classify(item: &Item, category: CategoryId, usage: Option<&Usage>, now: i
         if s > 180 * DAY && (category == CategoryId::Videos || p.contains("\\downloads\\")) {
             return label(Verdict::Unused, format!("{} in {}", verb(u), age(s)));
         }
-        let kind = if u.kind == UsageKind::Opened { "opened" } else { "changed" };
-        return label(Verdict::Yours, format!("{kind} {}", ago(s)));
+        return label(Verdict::Yours, format!("{} {}", u.kind.verb(), ago(s)));
     }
     label(Verdict::Yours, "")
 }
@@ -326,6 +408,64 @@ mod tests {
         let label = classify(&doc, CategoryId::Documents, Some(&fresh), now_ms());
         assert_eq!(label.verdict, Verdict::Yours);
         assert_eq!(label.reason, "opened 2 days ago");
+    }
+
+    #[test]
+    fn a_folder_date_alone_never_makes_it_unused() {
+        let doc = item(r"C:\Users\mo\Documents\thesis", true);
+        let own = Usage { at: now_ms() - 800 * DAY, kind: UsageKind::FolderOnly };
+        let label = classify(&doc, CategoryId::Documents, Some(&own), now_ms());
+        assert_eq!(label, Label { verdict: Verdict::Yours, reason: String::new() });
+        let video = item(r"C:\Users\mo\Videos\Screen Recording 1", true);
+        assert_eq!(classify(&video, CategoryId::Videos, Some(&own), now_ms()).verdict, Verdict::Yours);
+    }
+
+    #[test]
+    fn a_recently_opened_app_is_not_unused() {
+        let ran = Usage { at: now_ms() - 3 * DAY, kind: UsageKind::AppOpened };
+        let app = item(r"D:\Tools\Editor", true);
+        let label = classify(&app, CategoryId::Documents, Some(&ran), now_ms());
+        assert_eq!(label, Label { verdict: Verdict::Yours, reason: "app opened 3 days ago".into() });
+        assert_eq!(ran.text(now_ms()), "app opened 3 days ago");
+        let long_ago = Usage { at: now_ms() - 400 * DAY, kind: UsageKind::AppOpened };
+        assert_eq!(classify(&app, CategoryId::Documents, Some(&long_ago), now_ms()).reason, "app not opened in 1 year");
+    }
+
+    #[test]
+    fn installed_app_folders_are_system_but_not_what_is_inside() {
+        use crate::apps::InstalledApp;
+        let local = r"C:\Users\mo\AppData\Local";
+        let apps = InstalledApps::new(vec![
+            InstalledApp { name: "CapCut".into(), folder: PathBuf::from(format!(r"{local}\CapCut\Apps")), uninstall: None },
+            InstalledApp { name: "Code".into(), folder: PathBuf::from(format!(r"{local}\Programs\Code")), uninstall: None },
+        ]);
+        let old = Usage { at: now_ms() - 800 * DAY, kind: UsageKind::Changed };
+        let label = |path: &str, dir: bool| classify_with(&item(path, dir), CategoryId::Apps, Some(&old), now_ms(), &apps);
+        assert_eq!(label(&format!(r"{local}\CapCut"), true), Label { verdict: Verdict::System, reason: INSTALLED_REASON.into() });
+        assert_eq!(label(&format!(r"{local}\CapCut"), true).tag(), "installed app");
+        assert_eq!(label(&format!(r"{local}\CapCut\Apps"), true).verdict, Verdict::System);
+        // The folder above, which holds it and more, is not the app.
+        assert_eq!(label(local, true).verdict, Verdict::Unused);
+        // In AppData\Local\Programs it is an installed program, as its refusal says.
+        assert_eq!(label(&format!(r"{local}\Programs\Code"), true).reason, "installed program · uninstall it in settings › apps");
+        // Its cache is labelled like any folder.
+        assert_eq!(label(&format!(r"{local}\CapCut\User Data"), true).verdict, Verdict::Unused);
+        assert_eq!(label(&format!(r"{local}\Old App"), true).verdict, Verdict::Unused);
+    }
+
+    #[test]
+    fn tags_say_what_the_label_is() {
+        let tag = |verdict, reason: &str| Label { verdict, reason: reason.into() }.tag();
+        assert_eq!(tag(Verdict::Junk, "cache"), "junk");
+        assert_eq!(tag(Verdict::Unused, ""), "unused");
+        assert_eq!(tag(Verdict::System, "managed by windows"), "system");
+        assert_eq!(tag(Verdict::System, INSTALLED_REASON), "installed app");
+        assert_eq!(tag(Verdict::Yours, "changed today"), "");
+        // What the tag says is not said again beside it.
+        assert_eq!(after_tag(INSTALLED_REASON, "installed app"), "uninstall it in settings › apps or with its own uninstaller");
+        assert_eq!(after_tag("cache · apps rebuild it", "junk"), "cache · apps rebuild it");
+        assert_eq!(after_tag("installed app", "installed app"), "installed app");
+        assert_eq!(after_tag(" · x", ""), " · x");
     }
 
     #[test]

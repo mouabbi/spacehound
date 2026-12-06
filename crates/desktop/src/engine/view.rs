@@ -5,16 +5,18 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde::Serialize;
+use spacehound_core::apps::INSTALLED_TAG;
 use spacehound_core::browse::deletes_for_good;
 use spacehound_core::categories::{CategoryId, Tier};
-use spacehound_core::classify::{Label, Usage, UsageKind, Verdict, age, ago, classify, now_ms};
+use spacehound_core::classify::{Label, Usage, Verdict, after_tag, age, classify, now_ms};
 use spacehound_core::drives::{Drive, DriveKind, Space};
 use spacehound_core::format::{capacity, gb, pct, size};
+use spacehound_core::history::{Estimate, progress_words};
 use spacehound_core::paths::{name, relative};
 use spacehound_core::recycle;
 use spacehound_core::scan::{Item, Phase};
 
-use super::{CulpritState, Engine, MAX_ROWS, Note};
+use super::{CulpritState, Engine, MAX_ROWS, Note, capitalize};
 
 #[derive(Serialize)]
 pub struct View {
@@ -33,7 +35,7 @@ pub struct View {
     /// "431.0 GB used of 512 GB · 81.0 GB free · NTFS · system drive".
     pub subtitle: String,
     pub scanning: bool,
-    /// "Measuring · 45% · 1m 12s".
+    /// "Measuring · 38 GB of about 214 GB · 12s · about 40s left".
     pub progress: String,
     /// Path being measured right now.
     pub current: String,
@@ -139,12 +141,15 @@ pub struct ItemView {
     pub pct: String,
     pub dir: bool,
     pub verdict: Verdict,
-    /// "junk", "unused", "system" or empty.
+    /// "junk", "unused", "system", "app" or empty: how the tag looks.
     pub tag: &'static str,
+    /// What the tag says: "junk", "installed app".
+    pub tag_text: &'static str,
     /// Why it got its label, leaving out the date `used` already says;
     /// empty when the date alone decided.
     pub reason: String,
-    /// "opened 2 days ago".
+    /// "opened 2 days ago", "app opened 3 days ago". None while only the
+    /// folder's own date is known, which says nothing about what is inside.
     pub used: Option<String>,
     /// Not used for half a year.
     pub stale: bool,
@@ -201,22 +206,10 @@ fn tier_about(tier: Tier) -> &'static str {
     }
 }
 
-/// "12s", "1m 12s".
-fn elapsed(time: Duration) -> String {
-    let secs = time.as_secs();
-    if secs < 60 { format!("{secs}s") } else { format!("{}m {}s", secs / 60, secs % 60) }
-}
-
-/// "Measuring · 45% · 1m 12s": the share of the drive's used space measured
-/// so far. Folders the drive counts differently can push it past 100%, and
-/// the last folders take time too, so it stops at 99% until the scan ends.
-fn progress(measured: u64, used: u64, time: Duration) -> String {
-    let done = if used > 0 {
-        format!("{}%", ((measured as f64 / used as f64) * 100.0).round().min(99.0) as u64)
-    } else {
-        format!("{} measured", gb(measured))
-    };
-    format!("Measuring · {done} · {}", elapsed(time))
+/// "Measuring · 38 GB of about 214 GB · 12s · about 40s left": the terminal's
+/// words (see [`progress_words`]), capitalised.
+fn progress(measured: u64, used: u64, time: Duration, estimate: Option<Estimate>) -> String {
+    capitalize(&progress_words(measured, used, time, estimate.as_ref()).line())
 }
 
 /// A label's reason without the date the usage line already gives: "not
@@ -228,11 +221,7 @@ fn reason_beside(label: Label, bare: Label, usage: Option<&Usage>, now: i64) -> 
         return bare.reason;
     }
     let since = now - u.at;
-    let opened = u.kind == UsageKind::Opened;
-    let dated = [
-        format!("{} {}", if opened { "opened" } else { "changed" }, ago(since)),
-        format!("{} in {}", if opened { "not opened" } else { "not touched" }, age(since)),
-    ];
+    let dated = [u.text(now), format!("{} in {}", u.kind.not_verb(), age(since))];
     // Only the date decided; anything else (a screen capture) still says something.
     if dated.contains(&label.reason) { String::new() } else { label.reason }
 }
@@ -244,6 +233,33 @@ fn unless_said(reason: String, why_not: Option<&str>) -> String {
     match why_not {
         Some(why) if plain(why) == plain(&reason) => String::new(),
         _ => reason,
+    }
+}
+
+/// What a card says about an item, from its labels, its date and why it
+/// cannot be removed.
+struct Words {
+    tag: &'static str,
+    tag_text: &'static str,
+    reason: String,
+    used: Option<String>,
+    stale: bool,
+}
+
+/// `label` is the item's label knowing its date, `bare` without it.
+fn words(label: Label, bare: Label, usage: Option<&Usage>, why_not: Option<&str>, now: i64) -> Words {
+    // An installed app is not "system": it is yours, and it goes with its uninstaller.
+    let tag_text = label.tag();
+    let tag = if tag_text == INSTALLED_TAG { "app" } else { tag(label.verdict) };
+    // Only the folder's own date is known until it is measured: say nothing rather than something wrong.
+    let usage = usage.filter(|u| u.kind.telling());
+    let reason = unless_said(reason_beside(label, bare, usage, now), why_not);
+    Words {
+        tag,
+        tag_text,
+        reason: after_tag(&reason, tag_text).to_string(),
+        used: usage.map(|u| u.text(now)),
+        stale: usage.is_some_and(|u| now - u.at > 180 * 86_400_000),
     }
 }
 
@@ -306,7 +322,12 @@ impl Engine {
                 None => String::new(),
             },
             scanning,
-            progress: if scanning { progress(self.scan.measured, space.used, self.scan_started.elapsed()) } else { String::new() },
+            progress: if scanning {
+                let time = self.scan_started.elapsed();
+                progress(self.scan.measured, space.used, time, self.scan.estimate(time))
+            } else {
+                String::new()
+            },
             current: if scanning { self.short(Path::new(&self.scan.current)) } else { String::new() },
             unreadable: (!scanning && !self.scan.blocked.is_empty())
                 .then(|| format!("{} folders unreadable · run as administrator to include them", self.scan.blocked.len())),
@@ -436,6 +457,8 @@ impl Engine {
         let label = classify(item, self.selected, used, now);
         let bare = classify(item, self.selected, None, now);
         let why_not = self.blocked(item);
+        let verdict = label.verdict;
+        let words = words(label, bare, used, why_not.as_deref(), now);
         let for_good = deletes_for_good(self.selected);
         let culprit = self.culprit_view(item);
         let place = if self.stack.is_empty() && self.selected != CategoryId::Trash {
@@ -450,14 +473,12 @@ impl Engine {
             size: size(item.size),
             pct: pct(item.size, scope),
             dir: item.dir,
-            verdict: label.verdict,
-            tag: tag(label.verdict),
-            reason: unless_said(reason_beside(label, bare, used, now), why_not.as_deref()),
-            used: used.map(|u| {
-                let verb = if u.kind == UsageKind::Opened { "opened" } else { "changed" };
-                format!("{verb} {}", ago(now - u.at))
-            }),
-            stale: used.is_some_and(|u| now - u.at > 180 * 86_400_000),
+            verdict,
+            tag: words.tag,
+            tag_text: words.tag_text,
+            reason: words.reason,
+            used: words.used,
+            stale: words.stale,
             telling: self.telling(item),
             culprit,
             removable: why_not.is_none(),
@@ -528,22 +549,31 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use spacehound_core::apps::{INSTALLED_REASON, INSTALLED_REFUSAL, InstalledApp, InstalledApps};
+    use spacehound_core::classify::{UsageKind, classify_with};
+    use spacehound_core::history::{self, PastScan};
     use std::path::PathBuf;
 
+    const GB: u64 = 1_000_000_000;
+    const DAY: i64 = 86_400_000;
+
+    /// The words themselves are tested in core, once for both apps.
     #[test]
-    fn progress_is_the_share_of_used_space_and_the_time_taken() {
-        let secs = Duration::from_secs;
-        assert_eq!(progress(45_000_000_000, 100_000_000_000, secs(72)), "Measuring · 45% · 1m 12s");
-        assert_eq!(progress(1, 100_000_000_000, secs(12)), "Measuring · 0% · 12s");
-        // Never done while still measuring, even when the scan counts more than the drive.
-        assert_eq!(progress(99_900_000_000, 100_000_000_000, secs(0)), "Measuring · 99% · 0s");
-        assert_eq!(progress(130_000_000_000, 100_000_000_000, secs(600)), "Measuring · 99% · 10m 0s");
-        assert_eq!(progress(12_300_000_000, 0, secs(5)), "Measuring · 12.3 GB measured · 5s");
+    fn progress_is_the_shared_words_capitalised() {
+        let past = PastScan { seconds: 52.0, bytes: 214 * GB };
+        // 55% of the bytes after 8 seconds is not 55% of the way.
+        let early = history::estimate(&past, 118 * GB, Duration::from_secs(8));
+        let words = progress_words(118 * GB, 214 * GB, Duration::from_secs(8), Some(&early)).line();
+        assert_eq!(words, "measuring · 118 GB of about 214 GB · 8s · about 45s left");
+        assert_eq!(
+            progress(118 * GB, 214 * GB, Duration::from_secs(8), Some(early)),
+            "Measuring · 118 GB of about 214 GB · 8s · about 45s left"
+        );
+        assert_eq!(progress(12_300_000_000, 0, Duration::from_secs(5), None), "Measuring · 12 GB · 5s");
     }
 
     #[test]
     fn reasons_leave_the_date_to_the_usage_line() {
-        const DAY: i64 = 86_400_000;
         let now = now_ms();
         let reason = |path: &str, dir: bool, days: Option<i64>, kind: UsageKind| {
             let item = Item { path: PathBuf::from(path), size: 1, dir };
@@ -559,8 +589,65 @@ mod tests {
         assert_eq!(reason(thesis, true, Some(400), UsageKind::Changed), "", "not touched in 1 year");
         assert_eq!(reason(thesis, true, Some(400), UsageKind::Opened), "", "not opened in 1 year");
         assert_eq!(reason(thesis, true, Some(2), UsageKind::Opened), "", "opened 2 days ago");
+        assert_eq!(reason(thesis, true, Some(400), UsageKind::AppOpened), "", "app not opened in 1 year");
+        assert_eq!(reason(thesis, true, Some(3), UsageKind::AppOpened), "", "app opened 3 days ago");
         let shot = r"C:\Users\mo\Pictures\Screenshot 2024.png";
         assert!(reason(shot, false, Some(90), UsageKind::Changed).starts_with("screen capture"));
+    }
+
+    /// What the card says for an item in Apps, with these installed apps.
+    fn card_words(path: &str, usage: Option<Usage>, apps: &InstalledApps, why_not: Option<&str>) -> Words {
+        let now = now_ms();
+        let item = Item { path: PathBuf::from(path), size: 6_500_000_000, dir: true };
+        let label = classify_with(&item, CategoryId::Apps, usage.as_ref(), now, apps);
+        let bare = classify_with(&item, CategoryId::Apps, None, now, apps);
+        words(label, bare, usage.as_ref(), why_not, now)
+    }
+
+    #[test]
+    fn a_folder_only_dated_by_itself_shows_no_date() {
+        let now = now_ms();
+        let none = InstalledApps::default();
+        // CapCut's folder is from 2024; the files inside changed this year.
+        let own = Some(Usage { at: now - 800 * DAY, kind: UsageKind::FolderOnly });
+        let w = card_words(r"C:\Users\mo\AppData\Local\Tool", own, &none, None);
+        assert_eq!(w.used, None);
+        assert!(!w.stale);
+        assert_eq!(w.tag, "", "not unused on the folder's own date");
+        // Measured: the newest change inside decides.
+        let inside = Some(Usage { at: now - 800 * DAY, kind: UsageKind::Changed });
+        let w = card_words(r"C:\Users\mo\AppData\Local\Tool", inside, &none, None);
+        assert_eq!(w.used.as_deref(), Some("changed 2 years ago"));
+        assert!(w.stale);
+        assert_eq!(w.tag, "unused");
+    }
+
+    #[test]
+    fn an_app_started_lately_says_so() {
+        let now = now_ms();
+        let ran = Some(Usage { at: now - 3 * DAY, kind: UsageKind::AppOpened });
+        let w = card_words(r"C:\Users\mo\AppData\Local\Tool", ran, &InstalledApps::default(), None);
+        assert_eq!(w.used.as_deref(), Some("app opened 3 days ago"));
+        assert!(!w.stale);
+        assert_eq!(w.reason, "", "the date line already says it");
+    }
+
+    #[test]
+    fn an_installed_app_says_so_once() {
+        let now = now_ms();
+        let folder = r"C:\Users\mo\AppData\Local\CapCut";
+        let apps = InstalledApps::new(vec![InstalledApp { name: "CapCut".into(), folder: PathBuf::from(folder), uninstall: None }]);
+        let old = Some(Usage { at: now - 800 * DAY, kind: UsageKind::Changed });
+        let w = card_words(folder, old, &apps, Some(INSTALLED_REFUSAL));
+        assert_eq!((w.tag, w.tag_text), ("app", "installed app"));
+        assert_eq!(w.reason, "", "the Can't remove line says it");
+        assert_eq!(w.used.as_deref(), Some("changed 2 years ago"));
+        // Without the refusal under it, the reason says it, after the tag.
+        let w = card_words(folder, old, &apps, None);
+        assert_eq!(format!("{} · {}", w.tag_text, w.reason), INSTALLED_REASON);
+        // Its cache inside is labelled as usual.
+        let w = card_words(&format!(r"{folder}\User Data\Cache"), old, &apps, None);
+        assert_ne!(w.tag_text, "installed app");
     }
 
     #[test]
@@ -569,12 +656,5 @@ mod tests {
         assert_eq!(unless_said(reason.clone(), Some("Installed program · uninstall it in settings › apps.")), "");
         assert_eq!(unless_said(reason.clone(), Some("Windows manages this.")), reason);
         assert_eq!(unless_said(reason.clone(), None), reason);
-    }
-
-    #[test]
-    fn elapsed_time_reads_short() {
-        assert_eq!(elapsed(Duration::from_millis(12_900)), "12s");
-        assert_eq!(elapsed(Duration::from_secs(60)), "1m 0s");
-        assert_eq!(elapsed(Duration::from_secs(3725)), "62m 5s");
     }
 }

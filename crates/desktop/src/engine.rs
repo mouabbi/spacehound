@@ -304,6 +304,7 @@ impl Engine {
                 self.listing = !listing.done;
                 if listing.done {
                     self.list_handle = None;
+                    self.forget_folder_dates();
                 }
                 self.dirty = true;
             }
@@ -378,6 +379,17 @@ impl Engine {
         self.culprit_queue =
             wanted.into_iter().filter(|i| i.dir && !self.culprits.contains_key(&i.path) && seen.insert(i.path.clone())).collect();
         self.next_culprit();
+    }
+
+    /// Drops the dates that were only a folder's own, asked for before the
+    /// folder was measured, so they are asked again now that what is inside
+    /// is known: a folder made in 2024 may hold files changed today.
+    fn forget_folder_dates(&mut self) {
+        let unmeasured: Vec<PathBuf> = self.usage.iter().filter(|(_, u)| !u.kind.telling()).map(|(p, _)| p.clone()).collect();
+        for path in unmeasured {
+            self.usage.remove(&path);
+            self.usage_asked.remove(&path);
+        }
     }
 
     fn next_culprit(&mut self) {
@@ -1309,10 +1321,13 @@ mod tests {
     #[test]
     fn scan_progress_counts_from_when_the_scan_started() {
         let mut engine = Engine::new(Options { demo: true, dry_run: false });
-        engine.tick();
+        wait(&mut engine, |e| e.scan.past.is_some());
         let view = engine.view();
         assert!(view.scanning);
-        assert!(view.progress.starts_with("Measuring · ") && view.progress.ends_with('s'), "{}", view.progress);
+        assert!(view.progress.starts_with("Measuring · ") && view.progress.contains(" of about 431 GB · "), "{}", view.progress);
+        // The demo's last scan took a known time, so it says how long is left.
+        assert!(view.progress.ends_with(" left") || view.progress.ends_with("almost done"), "{}", view.progress);
+        assert!(!view.progress.contains('%'), "{}", view.progress);
         let first = engine.scan_started;
         std::thread::sleep(Duration::from_millis(5));
         engine.rescan().unwrap();
@@ -1320,6 +1335,21 @@ mod tests {
         // Once measured, there is no clock.
         wait(&mut engine, |e| e.scan.phase == Phase::Done);
         assert!(engine.view().progress.is_empty());
+    }
+
+    #[test]
+    fn a_folder_s_own_date_is_asked_again_once_it_is_measured() {
+        use spacehound_core::classify::UsageKind;
+        let mut engine = Engine::idle(Options { demo: true, dry_run: false });
+        let own = PathBuf::from(r"C:\Users\you\AppData\Local\CapCut");
+        let measured = PathBuf::from(r"C:\Users\you\AppData\Local\Discord");
+        for (path, kind) in [(&own, UsageKind::FolderOnly), (&measured, UsageKind::Changed)] {
+            engine.usage.insert(path.clone(), Usage { at: 1, kind });
+            engine.usage_asked.insert(path.clone());
+        }
+        engine.forget_folder_dates();
+        assert!(!engine.usage.contains_key(&own) && !engine.usage_asked.contains(&own));
+        assert!(engine.usage.contains_key(&measured) && engine.usage_asked.contains(&measured));
     }
 
     /// Puts items with these names first in Documents and returns the paths as the window gets them.

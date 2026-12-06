@@ -10,23 +10,35 @@ use std::time::SystemTime;
 
 use rayon::prelude::*;
 
+use crate::apps::{HOLDS_APP_REFUSAL, HOLDS_APPS_REFUSAL, INSTALLED_REFUSAL, INSTALLER_CACHE_REFUSAL, is_installer_cache};
 use crate::categories::CategoryId;
 use crate::classify::{Usage, UsageKind, is_whole};
+use crate::launches::{self, Launch};
 use crate::layout::Layout;
-use crate::paths::{at_or_inside, key};
+use crate::paths::{at_or_inside, inside, key};
 use crate::recycle;
-use crate::scan::{Item, dir_size};
-use crate::sys::{file_bytes, is_link, is_link_path};
+use crate::scan::{Item, dir_size, modified_ms};
+use crate::sys::{self, file_bytes, is_link, is_link_path};
 
 /// Folder sizes measured on the way to a culprit. Opening one of those
 /// folders later reuses them, so diving in is instant.
 static KNOWN: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Drops remembered sizes for a path, everything inside it, and every folder above it.
+/// The newest change inside each folder measured so far (see
+/// [`crate::scan::Measure::newest`]), by the scan, a listing or a culprit
+/// search: dating a folder then costs nothing. None for a measured folder
+/// with nothing dated inside.
+static NEWEST: LazyLock<Mutex<HashMap<String, Option<i64>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Drops remembered sizes and dates for a path, everything inside it, and every folder above it.
 pub fn forget_sizes(path: &Path) {
     let target = key(path);
+    let stale = |k: &String| at_or_inside(k, &target) || at_or_inside(&target, k);
     if let Ok(mut known) = KNOWN.lock() {
-        known.retain(|k, _| !(at_or_inside(k, &target) || at_or_inside(&target, k)));
+        known.retain(|k, _| !stale(k));
+    }
+    if let Ok(mut newest) = NEWEST.lock() {
+        newest.retain(|k, _| !stale(k));
     }
 }
 
@@ -34,10 +46,26 @@ pub fn forget_all_sizes() {
     if let Ok(mut known) = KNOWN.lock() {
         known.clear();
     }
+    if let Ok(mut newest) = NEWEST.lock() {
+        newest.clear();
+    }
 }
 
 fn known_size(path: &Path) -> Option<u64> {
     KNOWN.lock().ok()?.get(&key(path)).copied()
+}
+
+/// Remembers the newest change inside a folder that was just measured.
+pub fn remember_newest(path: &Path, newest: Option<i64>) {
+    if let Ok(mut known) = NEWEST.lock() {
+        known.insert(key(path), newest);
+    }
+}
+
+/// The newest change inside a folder: Some(None) when it was measured and
+/// holds nothing dated, None when it was not measured yet.
+fn known_newest(path: &Path) -> Option<Option<i64>> {
+    NEWEST.lock().ok()?.get(&key(path)).copied()
 }
 
 // ---- listing a folder ---------------------------------------------------------
@@ -116,7 +144,16 @@ pub fn list_folder(path: &Path) -> ListHandle {
             if worker.cancel.load(Ordering::Relaxed) {
                 return;
             }
-            let size = known_size(folder).unwrap_or_else(|| dir_size(folder, &worker.cancel).bytes);
+            let size = match (known_size(folder), known_newest(folder)) {
+                (Some(size), Some(_)) => size,
+                _ => {
+                    let measure = dir_size(folder, &worker.cancel);
+                    if !worker.cancel.load(Ordering::Relaxed) {
+                        remember_newest(folder, measure.newest);
+                    }
+                    measure.bytes
+                }
+            };
             if worker.cancel.load(Ordering::Relaxed) {
                 return;
             }
@@ -145,12 +182,13 @@ const DEPTH: usize = 12;
 struct Node {
     path: PathBuf,
     size: u64,
+    newest: Option<i64>,
     kids: Vec<Node>,
     biggest_file: Option<Item>,
 }
 
 fn walk(path: &Path, depth: usize, cancel: &AtomicBool) -> Node {
-    let mut node = Node { path: path.to_path_buf(), size: 0, kids: Vec::new(), biggest_file: None };
+    let mut node = Node { path: path.to_path_buf(), size: 0, newest: None, kids: Vec::new(), biggest_file: None };
     let Ok(entries) = fs::read_dir(path) else { return node };
     let mut folders = Vec::new();
     for entry in entries.flatten() {
@@ -161,6 +199,7 @@ fn walk(path: &Path, depth: usize, cancel: &AtomicBool) -> Node {
         if is_link(&md) {
             continue;
         }
+        node.newest = node.newest.max(modified_ms(&md));
         if md.is_dir() {
             folders.push(entry.path());
         } else {
@@ -172,18 +211,23 @@ fn walk(path: &Path, depth: usize, cancel: &AtomicBool) -> Node {
         }
     }
     if depth >= DEPTH {
-        node.size += folders.par_iter().map(|f| dir_size(f, cancel).bytes).sum::<u64>();
+        for measure in folders.par_iter().map(|f| dir_size(f, cancel)).collect::<Vec<_>>() {
+            node.size += measure.bytes;
+            node.newest = node.newest.max(measure.newest);
+        }
         return node;
     }
     node.kids = folders.par_iter().map(|f| walk(f, depth + 1, cancel)).collect();
     node.size += node.kids.iter().map(|k| k.size).sum::<u64>();
+    node.newest = node.kids.iter().map(|k| k.newest).fold(node.newest, Option::max);
     node
 }
 
-fn remember(node: &Node, known: &mut HashMap<String, u64>) {
+fn remember(node: &Node, known: &mut HashMap<String, u64>, newest: &mut HashMap<String, Option<i64>>) {
     known.insert(key(&node.path), node.size);
+    newest.insert(key(&node.path), node.newest);
     for kid in &node.kids {
-        remember(kid, known);
+        remember(kid, known, newest);
     }
 }
 
@@ -193,8 +237,10 @@ fn remember(node: &Node, known: &mut HashMap<String, u64>) {
 /// node_modules, and ends at a single file when one file is most of a folder.
 pub fn find_culprit(path: &Path, cancel: &AtomicBool) -> Culprit {
     let tree = walk(path, 0, cancel);
-    if let Ok(mut known) = KNOWN.lock() {
-        remember(&tree, &mut known);
+    if !cancel.load(Ordering::Relaxed)
+        && let (Ok(mut known), Ok(mut newest)) = (KNOWN.lock(), NEWEST.lock())
+    {
+        remember(&tree, &mut known, &mut newest);
     }
 
     let mut chain = Vec::new();
@@ -244,24 +290,66 @@ fn millis(time: SystemTime) -> Option<i64> {
     time.duration_since(SystemTime::UNIX_EPOCH).ok().map(|d| d.as_millis() as i64)
 }
 
-/// A file's access time when it is newer than its modification time, which
-/// means it was opened since it last changed. Folders use their modification
-/// time: measuring them reads them, so their access times say nothing.
+/// What this PC records about when things were used.
+#[derive(Clone, Debug, Default)]
+pub struct UsageFacts {
+    /// True when Windows updates last-access times, so a file's access time
+    /// says when it was last opened. Off on most PCs since Windows 10 1803.
+    pub access_times: bool,
+    /// When this account last started each program.
+    pub launches: Arc<Vec<Launch>>,
+}
+
+impl UsageFacts {
+    pub fn current() -> UsageFacts {
+        UsageFacts { access_times: access_times_recorded(), launches: launches::recent() }
+    }
+}
+
+/// True when Windows records when files are opened. When false, a file's
+/// date is only ever "changed", never "opened"; each date says which it is.
+pub fn access_times_recorded() -> bool {
+    sys::access_times_updated()
+}
+
+/// When each item was last used, as far as this PC can tell:
+/// - a file: when it was opened, if Windows records that and it was opened
+///   since it last changed; otherwise when it last changed;
+/// - a folder: the newest change of anything inside it, or when a program
+///   inside it was last started if that is later. Its own access time says
+///   nothing, as measuring reads it. Until it has been measured only its own
+///   modified time is known, which is marked as such.
 pub fn usage(paths: &[PathBuf]) -> HashMap<PathBuf, Usage> {
-    paths
-        .iter()
-        .filter_map(|path| {
-            let md = fs::symlink_metadata(path).ok()?;
-            let changed = md.modified().ok().and_then(millis)?;
-            let accessed = md.accessed().ok().and_then(millis).unwrap_or(0);
-            let used = if !md.is_dir() && accessed > changed + 60_000 {
-                Usage { at: accessed, kind: UsageKind::Opened }
-            } else {
-                Usage { at: changed, kind: UsageKind::Changed }
-            };
-            Some((path.clone(), used))
-        })
-        .collect()
+    usage_with(paths, &UsageFacts::current())
+}
+
+/// [`usage`] with what the PC records given.
+pub fn usage_with(paths: &[PathBuf], facts: &UsageFacts) -> HashMap<PathBuf, Usage> {
+    paths.iter().filter_map(|path| Some((path.clone(), usage_of(path, facts)?))).collect()
+}
+
+fn usage_of(path: &Path, facts: &UsageFacts) -> Option<Usage> {
+    let md = fs::symlink_metadata(path).ok()?;
+    let changed = modified_ms(&md)?;
+    if !md.is_dir() || is_link(&md) {
+        let accessed = md.accessed().ok().and_then(millis).unwrap_or(0);
+        let opened = facts.access_times && !md.is_dir() && accessed > changed + 60_000;
+        return Some(if opened {
+            Usage { at: accessed, kind: UsageKind::Opened }
+        } else {
+            Usage { at: changed, kind: UsageKind::Changed }
+        });
+    }
+    let used = match known_newest(path) {
+        Some(newest) => Usage { at: newest.map_or(changed, |n| n.max(changed)), kind: UsageKind::Changed },
+        None => Usage { at: changed, kind: UsageKind::FolderOnly },
+    };
+    let folder = key(path);
+    let ran = facts.launches.iter().filter(|l| inside(&l.exe, &folder)).map(|l| l.at).max();
+    Some(match ran {
+        Some(at) if at > used.at => Usage { at, kind: UsageKind::AppOpened },
+        _ => used,
+    })
 }
 
 // ---- acting on one item -------------------------------------------------------
@@ -299,11 +387,23 @@ pub fn risky(path: &Path, layout: &Layout) -> Option<&'static str> {
     if layout.is_protected(&target) {
         return Some("Windows or your account needs this folder.");
     }
+    // Same order as the labels, so the label and the refusal say the same thing.
+    if is_installer_cache(&target) {
+        return Some(INSTALLER_CACHE_REFUSAL);
+    }
+    if layout.apps().app_at(&target).is_some() {
+        return Some(INSTALLED_REFUSAL);
+    }
     if layout.is_sealed_in(&target) {
         return Some(SEALED_REFUSAL);
     }
     if layout.holds_needed(&target) {
         return Some("It holds folders Windows or your account needs.");
+    }
+    let held = layout.apps().apps_in(path);
+    if let Some(first) = held.first() {
+        let one = held.iter().all(|app| app.name == first.name);
+        return Some(if one { HOLDS_APP_REFUSAL } else { HOLDS_APPS_REFUSAL });
     }
     if layout.holds_root(&target) {
         return Some("It holds folders spacehound measures on their own · remove things inside them instead.");
@@ -458,8 +558,172 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    use crate::apps::{InstalledApp, InstalledApps};
+    use crate::classify::{Verdict, classify_with, now_ms};
     use crate::layout::Root;
-    use crate::test_util::{junction, layout, temp_folder};
+    use crate::test_util::{junction, layout, set_age, temp_folder};
+
+    /// An app folder made 850 days ago whose cache changed 3 days ago, like
+    /// CapCut: the folder's own date says 2024, the files inside say now.
+    fn capcut(name: &str) -> (PathBuf, PathBuf, i64, i64) {
+        let base = temp_folder(name);
+        let capcut = base.join("CapCut");
+        let cache = capcut.join("User Data").join("Cache");
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(capcut.join("Apps")).unwrap();
+        set_age(&capcut.join("Apps").join("CapCut.exe"), 850);
+        let fresh = set_age(&cache.join("blob_1"), 3);
+        for folder in [&cache, &capcut.join("User Data"), &capcut.join("Apps")] {
+            set_age(folder, 850);
+        }
+        let own = set_age(&capcut, 850);
+        (base, capcut, own, fresh)
+    }
+
+    fn folder_label(path: &Path, used: &Usage) -> crate::classify::Label {
+        let item = Item { path: path.to_path_buf(), size: 1, dir: true };
+        classify_with(&item, CategoryId::Apps, Some(used), now_ms(), &InstalledApps::default())
+    }
+
+    #[test]
+    fn dates_a_folder_by_the_newest_change_inside() {
+        let (base, capcut, own, fresh) = capcut("capcut-dates");
+        let facts = UsageFacts::default();
+
+        // Not measured yet: only its own date, which never makes it unused.
+        let before = usage_with(std::slice::from_ref(&capcut), &facts)[&capcut];
+        assert_eq!(before, Usage { at: own, kind: UsageKind::FolderOnly });
+        assert_ne!(folder_label(&capcut, &before).verdict, Verdict::Unused);
+
+        // Measured, the way the scan and listings do.
+        remember_newest(&capcut, dir_size(&capcut, &AtomicBool::new(false)).newest);
+        let after = usage_with(std::slice::from_ref(&capcut), &facts)[&capcut];
+        assert_eq!(after, Usage { at: fresh, kind: UsageKind::Changed });
+        let label = folder_label(&capcut, &after);
+        assert_eq!((label.verdict, label.reason.as_str()), (Verdict::Yours, "changed 3 days ago"));
+
+        forget_sizes(&capcut);
+        assert_eq!(usage_with(std::slice::from_ref(&capcut), &facts)[&capcut].kind, UsageKind::FolderOnly);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_scan_and_listings_date_the_folders_they_measure() {
+        let (base, capcut, _, fresh) = capcut("capcut-scan");
+        let l = layout(&base, vec![Root::new(base.clone(), CategoryId::Documents)], vec![]);
+        assert!(!l.remembers_scans(), "test layouts must not touch the real scans.json");
+        crate::scan::start_scan(&l).wait();
+        let facts = UsageFacts::default();
+        assert_eq!(usage_with(std::slice::from_ref(&capcut), &facts)[&capcut], Usage { at: fresh, kind: UsageKind::Changed });
+
+        let user_data = capcut.join("User Data");
+        let list = list_folder(&capcut);
+        while !list.get().done {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(usage_with(std::slice::from_ref(&user_data), &facts)[&user_data], Usage { at: fresh, kind: UsageKind::Changed });
+        forget_sizes(&base);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn an_app_started_since_counts_as_use() {
+        let (base, capcut, _, fresh) = capcut("capcut-launch");
+        remember_newest(&capcut, dir_size(&capcut, &AtomicBool::new(false)).newest);
+        let exe = key(&capcut.join("Apps").join("CapCut.exe"));
+        let ran = |at: i64| UsageFacts { access_times: false, launches: Arc::new(vec![Launch { exe: exe.clone(), at }]) };
+        let yesterday = now_ms() - 86_400_000;
+        let used = usage_with(std::slice::from_ref(&capcut), &ran(yesterday))[&capcut];
+        assert_eq!(used, Usage { at: yesterday, kind: UsageKind::AppOpened });
+        assert_eq!(folder_label(&capcut, &used).reason, "app opened 1 day ago");
+        // The folder above the program counts too; a run older than the newest change does not.
+        let apps = capcut.join("Apps");
+        assert_eq!(usage_with(std::slice::from_ref(&apps), &ran(yesterday))[&apps].kind, UsageKind::AppOpened);
+        let old = usage_with(std::slice::from_ref(&capcut), &ran(fresh - 86_400_000))[&capcut];
+        assert_eq!(old, Usage { at: fresh, kind: UsageKind::Changed });
+        // A program elsewhere says nothing about this folder.
+        let other =
+            UsageFacts { access_times: false, launches: Arc::new(vec![Launch { exe: key(&base.join("CapCutter.exe")), at: yesterday }]) };
+        assert_eq!(usage_with(std::slice::from_ref(&capcut), &other)[&capcut].kind, UsageKind::Changed);
+        forget_sizes(&base);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn says_opened_only_when_windows_records_it() {
+        let base = temp_folder("access-times");
+        let file = base.join("report.pdf");
+        fs::write(&file, b"x").unwrap();
+        let now = SystemTime::now();
+        let times = fs::FileTimes::new().set_modified(now - std::time::Duration::from_secs(400 * 86_400)).set_accessed(now);
+        fs::OpenOptions::new().write(true).open(&file).unwrap().set_times(times).unwrap();
+        let on = UsageFacts { access_times: true, launches: Arc::default() };
+        let off = UsageFacts::default();
+        assert_eq!(usage_with(std::slice::from_ref(&file), &on)[&file].kind, UsageKind::Opened);
+        let used = usage_with(std::slice::from_ref(&file), &off)[&file];
+        assert_eq!(used.kind, UsageKind::Changed);
+        assert!(now_ms() - used.at > 399 * 86_400_000);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn refuses_installed_app_folders_but_not_what_is_inside() {
+        let base = Path::new("C:\\sh-test");
+        let local = base.join("local");
+        let uninstall = "\"C:\\sh-test\\local\\CapCut\\Apps\\uninst.exe\"";
+        let apps = InstalledApps::new(vec![
+            InstalledApp { name: "CapCut".into(), folder: local.join("CapCut\\Apps"), uninstall: Some(uninstall.into()) },
+            InstalledApp { name: "Discord".into(), folder: local.join("Discord"), uninstall: None },
+        ]);
+        let l = layout(base, vec![Root::new(local.clone(), CategoryId::Apps)], vec![]).with_apps(Arc::new(apps));
+        let refused = |path: PathBuf| assert_eq!(cannot_remove(&path, &l).as_deref(), Some(INSTALLED_REFUSAL), "{}", path.display());
+        refused(local.join("CapCut"));
+        refused(local.join("CapCut\\Apps"));
+        refused(local.join("discord"));
+        assert!(move_to_recycle_bin(&local.join("CapCut"), &l).is_err());
+        assert_eq!(risky(&local.join("Discord"), &l), Some(INSTALLED_REFUSAL));
+        // Its cache, and anything inside the app's own folder, stay removable.
+        assert!(cannot_remove(&local.join("CapCut\\User Data\\Cache"), &l).is_none());
+        assert!(cannot_remove(&local.join("CapCut\\User Data"), &l).is_none());
+        assert!(cannot_remove(&local.join("Discord\\Cache"), &l).is_none());
+        assert!(cannot_remove(&local.join("Discord app"), &l).is_none());
+        // What an Uninstall button would run.
+        let found = l.apps_in(&local.join("CapCut"));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].uninstall.as_deref(), Some(uninstall));
+        assert!(l.apps_in(&local.join("CapCut\\User Data")).is_empty());
+    }
+
+    #[test]
+    fn folders_holding_apps_are_refused_as_holders_not_as_an_app() {
+        let base = Path::new("C:\\sh-test");
+        let tools = base.join("Tools");
+        let cache = base.join("ProgramData\\Package Cache");
+        let apps = InstalledApps::new(vec![
+            InstalledApp { name: "Editor".into(), folder: tools.join("Editor"), uninstall: None },
+            InstalledApp { name: "Pixel Studio".into(), folder: tools.join("Viewer\\bin"), uninstall: None },
+            InstalledApp { name: "Visual C++ x64".into(), folder: cache.join("{1}"), uninstall: None },
+            InstalledApp { name: "Visual C++ x86".into(), folder: cache.join("{2}"), uninstall: None },
+        ]);
+        let l = layout(base, vec![Root::new(base.to_path_buf(), CategoryId::Documents)], vec![]).with_apps(Arc::new(apps.clone()));
+        let refusal = |path: PathBuf| cannot_remove(&path, &l);
+        assert_eq!(refusal(tools.clone()).as_deref(), Some(HOLDS_APPS_REFUSAL));
+        assert_eq!(refusal(tools.join("Viewer")).as_deref(), Some(HOLDS_APP_REFUSAL), "holds Viewer\\bin, is not named after it");
+        assert_eq!(refusal(tools.join("Editor")).as_deref(), Some(INSTALLED_REFUSAL));
+        for path in [cache.clone(), cache.join("{1}"), cache.join("{1}\\vc_redist.x64.exe")] {
+            assert_eq!(refusal(path.clone()).as_deref(), Some(INSTALLER_CACHE_REFUSAL), "{}", path.display());
+        }
+        // The label agrees: an app only where the refusal says it is one.
+        let label = |path: &Path| {
+            let item = Item { path: path.to_path_buf(), size: 1, dir: true };
+            classify_with(&item, CategoryId::Documents, None, now_ms(), &apps).reason
+        };
+        assert_eq!(label(&tools.join("Editor")), crate::apps::INSTALLED_REASON);
+        assert_ne!(label(&tools), crate::apps::INSTALLED_REASON);
+        assert_ne!(label(&tools.join("Viewer")), crate::apps::INSTALLED_REASON);
+        assert_eq!(label(&cache), crate::apps::INSTALLER_CACHE_REASON);
+        assert_eq!(label(&cache.join("{2}")), crate::apps::INSTALLER_CACHE_REASON);
+    }
 
     #[test]
     fn refuses_folders_holding_protected_ones() {

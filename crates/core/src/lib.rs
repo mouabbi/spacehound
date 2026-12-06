@@ -3,6 +3,7 @@
 //! unused, finding where the space in a folder really is, and removing things
 //! safely. The terminal app and a future desktop app both build on this.
 
+pub mod apps;
 pub mod browse;
 pub mod categories;
 pub mod classify;
@@ -10,6 +11,8 @@ pub mod clean;
 pub mod demo;
 pub mod drives;
 pub mod format;
+pub mod history;
+pub mod launches;
 pub mod layout;
 pub mod paths;
 pub mod recycle;
@@ -59,6 +62,26 @@ mod test_util {
         let (mut parts, sealed) = parts_for(&drive, &env);
         parts.roots.push(Root::new(PathBuf::from("C:\\$Recycle.Bin\\S-1-5-21-1"), Trash));
         Layout::new(parts).seal(sealed)
+    }
+
+    /// Sets when a file or folder was last modified to `days` days ago, and
+    /// returns that time in milliseconds since 1970. Makes the file when missing.
+    pub fn set_age(path: &Path, days: u64) -> i64 {
+        let when = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true);
+        if path.is_dir() {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                // FILE_FLAG_BACKUP_SEMANTICS: needed to open a folder.
+                options.custom_flags(0x0200_0000);
+            }
+        } else {
+            options.create(true).truncate(false);
+        }
+        options.open(path).unwrap().set_modified(when).unwrap();
+        when.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64
     }
 
     /// The same path with the `\\?\` prefix, so Windows keeps trailing dots and spaces.

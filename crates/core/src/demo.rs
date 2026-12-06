@@ -7,10 +7,13 @@ use crate::browse::Culprit;
 use crate::categories::CategoryId::{self, *};
 use crate::classify::{Usage, UsageKind, is_whole, now_ms};
 use crate::drives::{Drive, DriveKind, Space};
+use crate::history::PastScan;
 use crate::layout::{Layout, LayoutParts, Root};
 use crate::scan::{Item, Phase, ScanHandle};
 
 const GB: f64 = 1e9;
+/// How long the made-up scan takes per entry.
+const STEP: std::time::Duration = std::time::Duration::from_millis(55);
 const HOME: &str = "C:\\Users\\you";
 
 pub fn demo_drives() -> Vec<Drive> {
@@ -23,6 +26,8 @@ pub fn demo_space(drive: &Drive) -> Space {
 }
 
 pub fn demo_layout(drive: &Drive) -> Layout {
+    // Labels on the made-up PC must not depend on what this PC has installed.
+    crate::apps::set_installed(Default::default());
     let home = PathBuf::from(HOME);
     let roots = vec![Root { path: home.clone(), category: Documents, hidden: Some(Developer) }, Root::new(drive.root.clone(), Documents)];
     Layout::new(LayoutParts { drive: drive.clone(), home, roots, look_only: None, skip: vec![], protected: vec![], managed: vec![] })
@@ -103,12 +108,19 @@ pub fn start_demo_scan(layout: &Layout) -> ScanHandle {
     let drive = layout.drive.clone();
     std::thread::spawn(move || {
         let space = demo_space(&drive);
-        worker.update(|s| s.space = space);
-        for (category, path, size, dir) in entries(&drive) {
+        let all = entries(&drive);
+        // As if the last scan had taken just as long, so the progress line has a past to go by.
+        let past =
+            PastScan { seconds: all.len() as f64 * STEP.as_secs_f64(), bytes: all.iter().map(|(_, _, size, _)| (size * GB) as u64).sum() };
+        worker.update(|s| {
+            s.space = space;
+            s.past = Some(past);
+        });
+        for (category, path, size, dir) in all {
             if worker.cancelled() {
                 return;
             }
-            std::thread::sleep(std::time::Duration::from_millis(55));
+            std::thread::sleep(STEP);
             let bytes = (size * GB) as u64;
             worker.update(|s| {
                 s.current = path.into();

@@ -3,7 +3,9 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use crate::apps::{self, InstalledApp, InstalledApps};
 use crate::categories::CategoryId::{self, *};
 use crate::drives::Drive;
 use crate::paths::{at_or_inside, inside, key};
@@ -90,6 +92,10 @@ pub struct Layout {
     managed: Vec<(String, &'static str)>,
     /// Roots with a junction or link somewhere above them.
     linked_keys: Vec<String>,
+    /// Programs installed on this PC: their folders are not removed whole.
+    apps: Arc<InstalledApps>,
+    /// True when finished scans are timed for the next one's progress line.
+    remember_scans: bool,
 }
 
 pub struct LayoutParts {
@@ -129,7 +135,38 @@ impl Layout {
             home,
             roots,
             look_only,
+            apps: Arc::default(),
+            remember_scans: false,
         }
+    }
+
+    /// The installed apps whose folders this layout refuses to remove whole.
+    pub fn with_apps(mut self, apps: Arc<InstalledApps>) -> Layout {
+        self.apps = apps;
+        self
+    }
+
+    /// True when the folder is an installed app's folder or holds one.
+    pub fn holds_app(&self, path_key: &str) -> bool {
+        self.apps.holds_app(path_key)
+    }
+
+    /// The installed apps this layout knows.
+    pub fn apps(&self) -> &InstalledApps {
+        &self.apps
+    }
+
+    /// The installed apps whose folders are this folder or inside it, each
+    /// with its uninstall command: what an Uninstall button would run.
+    pub fn apps_in(&self, path: &Path) -> Vec<InstalledApp> {
+        self.apps.apps_in(path).into_iter().cloned().collect()
+    }
+
+    /// True when a finished scan of this layout is timed and kept, so the
+    /// next scan of the drive can say how long is left. Only real drives are:
+    /// not the demo, not the folders tests make.
+    pub fn remembers_scans(&self) -> bool {
+        self.remember_scans
     }
 
     pub fn is_root(&self, path_key: &str) -> bool {
@@ -284,7 +321,9 @@ pub fn layout_for(drive: &Drive) -> Layout {
     } else {
         None
     };
-    Layout::new(parts).seal(sealed)
+    let mut layout = Layout::new(parts).seal(sealed).with_apps(apps::refresh());
+    layout.remember_scans = true;
+    layout
 }
 
 /// The folders to measure and guard on a drive, before checking which of
@@ -532,6 +571,19 @@ mod tests {
         assert!(!l.is_sealed_in("c:\\users\\mo\\profile\\cache"));
         assert!(l.is_sealed_in("c:\\users\\mo\\profile\\cookies"));
         assert!(l.is_sealed_in("c:\\users\\mo\\profile\\cache2\\x"), "a look-alike of the root stays sealed");
+    }
+
+    #[test]
+    fn only_real_drives_remember_scan_times_and_know_installed_apps() {
+        assert!(!crate::test_util::system_layout().remembers_scans());
+        let drive = Drive::new(crate::drives::system_letter(), "Windows", "NTFS", DriveKind::System);
+        let real = layout_for(&drive);
+        assert!(real.remembers_scans());
+        // Installed apps are refused whole; nothing is found inside a made-up folder.
+        assert!(!real.holds_app("c:\\sh-test\\nothing here"));
+        for app in crate::apps::installed().all() {
+            assert!(real.holds_app(&key(&app.folder)), "{}", app.folder.display());
+        }
     }
 
     #[test]

@@ -9,10 +9,12 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 
+use spacehound_core::apps::INSTALLED_TAG;
 use spacehound_core::browse::deletes_for_good;
 use spacehound_core::categories::{CategoryId, Tier};
-use spacehound_core::classify::{Verdict, classify, now_ms, short_age};
+use spacehound_core::classify::{Label, Verdict, after_tag, now_ms, short_age};
 use spacehound_core::format::{capacity, gb, pct, size};
+use spacehound_core::history::{Estimate, progress_words};
 use spacehound_core::paths::{name, relative};
 use spacehound_core::scan::{Item, Phase};
 
@@ -30,6 +32,8 @@ pub const RED: Color = Color::Rgb(248, 113, 113);
 pub const GREEN: Color = Color::Rgb(74, 222, 128);
 pub const AMBER: Color = Color::Rgb(251, 191, 36);
 const SYSTEM: Color = Color::Rgb(124, 138, 160);
+/// Installed apps, the desktop's link blue.
+const APP: Color = Color::Rgb(157, 180, 255);
 /// The view under the list of keys, and the list's own background.
 const UNDER_HELP: Color = Color::Rgb(48, 48, 48);
 const PANEL: Color = Color::Rgb(22, 22, 22);
@@ -163,32 +167,33 @@ fn put_spans(buf: &mut Buffer, x: u16, y: u16, limit: u16, spans: &[Span]) -> u1
     spans.iter().fold(x, |x, (text, style)| put(buf, x, y, limit, text, *style))
 }
 
-/// "12s", "1m 12s", "1h 5m".
-fn elapsed_text(elapsed: Duration) -> String {
-    let s = elapsed.as_secs();
-    if s < 60 {
-        format!("{s}s")
-    } else if s < 3600 {
-        format!("{}m {}s", s / 60, s % 60)
-    } else {
-        format!("{}h {}m", s / 3600, s % 3600 / 60)
-    }
+/// What the header says while measuring, longest first, so the widest that
+/// fits can be shown: "measuring · 38 GB of about 214 GB · 12s · about 40s
+/// left", in the desktop's words (see [`progress_words`]). The time taken
+/// goes first when room is short, then the drive's used space.
+fn progress_lines(measured: u64, used: u64, elapsed: Duration, estimate: Option<&Estimate>) -> Vec<String> {
+    let words = progress_words(measured, used, elapsed, estimate);
+    let line = |parts: &[&str]| {
+        let mut all = vec!["measuring"];
+        all.extend(parts.iter().copied().chain(words.left.as_deref()));
+        all.join(" · ")
+    };
+    let mut lines = vec![
+        words.line(),
+        line(&[&words.amount]),
+        line(&[&words.measured]),
+        line(&[]),
+        format!("measuring · {}", words.measured),
+        "measuring".into(),
+    ];
+    let mut seen = std::collections::HashSet::new();
+    lines.retain(|line| seen.insert(line.clone()));
+    lines
 }
 
-/// "45%": the share of the drive's used space measured so far. Never 100%
-/// before the scan ends: what is measured can pass what Windows counts as
-/// used. Without a used size, the bytes measured.
-fn progress_done(measured: u64, used: u64) -> String {
-    if used > 0 {
-        format!("{}%", (measured as f64 / used as f64 * 100.0).floor().min(99.0) as u64)
-    } else {
-        format!("{} measured", gb(measured))
-    }
-}
-
-/// "45% · 1m 12s": how far the scan is, and the time taken.
-fn progress_text(measured: u64, used: u64, elapsed: Duration) -> String {
-    format!("{} · {}", progress_done(measured, used), elapsed_text(elapsed))
+/// The whole progress line: "measuring · 38 GB of about 214 GB · 12s".
+pub fn progress_text(measured: u64, used: u64, elapsed: Duration, estimate: Option<&Estimate>) -> String {
+    progress_lines(measured, used, elapsed, estimate).swap_remove(0)
 }
 
 /// "a 1.2 GB  ·  b 800 MB  ·  +3 more": as many whole entries (name, size)
@@ -255,6 +260,13 @@ fn verdict_style(verdict: Verdict) -> (Color, &'static str) {
         Verdict::Yours => (MUTED, ""),
         Verdict::System => (SYSTEM, "system"),
     }
+}
+
+/// The colour and the tag of a label in the list. An installed app is not
+/// "system": it is yours to uninstall. Its tag column is six wide, so the
+/// row says "app" and the words under it "installed app", as the desktop's tag does.
+fn label_style(label: &Label) -> (Color, &'static str) {
+    if label.tag() == INSTALLED_TAG { (APP, "app") } else { verdict_style(label.verdict) }
 }
 
 fn tier_color(tier: Tier) -> Color {
@@ -356,15 +368,12 @@ fn top_line(buf: &mut Buffer, ui: &mut Ui, app: &App, x0: u16, right: u16, y: u1
         let doing = format!("{doing}{}", app.marker());
         (doing, rgb(action.id.info().color), app.short(Path::new(&action.current)))
     } else if app.scan.phase == Phase::Scanning {
-        // As much of the progress as fits next to the drives: the time goes first.
-        let (measured, used) = (app.scan.measured, app.scan.space.used);
-        let candidates = [
-            format!("measuring · {}", progress_text(measured, used, app.scan_started.elapsed())),
-            format!("measuring · {}", progress_done(measured, used)),
-            "measuring".into(),
-        ];
-        let [.., last] = &candidates;
-        let head = candidates.iter().find(|h| width(h) + 2 <= room).unwrap_or(last).clone();
+        // As much of the progress as fits next to the drives.
+        let elapsed = app.scan_started.elapsed();
+        let estimate = app.scan.estimate(elapsed);
+        let candidates = progress_lines(app.scan.measured, app.scan.space.used, elapsed, estimate.as_ref());
+        let last = candidates.last().cloned().unwrap_or_default();
+        let head = candidates.into_iter().find(|h| width(h) + 2 <= room).unwrap_or(last);
         (head, FG, app.short(Path::new(&app.scan.current)))
     } else {
         let blocked = app.scan.blocked.len();
@@ -548,6 +557,14 @@ fn telling(item: &Item, culprit: Option<&CulpritState>) -> bool {
     }
 }
 
+/// True when the "can't remove" line under an item says what its label's
+/// reason says ("installed app · uninstall it in settings › apps or with its
+/// own uninstaller"), so the reason is not shown above it as well.
+fn said_below(reason: &str, why_not: Option<&str>) -> bool {
+    let plain = |text: &str| text.trim().trim_end_matches('.').to_lowercase();
+    !reason.is_empty() && why_not.is_some_and(|why| plain(why) == plain(reason))
+}
+
 enum Line {
     Item(usize),
     /// Words under the highlighted item, wrapped to the width of the list.
@@ -589,12 +606,17 @@ fn list_lines(app: &App, entries: &[Item], total: usize, every_culprit: bool, wi
             // removed gets one, before either gets more.
             let extra = rows.saturating_sub(2 + usize::from(under.is_some()));
             let label = app.label(item);
-            if !label.reason.is_empty() || label.verdict != Verdict::Yours {
-                let (color, _) = verdict_style(label.verdict);
-                let word =
-                    if label.verdict == Verdict::Unused { "probably unused".into() } else { format!("{:?}", label.verdict).to_lowercase() };
-                let reason = if label.reason.is_empty() { String::new() } else { format!(" · {}", label.reason) };
-                let parts = [(word.as_str(), bold(color)), (reason.as_str(), style(MUTED))];
+            // Said once: the item's row already shows its tag.
+            if !said_below(&label.reason, blocked.as_deref()) && (!label.reason.is_empty() || label.verdict != Verdict::Yours) {
+                let (color, _) = label_style(&label);
+                let word = match label.verdict {
+                    Verdict::Unused => "probably unused",
+                    Verdict::Yours => "yours",
+                    _ => label.tag(),
+                };
+                let reason = after_tag(&label.reason, word);
+                let reason = if reason.is_empty() { String::new() } else { format!(" · {reason}") };
+                let parts = [(word, bold(color)), (reason.as_str(), style(MUTED))];
                 let most = if blocked.is_some() { extra.saturating_sub(1).max(extra.min(1)) } else { extra };
                 lines.extend(wrap(&parts, width, most.min(2)).into_iter().map(Line::Text));
             }
@@ -835,7 +857,7 @@ fn item_line(buf: &mut Buffer, ui: &mut Ui, app: &App, item: &Item, index: usize
     let selected = app.row == index;
     let focused = selected && app.pane == Pane::List;
     let label = app.label(item);
-    let (verdict_color, tag) = verdict_style(label.verdict);
+    let (verdict_color, tag) = label_style(&label);
     // Narrower, the dots shrink; narrower still, they and the share go.
     let dot_count: u16 = match area.width {
         72.. => 16,
@@ -907,7 +929,9 @@ fn item_line(buf: &mut Buffer, ui: &mut Ui, app: &App, item: &Item, index: usize
         put_right(buf, x + 4, y, &pct(item.size, app.scope_size()), style(FAINT));
         x += 5;
     }
-    if let Some(used) = app.usage.get(&item.path) {
+    // A folder's own date says nothing about what is inside (an app folder
+    // made in 2024 whose files changed today): no date until it is measured.
+    if let Some(used) = app.usage.get(&item.path).filter(|u| u.kind.telling()) {
         let age = now_ms() - used.at;
         put_right(buf, x + 6, y, &short_age(age), style(if age > 180 * 86_400_000 { AMBER } else { FAINT }));
     }
@@ -918,8 +942,9 @@ fn item_line(buf: &mut Buffer, ui: &mut Ui, app: &App, item: &Item, index: usize
 fn culprit_line(buf: &mut Buffer, app: &App, item: &Item, x: u16, y: u16, limit: u16, highlighted: bool) {
     let Some(CulpritState::Done(culprit)) = app.culprits.get(&item.path) else { return };
     let Some(last) = culprit.chain.last() else { return };
-    let verdict = classify(last, app.selected, None, now_ms()).verdict;
-    let (color, tag) = verdict_style(verdict);
+    let label = app.label_with(last, None);
+    let verdict = label.verdict;
+    let (color, tag) = label_style(&label);
     let mut tail = format!("  {} · {}", size(last.size), pct(last.size, item.size));
     if verdict != Verdict::Yours && !tag.is_empty() {
         tail += &format!("  {tag}");
@@ -1264,15 +1289,34 @@ mod tests {
     }
 
     #[test]
-    fn progress_counts_used_space_and_time() {
+    fn progress_says_how_much_and_how_long_without_a_percent() {
         let gb = 1_000_000_000;
-        assert_eq!(progress_text(45 * gb, 100 * gb, Duration::from_secs(72)), "45% · 1m 12s");
-        assert_eq!(progress_text(12 * gb, 100 * gb, Duration::from_secs(12)), "12% · 12s");
-        // Measured can pass what Windows counts as used: never 100% while measuring.
-        assert_eq!(progress_text(100 * gb, 100 * gb, Duration::ZERO), "99% · 0s");
-        assert_eq!(progress_text(130 * gb, 100 * gb, Duration::ZERO), "99% · 0s");
-        assert_eq!(progress_text(12_300_000_000, 0, Duration::from_secs(5)), "12.3 GB measured · 5s");
-        assert_eq!(elapsed_text(Duration::from_secs(3725)), "1h 2m");
+        let left = |secs: f64| Estimate { remaining: Duration::from_secs_f64(secs), fraction: 0.5 };
+        let text =
+            |measured, used, secs, estimate: Option<Estimate>| progress_text(measured, used, Duration::from_secs(secs), estimate.as_ref());
+        // The words are core's, the same as the desktop's; tested there.
+        assert_eq!(text(118 * gb, 214 * gb, 8, Some(left(44.0))), "measuring · 118 GB of about 214 GB · 8s · about 45s left");
+        assert_eq!(text(230 * gb, 214 * gb, 62, None), "measuring · 230 GB · 1m 2s");
+
+        // Shorter and shorter, each one different, down to the bare word.
+        let lines = progress_lines(38 * gb, 214 * gb, Duration::from_secs(12), Some(&left(40.0)));
+        assert_eq!(
+            lines,
+            [
+                "measuring · 38 GB of about 214 GB · 12s · about 40s left",
+                "measuring · 38 GB of about 214 GB · about 40s left",
+                "measuring · 38 GB · about 40s left",
+                "measuring · about 40s left",
+                "measuring · 38 GB",
+                "measuring",
+            ]
+        );
+        let lines = progress_lines(38 * gb, 214 * gb, Duration::from_secs(12), None);
+        assert_eq!(
+            lines,
+            ["measuring · 38 GB of about 214 GB · 12s", "measuring · 38 GB of about 214 GB", "measuring · 38 GB", "measuring"]
+        );
+        assert!(lines.iter().all(|l| !l.contains('%')));
     }
 
     #[test]
@@ -1280,13 +1324,15 @@ mod tests {
         let mut app = App::new(Options { demo: true, dry_run: false, drive: None });
         let mut ui = Ui::default();
         settle(&mut app, Duration::from_millis(400));
-        assert_eq!(app.scan.phase, Phase::Scanning);
-        let screen = render(&mut app, &mut ui, 108, 34);
-        let top = screen.lines().nth(1).unwrap();
-        let progress = top.split("measuring · ").nth(1).unwrap_or_else(|| panic!("{top}"));
-        let percent: u64 = progress.split('%').next().unwrap().parse().unwrap_or_else(|_| panic!("{top}"));
-        assert!(percent <= 99);
-        assert!(progress.contains("% · 0s"), "{top}");
+        for (w, h) in [(118, 34), (80, 24)] {
+            assert_eq!(app.scan.phase, Phase::Scanning);
+            let screen = render(&mut app, &mut ui, w, h);
+            let top = screen.lines().nth(1).unwrap();
+            assert!(!top.contains('%'), "{top}");
+            // The demo has a past scan to go by: the time left fits even at 80 columns.
+            assert!(top.contains("measuring · ") && top.contains(" left"), "{w}x{h}: {top}");
+            assert!(w < 118 || top.contains(" GB of about 431 GB · 0s · "), "{w}x{h}: {top}");
+        }
     }
 
     #[test]
@@ -1425,6 +1471,108 @@ mod tests {
         let end = top.find("look only").unwrap_or_else(|| panic!("{top}")) + "look only".len();
         let status = &top[end..];
         assert!(status.starts_with("  ") && status.trim_start().starts_with("measur"), "{top}");
+    }
+
+    /// The detail pane's rows as one line of words, for text that wraps.
+    fn detail_words(screen: &str, w: u16) -> String {
+        squash(&detail(screen, w).join(" "))
+    }
+
+    /// Highlights the listed item with this name.
+    fn highlight(app: &mut App, wanted: &str) -> Item {
+        let row = app.entries().iter().position(|i| name(&i.path) == wanted).unwrap_or_else(|| panic!("no {wanted}"));
+        app.row = row;
+        app.entries()[row].clone()
+    }
+
+    #[test]
+    fn installed_apps_say_why_once() {
+        use spacehound_core::apps::{INSTALLED_REFUSAL, InstalledApp, InstalledApps};
+        use std::sync::Arc;
+        let (mut app, mut ui) = demo();
+        // The demo's files, but a real run: CapCut is installed in AppData.
+        app.opts.demo = false;
+        let local = Path::new(r"C:\Users\you\AppData\Local");
+        let installed =
+            Arc::new(InstalledApps::new(vec![InstalledApp { name: "CapCut".into(), folder: local.join(r"CapCut\Apps"), uninstall: None }]));
+        app.apps = installed.clone();
+        let without_apps = app.layout.clone();
+        app.layout = app.layout.take().map(|l| l.with_apps(installed));
+        let apps = &mut app.scan.items[CategoryId::Apps.index()];
+        apps.push(Item { path: local.join("CapCut"), size: 6_500_000_000, dir: true });
+        apps.sort_by_key(|i| std::cmp::Reverse(i.size));
+        app.select(CategoryId::Apps, Pane::List);
+        highlight(&mut app, "CapCut");
+        // Its row is tagged as an app, not as Windows'.
+        let row = |screen: &str| screen.lines().find(|l| l.contains("CapCut\\")).unwrap_or_default().to_string();
+
+        let refusal = format!("can't remove: {}", INSTALLED_REFUSAL.to_lowercase());
+        for (w, h) in [(118, 34), (80, 24)] {
+            let screen = render(&mut app, &mut ui, w, h);
+            assert!(detail_words(&screen, w).contains(&refusal), "{w}x{h}:\n{screen}");
+            assert_eq!(screen.matches("installed app").count(), 1, "{w}x{h}:\n{screen}");
+            assert!(!screen.contains("move to recycle bin"), "{w}x{h}:\n{screen}");
+            assert!(row(&screen).contains(" app ") && !row(&screen).contains("system"), "{w}x{h}:\n{screen}");
+        }
+
+        // Refused for another reason, or not at all: the words under it say
+        // what it is, once, the way the desktop's card does.
+        app.layout = without_apps;
+        for (w, h) in [(118, 34), (80, 24)] {
+            let screen = render(&mut app, &mut ui, w, h);
+            let words = detail_words(&screen, w);
+            assert!(words.contains("installed app · uninstall it in settings › apps or with its own uninstaller"), "{w}x{h}:\n{screen}");
+            assert_eq!(screen.matches("installed app").count(), 1, "{w}x{h}:\n{screen}");
+            assert!(row(&screen).contains(" app "), "{w}x{h}:\n{screen}");
+        }
+    }
+
+    #[test]
+    fn program_folders_on_the_demo_pc_say_why_once() {
+        let (mut app, mut ui) = demo();
+        app.select(CategoryId::Apps, Pane::List);
+        highlight(&mut app, "Steam");
+        for (w, h) in [(118, 34), (80, 24)] {
+            let screen = render(&mut app, &mut ui, w, h);
+            assert!(detail_words(&screen, w).contains("can't remove: installed program · uninstall it in settings › apps."), "{screen}");
+            assert_eq!(screen.matches("installed program").count(), 1, "{w}x{h}:\n{screen}");
+            assert!(!screen.contains("move to recycle bin"), "{w}x{h}:\n{screen}");
+        }
+        // The demo still offers what is yours.
+        app.select(CategoryId::Documents, Pane::List);
+        assert!(render(&mut app, &mut ui, 118, 34).contains("del move to recycle bin"));
+    }
+
+    #[test]
+    fn dates_say_what_they_are() {
+        use spacehound_core::classify::{Usage, UsageKind};
+        const DAY: i64 = 86_400_000;
+        let (mut app, mut ui) = demo();
+        app.select(CategoryId::Documents, Pane::List);
+        let thesis = highlight(&mut app, "thesis");
+        let row = |screen: &str| screen.lines().find(|l| l.contains("thesis\\")).unwrap_or_default().to_string();
+
+        // A program inside was started three days ago: the label says so.
+        app.usage.insert(thesis.path.clone(), Usage { at: now_ms() - 3 * DAY, kind: UsageKind::AppOpened });
+        for (w, h) in [(118, 34), (80, 24)] {
+            let screen = render(&mut app, &mut ui, w, h);
+            assert!(screen.contains("yours · app opened 3 days ago"), "{w}x{h}:\n{screen}");
+            assert!(row(&screen).ends_with("3d"), "{w}x{h}:\n{screen}");
+        }
+
+        // Only the folder's own date, from 2 years ago: no date, and not unused.
+        app.usage.insert(thesis.path.clone(), Usage { at: now_ms() - 800 * DAY, kind: UsageKind::FolderOnly });
+        for (w, h) in [(118, 34), (80, 24)] {
+            let screen = render(&mut app, &mut ui, w, h);
+            assert!(!row(&screen).ends_with("2y"), "{w}x{h}:\n{screen}");
+            assert!(!screen.contains("unused ·") && !screen.contains("not touched"), "{w}x{h}:\n{screen}");
+        }
+
+        // The newest change inside was 2 years ago: that is telling.
+        app.usage.insert(thesis.path, Usage { at: now_ms() - 800 * DAY, kind: UsageKind::Changed });
+        let screen = render(&mut app, &mut ui, 118, 34);
+        assert!(row(&screen).ends_with("2y"), "{screen}");
+        assert!(screen.contains("probably unused · not touched in 2 years"), "{screen}");
     }
 
     #[test]

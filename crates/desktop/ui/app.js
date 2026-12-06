@@ -17,6 +17,7 @@ let view = null;
 let lastText = "";
 let hover = null;        // category under the mouse in the usage bar
 let hiddenNote = "";     // note the user closed
+let hiddenUnreadable = ""; // "folders unreadable" line the user closed
 let localError = "";     // error that never reached the Rust side
 let pendingToken = null; // confirmation on screen
 let wantFocus = null;    // data-key of the element to keep focused across redraws
@@ -233,12 +234,20 @@ function renderHeader() {
   }
 }
 
+/**
+ * One line across the top. Kept to a single line so the item list keeps its
+ * room; the whole text is in the tooltip. Errors and notes may wrap: they are
+ * read once and closed.
+ */
 function banner(kind, text, path, closable) {
   const box = el("div", "banner " + kind);
-  if (kind === "work") box.appendChild(el("span", "spinner"));
+  // A scan has no honest percent: a moving bar says it is working, the text says how far.
+  if (kind === "scan") box.appendChild(el("span", "sweep"));
+  else if (kind === "work") box.appendChild(el("span", "spinner"));
   const grow = el("div", "grow");
-  grow.appendChild(el("span", null, text));
+  grow.appendChild(el("span", "text", text));
   if (path) grow.appendChild(el("span", "path", path));
+  box.title = path ? text + "\n" + path : text;
   box.appendChild(grow);
   if (closable) {
     const close = keyed(button("close", "×", closable), "close:" + kind);
@@ -254,14 +263,17 @@ function renderBanners() {
   if (view.dry_run_text) box.appendChild(banner("dry", view.dry_run_text, null));
   if (view.look_only) box.appendChild(banner("warn", "Look only: " + view.look_only, null));
   if (view.busy) box.appendChild(banner("work", view.busy, view.busy_path));
-  else if (view.scanning) box.appendChild(banner("work", view.progress, view.current));
+  else if (view.scanning) box.appendChild(banner("scan", view.progress, view.current));
   if (localError) {
     box.appendChild(banner("error", localError, null, () => { localError = ""; render(); }));
   } else if (view.note && view.note.text !== hiddenNote) {
     const text = view.note.text;
-    box.appendChild(banner(view.note.error ? "error" : "info", text, null, () => { hiddenNote = text; render(); }));
+    box.appendChild(banner(view.note.error ? "error" : "info note", text, null, () => { hiddenNote = text; render(); }));
   }
-  if (view.unreadable) box.appendChild(banner("info", view.unreadable, null));
+  if (view.unreadable && view.unreadable !== hiddenUnreadable) {
+    const text = view.unreadable;
+    box.appendChild(banner("info", text, null, () => { hiddenUnreadable = text; render(); }));
+  }
   if (view.freed && !view.busy) box.appendChild(el("div", "hint", view.freed));
 }
 
@@ -287,7 +299,9 @@ function renderBar() {
 }
 
 function renderHint() {
-  $("bar-hint").textContent = hover || "Hover a block for its size · click it to open that category";
+  const hint = $("bar-hint");
+  hint.textContent = hover || "Click a block to open it";
+  hint.title = hover ? "" : "Hover a block for its size · click it to open that category";
 }
 
 function renderCategories() {
@@ -313,9 +327,9 @@ function renderDetail() {
   const box = $("detail-head");
   box.replaceChildren();
 
-  // Breadcrumb, title and filter.
-  const head = el("div", "detail-head");
-  const left = el("div");
+  // Breadcrumb, then the title on one line with its facts in a smaller line
+  // under it, then what this is on one line (all of it in the tooltip): the
+  // item list below keeps its room even with long titles and blurbs.
   if (d.crumbs.length > 0) {
     const crumbs = el("div", "crumbs");
     crumbs.appendChild(keyed(button("link", d.name, () => call("crumb", { level: null })), "crumb:top"));
@@ -324,19 +338,26 @@ function renderDetail() {
       if (i + 1 < d.crumbs.length) crumbs.appendChild(keyed(button("link", name, () => call("crumb", { level: i })), "crumb:" + i));
       else crumbs.appendChild(el("span", null, name));
     });
-    left.appendChild(crumbs);
+    box.appendChild(crumbs);
   }
-  const title = el("h2", null, d.crumbs.length ? d.crumbs[d.crumbs.length - 1] : d.name);
-  let rest = " · " + d.size;
-  if (d.junk) rest += " · " + d.junk + " junk";
-  if (d.unused) rest += " · " + d.unused + " probably unused";
-  title.appendChild(el("span", "rest", rest));
+  const head = el("div", "detail-head");
+  const left = el("div", "title-block");
+  const name = d.crumbs.length ? d.crumbs[d.crumbs.length - 1] : d.name;
+  const title = el("h2");
+  const words = el("span", "title-text", name);
+  words.appendChild(el("span", "rest", " · " + d.size));
+  words.title = name + " · " + d.size;
+  title.appendChild(words);
   if (!d.crumbs.length) {
     const tier = el("span", "tier " + d.tier_kind, d.tier);
     tier.title = d.tier_about;
     title.appendChild(tier);
   }
-  left.appendChild(title);
+  const facts = el("div", "facts");
+  facts.appendChild(el("span", null, d.share));
+  if (d.junk) facts.append(" · ", el("span", "junk", d.junk + " junk"));
+  if (d.unused) facts.append(" · ", el("span", "unused", d.unused + " probably unused"));
+  left.append(title, facts);
 
   const actions = el("div", "head-actions");
   if (d.clear && !view.look_only) {
@@ -354,11 +375,12 @@ function renderDetail() {
   filter.append(all, junk);
   actions.appendChild(filter);
   head.append(left, actions);
-  box.append(head, el("div", "about", d.about + " · " + d.share));
-
-  const count = el("div", "count");
-  count.append(el("span", null, d.count), el("span", null, "last used"));
-  box.appendChild(count);
+  // What this is, and how many items, on one line.
+  const about = el("div", "about");
+  const what = el("span", "about-text", d.about);
+  what.title = d.about;
+  about.append(what, el("span", "count", d.count));
+  box.append(head, about);
 
   // The list, in its own scrolling box. A different list starts at the top.
   const list = $("detail-list");
@@ -394,7 +416,7 @@ function card(item, open, color) {
   top.appendChild(icon(item.dir ? "folder" : "file", item.dir ? color : "#9a9a9a"));
   top.appendChild(el("span", "name", item.name + (item.dir ? "\\" : "")));
   if (item.place) top.appendChild(el("span", "place", item.place));
-  if (item.tag) top.appendChild(el("span", "tag " + item.tag, item.tag));
+  if (item.tag) top.appendChild(el("span", "tag " + item.tag, item.tag_text));
   if (!open && item.used) top.appendChild(el("span", "small" + (item.stale ? " stale" : ""), item.used));
   top.appendChild(el("span", "size", item.size));
   top.appendChild(el("span", "pct", item.pct));
