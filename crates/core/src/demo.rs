@@ -3,13 +3,16 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::apps::{InstalledApp, InstalledApps};
 use crate::browse::Culprit;
 use crate::categories::CategoryId::{self, *};
 use crate::classify::{Usage, UsageKind, is_whole, now_ms};
+use crate::developer::{DevFolder, DevKind, DiskKind, VirtualDisk, shrink_steps};
 use crate::drives::{Drive, DriveKind, Space};
 use crate::history::PastScan;
 use crate::layout::{Layout, LayoutParts, Root};
 use crate::scan::{Item, Phase, ScanHandle};
+use crate::system_data::SystemFacts;
 
 const GB: f64 = 1e9;
 /// How long the made-up scan takes per entry.
@@ -26,11 +29,95 @@ pub fn demo_space(drive: &Drive) -> Space {
 }
 
 pub fn demo_layout(drive: &Drive) -> Layout {
-    // Labels on the made-up PC must not depend on what this PC has installed.
-    crate::apps::set_installed(Default::default());
+    // Labels on the made-up PC must not depend on what this PC has installed:
+    // it has its own apps.
+    let apps = demo_apps();
+    crate::apps::set_installed(apps.clone());
     let home = PathBuf::from(HOME);
-    let roots = vec![Root { path: home.clone(), category: Documents, hidden: Some(Developer) }, Root::new(drive.root.clone(), Documents)];
+    let mut roots = vec![
+        Root { path: home.clone(), category: Documents, hidden: Some(Developer), name: None },
+        Root::new(drive.root.clone(), Documents),
+    ];
+    // Its caches go by name, as a real scan's do.
+    roots.extend(DEMO_CACHES.iter().map(|(path, name)| Root::named(PathBuf::from(path), Caches, *name)));
     Layout::new(LayoutParts { drive: drive.clone(), home, roots, look_only: None, skip: vec![], protected: vec![], managed: vec![] })
+        .with_apps(apps)
+}
+
+/// The made-up PC's installed apps: Discord lives in AppData, as on a real
+/// PC, so its folder shows as an installed app with an Uninstall button.
+fn demo_apps() -> std::sync::Arc<InstalledApps> {
+    let folder = PathBuf::from(DEMO_DISCORD);
+    let uninstall = format!("\"{}\" --uninstall", folder.join("Update.exe").display());
+    std::sync::Arc::new(InstalledApps::new(vec![InstalledApp { name: "Discord".into(), folder, uninstall: Some(uninstall) }]))
+}
+
+const DEMO_DISCORD: &str = "C:\\Users\\you\\AppData\\Local\\Discord";
+
+/// The made-up PC's caches listed as one item each, and their names.
+const DEMO_CACHES: [(&str, &str); 5] = [
+    ("C:\\Users\\you\\AppData\\Local\\CapCut\\User Data\\Cache", "CapCut cache"),
+    ("C:\\Users\\you\\AppData\\Local\\npm-cache", "npm cache"),
+    ("C:\\Users\\you\\AppData\\Roaming\\discord\\Cache", "Discord cache"),
+    ("C:\\Users\\you\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Cache", "Chrome cache"),
+    ("C:\\Users\\you\\AppData\\Local\\pip\\Cache", "pip cache"),
+];
+
+/// What the made-up PC's System data is made of, as the real one would be
+/// read: no update cache to measure here.
+pub fn demo_system_facts(drive: &Drive) -> SystemFacts {
+    SystemFacts {
+        system_drive: drive.is_system(),
+        update_cache: drive.is_system().then_some(2_300_000_000),
+        windows_old: drive.is_system(),
+    }
+}
+
+/// Made-up project folders that rebuild, biggest first, for the developer
+/// quick wins of the made-up PC.
+pub fn demo_developer(drive: &Drive) -> Vec<DevFolder> {
+    let day = 24 * 3600 * 1000;
+    let folder = |path: &str, gb: f64, days: i64, kind: DevKind| DevFolder {
+        path: PathBuf::from(path),
+        size: (gb * GB) as u64,
+        newest: Some(now_ms() - days * day),
+        kind,
+    };
+    if !drive.is_system() {
+        return vec![folder("D:\\Projects\\game-engine\\target", 6.2, 210, DevKind::RustTarget)];
+    }
+    vec![
+        folder("C:\\Users\\you\\Documents\\code\\shop\\node_modules", 7.6, 400, DevKind::NodeModules),
+        folder("C:\\Users\\you\\Documents\\code\\api\\target", 5.1, 3, DevKind::RustTarget),
+        folder("C:\\Users\\you\\Documents\\code\\ml\\.venv", 3.4, 95, DevKind::PythonEnv),
+        folder("C:\\Users\\you\\Documents\\code\\site\\.next", 1.1, 20, DevKind::BuildCache),
+        folder("C:\\Users\\you\\Desktop\\thesis\\node_modules", 0.6, 800, DevKind::NodeModules),
+    ]
+}
+
+/// Made-up WSL and Docker disks.
+pub fn demo_virtual_disks(drive: &Drive) -> Vec<VirtualDisk> {
+    if !drive.is_system() {
+        return Vec::new();
+    }
+    [
+        ("Docker Desktop", "C:\\Users\\you\\AppData\\Local\\Docker\\wsl\\disk\\docker_data.vhdx", 24.6, DiskKind::Docker),
+        (
+            "Ubuntu",
+            "C:\\Users\\you\\AppData\\Local\\Packages\\CanonicalGroupLimited.Ubuntu_79rhkp1fndgsc\\LocalState\\ext4.vhdx",
+            11.8,
+            DiskKind::Wsl,
+        ),
+    ]
+    .into_iter()
+    .map(|(name, path, gb, kind)| VirtualDisk {
+        name: name.into(),
+        path: PathBuf::from(path),
+        size: (gb * GB) as u64,
+        kind,
+        steps: shrink_steps(kind, name, Path::new(path)),
+    })
+    .collect()
 }
 
 fn entries(drive: &Drive) -> Vec<(CategoryId, &'static str, f64, bool)> {
@@ -55,6 +142,7 @@ fn entries(drive: &Drive) -> Vec<(CategoryId, &'static str, f64, bool)> {
         (Apps, "C:\\ProgramData\\Package Cache", 3.4, true),
         (Apps, "C:\\Users\\you\\AppData\\Roaming\\Code", 2.3, true),
         (Apps, "C:\\Users\\you\\AppData\\Roaming\\discord", 1.6, true),
+        (Apps, DEMO_DISCORD, 0.4, true),
         (Developer, "C:\\Users\\you\\AppData\\Local\\Docker", 31.2, true),
         (Developer, "C:\\Users\\you\\AppData\\Local\\Android", 9.8, true),
         (Developer, "C:\\Users\\you\\.android", 6.2, true),
@@ -81,12 +169,12 @@ fn entries(drive: &Drive) -> Vec<(CategoryId, &'static str, f64, bool)> {
         (System, "C:\\hiberfil.sys", 12.8, false),
         (System, "C:\\pagefile.sys", 9.6, false),
         (System, "C:\\swapfile.sys", 0.3, false),
-        (Caches, "C:\\Users\\you\\AppData\\Local\\npm-cache\\_cacache", 3.8, true),
-        (Caches, "C:\\Users\\you\\AppData\\Local\\pip\\Cache\\http", 1.4, true),
+        (Caches, "C:\\Users\\you\\AppData\\Local\\CapCut\\User Data\\Cache", 3.6, true),
+        (Caches, "C:\\Users\\you\\AppData\\Local\\npm-cache", 1.6, true),
         (Caches, "C:\\Users\\you\\AppData\\Local\\Temp\\WinGet", 1.2, true),
-        (Caches, "C:\\Users\\you\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Cache\\Cache_Data", 1.1, true),
-        (Caches, "C:\\Users\\you\\AppData\\Local\\NVIDIA\\DXCache\\dx12", 0.8, true),
-        (Caches, "C:\\Users\\you\\AppData\\Local\\CrashDumps\\Discord.exe.18244.dmp", 0.4, false),
+        (Caches, "C:\\Users\\you\\AppData\\Roaming\\discord\\Cache", 0.9, true),
+        (Caches, "C:\\Users\\you\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Cache", 0.8, true),
+        (Caches, "C:\\Users\\you\\AppData\\Local\\pip\\Cache", 0.6, true),
         (Trash, "C:\\$Recycle.Bin\\S-1-5-21-demo\\old-render.mov", 4.1, false),
         (Trash, "C:\\$Recycle.Bin\\S-1-5-21-demo\\node-projects-backup", 2.7, true),
         (Trash, "C:\\$Recycle.Bin\\S-1-5-21-demo\\setup-old.msi", 0.3, false),
@@ -130,6 +218,7 @@ pub fn start_demo_scan(layout: &Layout) -> ScanHandle {
             });
         }
         worker.update(|s| {
+            s.developer = demo_developer(&drive);
             let rest = s.unmeasured();
             s.sizes[System.index()] += rest;
             s.current.clear();
@@ -335,6 +424,36 @@ mod tests {
             checked += culprit.chain.len();
         }
         assert!(checked > 50, "only {checked} chain links checked");
+    }
+
+    #[test]
+    fn the_made_up_pc_has_named_caches_quick_wins_and_disks() {
+        let c = &demo_drives()[0];
+        let layout = demo_layout(c);
+        let caches = items_of(c, Caches);
+        let named: Vec<&str> = caches.iter().filter_map(|i| layout.root_name(&i.path)).collect();
+        assert_eq!(named, ["CapCut cache", "npm cache", "Discord cache", "Chrome cache", "pip cache"]);
+        // The apps' own tests count on the size of the made-up caches.
+        assert_eq!(crate::format::gb(caches.iter().map(|i| i.size).sum()), "8.7 GB");
+        let wins = demo_developer(c);
+        assert!(wins.windows(2).all(|w| w[0].size >= w[1].size), "biggest first");
+        let disks = demo_virtual_disks(c);
+        assert_eq!(disks.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Docker Desktop", "Ubuntu"]);
+        assert!(demo_virtual_disks(&demo_drives()[1]).is_empty());
+        // An app installed in AppData, listed in Apps, with its uninstaller.
+        assert!(items_of(c, Apps).iter().any(|i| i.path == Path::new(DEMO_DISCORD)));
+        let uninstallers = layout.uninstallers_in(Path::new(DEMO_DISCORD));
+        assert_eq!(uninstallers.iter().map(|u| u.name.as_str()).collect::<Vec<_>>(), ["Discord"]);
+        assert!(uninstallers[0].command.as_deref().is_some_and(|c| c.ends_with("Update.exe\" --uninstall")));
+
+        // System data explained from the made-up scan.
+        let scan = start_demo_scan(&layout).wait();
+        let paths = |list: &[DevFolder]| list.iter().map(|f| f.path.clone()).collect::<Vec<_>>();
+        assert_eq!(paths(&scan.developer), paths(&wins));
+        let parts = crate::system_data::breakdown(&scan, &c.root, &demo_system_facts(c));
+        let known: u64 = parts.iter().filter_map(|p| p.size).sum();
+        assert_eq!(known, scan.size(System));
+        assert!(parts.iter().any(|p| p.name == "Hibernation file"));
     }
 
     #[test]

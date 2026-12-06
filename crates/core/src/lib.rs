@@ -3,12 +3,14 @@
 //! unused, finding where the space in a folder really is, and removing things
 //! safely. The terminal app and a future desktop app both build on this.
 
+pub mod appcaches;
 pub mod apps;
 pub mod browse;
 pub mod categories;
 pub mod classify;
 pub mod clean;
 pub mod demo;
+pub mod developer;
 pub mod drives;
 pub mod format;
 pub mod history;
@@ -18,6 +20,7 @@ pub mod paths;
 pub mod recycle;
 pub mod scan;
 pub mod sys;
+pub mod system_data;
 
 pub use categories::{CategoryId, Tier};
 pub use scan::Item;

@@ -9,12 +9,13 @@
 //! what this side listed, and leaves slow work to background threads.
 
 mod engine;
+mod shell;
 
 use std::sync::{Mutex, MutexGuard};
 
-use tauri::{Manager, PhysicalSize, State, WebviewWindow};
+use tauri::{AppHandle, Manager, PhysicalSize, State, WebviewWindow};
 
-use engine::{Confirmation, Engine, Options, View, parse_category};
+use engine::{Confirmation, Engine, Options, Tool, View, parse_category};
 
 type Shared<'a> = State<'a, Mutex<Engine>>;
 
@@ -101,6 +102,51 @@ fn set_dry_run(state: Shared<'_>, on: bool) -> Result<(), String> {
     engine(&state).set_dry_run(on)
 }
 
+/// Puts a listed item in the cleanup basket, or takes it out.
+#[tauri::command(async)]
+fn pick(state: Shared<'_>, path: String, on: bool) -> Result<(), String> {
+    engine(&state).pick(&path, on)
+}
+
+#[tauri::command(async)]
+fn clear_basket(state: Shared<'_>) -> Result<(), String> {
+    engine(&state).clear_basket()
+}
+
+#[tauri::command(async)]
+fn ask_basket(state: Shared<'_>) -> Result<Confirmation, String> {
+    engine(&state).ask_basket()
+}
+
+#[tauri::command(async)]
+fn ask_uninstall(state: Shared<'_>, path: String) -> Result<Confirmation, String> {
+    engine(&state).ask_uninstall(&path)
+}
+
+/// Opens Storage Sense, Disk Cleanup or Settings › Apps.
+#[tauri::command(async)]
+fn open_tool(state: Shared<'_>, tool: String) -> Result<(), String> {
+    let tool = Tool::parse(&tool)?;
+    engine(&state).open_tool(tool)
+}
+
+/// Starts spacehound again as administrator, so it can read every folder,
+/// and closes this one. Windows asks first. The engine is not held while it
+/// asks, so the window keeps drawing.
+#[tauri::command(async)]
+fn restart_as_admin(app: AppHandle, state: Shared<'_>) -> Result<(), String> {
+    if !engine(&state).may_restart()? {
+        return Ok(());
+    }
+    match shell::restart_as_admin() {
+        Ok(()) => {
+            app.exit(0);
+            Ok(())
+        }
+        Err(why) => Err(engine(&state).restart_failed(&why)),
+    }
+}
+
 /// The window's inside size that fits a screen area, or None when it already
 /// fits: the outside (frame and title bar included) is kept within `area`.
 fn fitted(outer: PhysicalSize<u32>, inner: PhysicalSize<u32>, area: PhysicalSize<u32>) -> Option<PhysicalSize<u32>> {
@@ -131,7 +177,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |flag: &str| args.iter().any(|a| a == flag);
     let demo = has("--demo") || std::env::var("SPACEHOUND_DEMO").is_ok_and(|v| v == "1");
-    let engine = Engine::new(Options { demo, dry_run: has("--dry-run") });
+    let engine = Engine::new(Options { demo, dry_run: has("--dry-run"), elevated: shell::is_elevated() });
 
     let result = tauri::Builder::default()
         .manage(Mutex::new(engine))
@@ -155,7 +201,13 @@ fn main() {
             ask_remove,
             ask_clear,
             confirm,
-            set_dry_run
+            set_dry_run,
+            pick,
+            clear_basket,
+            ask_basket,
+            ask_uninstall,
+            open_tool,
+            restart_as_admin
         ])
         .run(tauri::generate_context!());
     if let Err(error) = result {

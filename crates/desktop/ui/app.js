@@ -18,6 +18,9 @@ let lastText = "";
 let hover = null;        // category under the mouse in the usage bar
 let hiddenNote = "";     // note the user closed
 let hiddenUnreadable = ""; // "folders unreadable" line the user closed
+let hiddenBin = "";      // Recycle Bin line the user closed
+let hiddenResult = 0;    // id of the basket result the user closed
+let openSteps = new Set(); // virtual disks whose "How to shrink" steps are open
 let localError = "";     // error that never reached the Rust side
 let pendingToken = null; // confirmation on screen
 let wantFocus = null;    // data-key of the element to keep focused across redraws
@@ -124,7 +127,14 @@ function render() {
   renderBar();
   renderCategories();
   renderDetail();
+  renderBasket();
+  renderResult();
   restoreFocus();
+}
+
+/** True while a dialog is over the app. */
+function dialogOpen() {
+  return !$("dialog").hidden || !$("result").hidden;
 }
 
 // ---- focus across redraws --------------------------------------------------------
@@ -159,7 +169,7 @@ function byKey(key) {
 }
 
 function restoreFocus() {
-  if (!wantFocus || !$("dialog").hidden) return;
+  if (!wantFocus || dialogOpen()) return;
   const active = document.activeElement;
   if (active && active !== document.body && active.isConnected) return;
   const node = byKey(wantFocus);
@@ -218,6 +228,7 @@ function renderHeader() {
   title.replaceChildren(document.createTextNode(view.title));
   if (view.dry_run && !view.demo) title.appendChild(el("span", "badge dry", "Dry run"));
   $("subtitle").textContent = view.subtitle;
+  $("subtitle").title = view.subtitle;
 
   const safe = $("safe");
   safe.replaceChildren();
@@ -239,7 +250,7 @@ function renderHeader() {
  * room; the whole text is in the tooltip. Errors and notes may wrap: they are
  * read once and closed.
  */
-function banner(kind, text, path, closable) {
+function banner(kind, text, path, closable, action) {
   const box = el("div", "banner " + kind);
   // A scan has no honest percent: a moving bar says it is working, the text says how far.
   if (kind === "scan") box.appendChild(el("span", "sweep"));
@@ -249,6 +260,12 @@ function banner(kind, text, path, closable) {
   if (path) grow.appendChild(el("span", "path", path));
   box.title = path ? text + "\n" + path : text;
   box.appendChild(grow);
+  // The way out of what the line says, right beside it.
+  if (action) {
+    const act = keyed(button("btn small-btn " + (action.cls || ""), action.label, action.onClick), "banner-act:" + kind);
+    act.disabled = !!action.disabled;
+    box.appendChild(act);
+  }
   if (closable) {
     const close = keyed(button("close", "×", closable), "close:" + kind);
     close.setAttribute("aria-label", "Close");
@@ -270,9 +287,15 @@ function renderBanners() {
     const text = view.note.text;
     box.appendChild(banner(view.note.error ? "error" : "info note", text, null, () => { hiddenNote = text; render(); }));
   }
+  if (view.bin && view.bin.text !== hiddenBin) {
+    const text = view.bin.text;
+    const empty = { label: "Empty Recycle Bin", cls: "danger", disabled: !view.bin.can_empty, onClick: () => askClear(["trash"]) };
+    box.appendChild(banner("warn bin", text, null, () => { hiddenBin = text; render(); }, empty));
+  }
   if (view.unreadable && view.unreadable !== hiddenUnreadable) {
     const text = view.unreadable;
-    box.appendChild(banner("info", text, null, () => { hiddenUnreadable = text; render(); }));
+    const restart = view.can_elevate ? { label: "Restart as administrator", disabled: !!view.busy, onClick: () => call("restart_as_admin") } : null;
+    box.appendChild(banner("info", text, null, () => { hiddenUnreadable = text; render(); }, restart));
   }
   if (view.freed && !view.busy) box.appendChild(el("div", "hint", view.freed));
 }
@@ -365,15 +388,17 @@ function renderDetail() {
     clear.disabled = !view.can_act;
     actions.appendChild(clear);
   }
-  const filter = el("div", "filter");
-  filter.setAttribute("role", "group");
-  filter.setAttribute("aria-label", "Filter");
-  const all = keyed(button(d.junk_only ? "" : "on", "All", () => call("filter", { junk: false })), "filter:all");
-  const junk = keyed(button(d.junk_only ? "on" : "", "Junk & unused", () => call("filter", { junk: true })), "filter:junk");
-  all.setAttribute("aria-pressed", String(!d.junk_only));
-  junk.setAttribute("aria-pressed", String(d.junk_only));
-  filter.append(all, junk);
-  actions.appendChild(filter);
+  if (d.filters) {
+    const filter = el("div", "filter");
+    filter.setAttribute("role", "group");
+    filter.setAttribute("aria-label", "Filter");
+    const all = keyed(button(d.junk_only ? "" : "on", "All", () => call("filter", { junk: false })), "filter:all");
+    const junk = keyed(button(d.junk_only ? "on" : "", "Junk & unused", () => call("filter", { junk: true })), "filter:junk");
+    all.setAttribute("aria-pressed", String(!d.junk_only));
+    junk.setAttribute("aria-pressed", String(d.junk_only));
+    filter.append(all, junk);
+    actions.appendChild(filter);
+  }
   head.append(left, actions);
   // What this is, and how many items, on one line.
   const about = el("div", "about");
@@ -389,14 +414,119 @@ function renderDetail() {
     listId = id;
     list.scrollTop = 0;
   }
-  if (d.empty) {
-    list.replaceChildren(el("div", "empty", d.empty));
+  if (d.system) {
+    const parts = el("div", "items");
+    d.system.forEach((part, i) => parts.appendChild(partCard(part, i)));
+    list.replaceChildren(parts);
     return;
   }
   const items = el("div", "items");
+  if (d.quick && !d.junk_only) items.appendChild(quickWins(d.quick, d.color));
+  if (d.empty) items.appendChild(el("div", "empty", d.empty));
   for (const item of d.items) items.appendChild(card(item, item.path === d.focus, d.color));
   if (d.more) items.appendChild(el("div", "more", d.more));
   list.replaceChildren(items);
+}
+
+/** One part of System data: what it is, its size, and how Windows shrinks it. No removal here. */
+function partCard(part, i) {
+  const box = el("div", "card part");
+  const top = el("div", "row");
+  top.appendChild(el("span", "name", part.name));
+  top.appendChild(el("span", "size" + (part.known ? "" : " unknown"), part.size));
+  if (part.pct) top.appendChild(el("span", "pct", part.pct));
+  box.appendChild(top);
+  box.appendChild(el("div", "small", part.about));
+  if (part.shrink || part.tools.length) {
+    const how = el("div", "actions how");
+    if (part.shrink) how.appendChild(el("span", "shrink", part.shrink));
+    for (const tool of part.tools) {
+      how.appendChild(keyed(button("btn small-btn", tool.label, () => call("open_tool", { tool: tool.id })), "tool:" + i + ":" + tool.id));
+    }
+    box.appendChild(how);
+  }
+  return box;
+}
+
+/** A checkbox that puts an item in the basket or takes it out. */
+function pickBox(path, picked, label) {
+  const box = keyed(el("input", "pick"), "pick:" + path);
+  box.type = "checkbox";
+  box.checked = picked;
+  box.disabled = !!view.busy;
+  box.setAttribute("aria-label", (picked ? "In the basket: " : "Add to the basket: ") + label);
+  box.title = picked ? "In the basket" : "Add to the basket";
+  box.addEventListener("click", (event) => event.stopPropagation());
+  box.addEventListener("change", () => call("pick", { path, on: box.checked }));
+  return box;
+}
+
+/** Developer quick wins: project folders that rebuild, to pick, and WSL and Docker disks, with how to shrink them. */
+function quickWins(q, color) {
+  const box = el("section", "quick");
+  box.setAttribute("aria-label", "Quick wins");
+  const head = el("div", "quick-head");
+  head.append(el("span", "quick-title", "Quick wins"), el("span", "faint", q.title));
+  box.appendChild(head);
+  for (const f of q.folders) {
+    const row = el("div", "quick-row");
+    if (f.why_not) row.appendChild(el("span", "pick-space"));
+    else row.appendChild(pickBox(f.path, f.picked, f.name));
+    row.appendChild(icon("folder", color));
+    const words = el("div", "quick-words");
+    const line = el("div", "row");
+    line.append(el("span", "name", f.name + "\\"), el("span", "place", f.place));
+    const why = el("div", "small", f.why_not ? "Can't remove: " + f.why_not : f.reason);
+    if (f.used) why.append(" · ", el("span", f.stale ? "stale" : null, f.used));
+    words.append(line, why);
+    row.append(words, el("span", "size", f.size));
+    box.appendChild(row);
+  }
+  if (q.disks_title) box.appendChild(el("div", "quick-sub faint", q.disks_title));
+  for (const disk of q.disks) {
+    const row = el("div", "quick-row disk");
+    row.appendChild(el("span", "pick-space"));
+    row.appendChild(icon("file", "#9a9a9a"));
+    const words = el("div", "quick-words");
+    const line = el("div", "row");
+    line.append(el("span", "name", disk.name), el("span", "tag system", disk.kind));
+    const open = openSteps.has(disk.path);
+    const how = keyed(button("link", open ? "Hide the steps" : "How to shrink", () => {
+      if (openSteps.has(disk.path)) openSteps.delete(disk.path);
+      else openSteps.add(disk.path);
+      render();
+    }), "steps:" + disk.path);
+    how.setAttribute("aria-expanded", String(open));
+    line.appendChild(how);
+    const where = el("div", "small mono", disk.path);
+    where.title = disk.path;
+    words.append(line, where);
+    if (open) {
+      const steps = el("ol", "steps");
+      for (const step of disk.steps) steps.appendChild(el("li", null, step));
+      words.appendChild(steps);
+      words.appendChild(el("div", "small", "spacehound runs none of this for you."));
+    }
+    row.append(words, el("span", "size", disk.size));
+    box.appendChild(row);
+  }
+  return box;
+}
+
+/** The basket bar under the list: how much is picked, and the one button that removes it all. */
+function renderBasket() {
+  const bar = $("basket");
+  const b = view.basket;
+  bar.hidden = !b;
+  bar.replaceChildren();
+  if (!b) return;
+  bar.appendChild(el("span", "basket-text", b.text));
+  const empty = keyed(button("link", "Empty the basket", () => call("clear_basket")), "basket:clear");
+  empty.disabled = !!view.busy;
+  const go = keyed(button("btn warn", "Review and remove", () => askBasket()), "basket:go");
+  go.disabled = !view.can_act;
+  if (!view.can_act) go.title = view.scanning ? "Available once the scan finishes" : "Wait for the current removal to finish";
+  bar.append(empty, go);
 }
 
 function card(item, open, color) {
@@ -413,6 +543,7 @@ function card(item, open, color) {
   if (item.dir) box.addEventListener("dblclick", () => call("open", { path: item.path }));
 
   const top = el("div", "row");
+  if (item.pickable && !view.look_only) top.appendChild(pickBox(item.path, item.picked, item.name));
   top.appendChild(icon(item.dir ? "folder" : "file", item.dir ? color : "#9a9a9a"));
   top.appendChild(el("span", "name", item.name + (item.dir ? "\\" : "")));
   if (item.place) top.appendChild(el("span", "place", item.place));
@@ -469,6 +600,15 @@ function actionRow(item) {
     if (!view.can_act) remove.title = view.scanning ? "Available once the scan finishes" : "Wait for the current removal to finish";
     row.appendChild(remove);
   } else if (item.why_not) {
+    // A refusal that sends you elsewhere comes with the button that goes there.
+    if (item.fix) {
+      const fix = item.fix.uninstall
+        ? button("btn warn", item.fix.label, () => askUninstall(item.path))
+        : button("btn", item.fix.label, () => call("open_tool", { tool: item.fix.tool }));
+      keyed(fix, "item-act:fix:" + item.path);
+      fix.disabled = !!view.busy;
+      row.appendChild(fix);
+    }
     row.appendChild(el("span", "why", "Can't remove: " + item.why_not));
   }
   return row;
@@ -486,17 +626,35 @@ async function askClear(ids) {
   if (answer.ok) showDialog(answer.value);
 }
 
+async function askBasket() {
+  const answer = await call("ask_basket");
+  if (answer.ok) showDialog(answer.value);
+}
+
+async function askUninstall(path) {
+  const answer = await call("ask_uninstall", { path });
+  if (answer.ok) showDialog(answer.value);
+}
+
+/** One line of a list of what goes: a path in monospace or a category, what happens to it, its size. */
+function targetLine(target) {
+  const line = el("li", "target");
+  line.appendChild(el("span", "target-text" + (target.path ? " mono" : ""), target.text));
+  if (target.fate) {
+    const kind = target.failed ? "failed" : target.fate.includes("deleted") ? "gone" : target.fate.includes("Recycle Bin") ? "bin" : "";
+    line.appendChild(el("span", "fate " + kind, target.fate));
+  }
+  line.appendChild(el("span", "target-size", target.size));
+  return line;
+}
+
 function showDialog(confirmation) {
   pendingToken = confirmation.token;
   $("dialog-title").textContent = confirmation.title;
   // What goes, one per line: a path in monospace, or a category, with its size.
   const targets = $("dialog-targets");
   targets.replaceChildren();
-  for (const target of confirmation.targets) {
-    const line = el("li", "target");
-    line.append(el("span", "target-text" + (target.path ? " mono" : ""), target.text), el("span", "target-size", target.size));
-    targets.appendChild(line);
-  }
+  for (const target of confirmation.targets) targets.appendChild(targetLine(target));
   $("dialog-body").textContent = confirmation.body;
   const notice = $("dialog-notice");
   notice.textContent = confirmation.notice || "";
@@ -529,6 +687,51 @@ $("dialog-ok").addEventListener("click", () => {
 });
 $("dialog").addEventListener("click", (event) => {
   if (event.target === $("dialog")) closeDialog();
+});
+
+// ---- what the basket did -------------------------------------------------------
+
+let shownResult = 0; // id of the result on screen
+
+function renderResult() {
+  const r = view.result;
+  if (!r || r.id === hiddenResult || !$("dialog").hidden) {
+    if (!$("result").hidden && (!r || r.id === hiddenResult)) closeResult();
+    return;
+  }
+  $("result-title").textContent = r.title;
+  $("result-line").textContent = r.line;
+  const items = $("result-items");
+  items.replaceChildren(...r.items.map(targetLine));
+  const notice = $("result-notice");
+  notice.textContent = r.notice || "";
+  notice.hidden = !r.notice;
+  $("result-bin").hidden = !r.bin;
+  $("result-bin-text").textContent = r.bin || "";
+  $("result-empty").disabled = !r.can_empty;
+  if (shownResult !== r.id) {
+    shownResult = r.id;
+    $("result").hidden = false;
+    $("app").inert = true;
+    $("result-done").focus();
+  }
+}
+
+function closeResult() {
+  if (view && view.result) hiddenResult = view.result.id;
+  if ($("result").contains(document.activeElement)) document.activeElement.blur();
+  $("result").hidden = true;
+  $("app").inert = false;
+  restoreFocus();
+}
+
+$("result-done").addEventListener("click", closeResult);
+$("result-empty").addEventListener("click", () => {
+  closeResult();
+  askClear(["trash"]);
+});
+$("result").addEventListener("click", (event) => {
+  if (event.target === $("result")) closeResult();
 });
 
 // ---- the rest --------------------------------------------------------------------
@@ -568,6 +771,10 @@ function walkList(event) {
 document.addEventListener("keydown", (event) => {
   if (!$("dialog").hidden) {
     if (event.key === "Escape") closeDialog();
+    return;
+  }
+  if (!$("result").hidden) {
+    if (event.key === "Escape") closeResult();
     return;
   }
   // Backspace or Alt+Left goes up one folder.

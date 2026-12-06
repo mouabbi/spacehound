@@ -43,7 +43,12 @@ A terminal app and a desktop app for Windows 10 and 11, written in Rust.
 | **Labels with reasons** | Each item is tagged `junk`, `unused`, `system` or `installed app`, or left as yours, with a one-line reason: *rebuilds with npm install*, *installer · not needed once installed*, *hibernation file · powercfg /h off (as administrator) removes it*. |
 | **Last used** | Every item shows when it was last opened or changed, so a folder nobody has touched in two years stands out. A folder is dated by the newest change inside it, and an app's folder by when you last started the app. |
 | **Every drive** | C:, your other internal drives and USB drives each get their own scan. |
-| **Clears safely** | Caches and the Recycle Bin are cleared for good. Everything else goes to the Recycle Bin, so you can restore it. Nothing is removed until you confirm: a second keypress in the terminal, a dialog in the desktop app. |
+| **Caches inside apps** | Finds the caches inside app folders and lists each under its app's name: *CapCut cache*, *Discord cache*, *npm cache*. The app stays; only its cache is cleared. |
+| **System data explained** | Splits System data into its parts (page file, hibernation file, previous Windows, Windows Update cache, restore points and more), each with its size and the official way to shrink it. |
+| **Developer quick wins** | Lists the project folders that rebuild (`node_modules`, `target`, `.venv`, build caches) biggest first, and the WSL and Docker disks with the steps to shrink them. |
+| **Clears safely** | Caches and the Recycle Bin are cleared for good. Everything else goes to the Recycle Bin, so you can restore it, and spacehound reminds you that the space comes back once the bin is emptied. Nothing is removed until you confirm: a second keypress in the terminal, a dialog in the desktop app. |
+| **Several at once** | Mark items in the terminal (`m`, then `x`) or tick them into the desktop app's basket, confirm once, and see how much space the drive got back. |
+| **A next step everywhere** | Installed apps get an **Uninstall** button that opens their own uninstaller. Unreadable folders get **Restart as administrator**, and System data opens Storage Sense or Disk Cleanup. |
 | **Terminal or window** | A keyboard-and-mouse terminal app, and a desktop app with an installer. Both use the same core and the same safety rules. |
 | **Small and quick** | The terminal app is one `.exe` with no runtime to install. Folders are measured in parallel. |
 | **Scriptable** | `--plain` prints a text summary and `--json` prints it as JSON, for scripts and reports. |
@@ -127,7 +132,12 @@ spacehound --version    # show the version
 | `g` | | jump to the culprit |
 | `f` | show only junk and unused | show only junk and unused |
 | `o` / `Space` | | show in Explorer |
-| `Del` / `Backspace` / `d` | | move to the Recycle Bin, or delete for good in Caches and the Recycle Bin (press twice) |
+| `Del` / `Backspace` / `d` | | move to the Recycle Bin, or delete for good in Caches and the Recycle Bin (press twice). A cache is deleted for good wherever it is opened from |
+| `m` | | mark or unmark the item |
+| `x` | remove everything marked (press twice) | remove everything marked (press twice) |
+| `u` | | uninstall an installed app with its own uninstaller, or open *Settings › Apps* (press twice) |
+| `s` / `n` | | open Storage Sense / Disk Cleanup, on a part of System data that names it |
+| `a` | start again as administrator, when some folders could not be read (press twice) | the same |
 | `c` | clear Caches or empty the Recycle Bin (press twice) | the same, while the list shows Caches or the Recycle Bin itself (not a folder inside) |
 | `v` / `V` / `1`–`9` | next / previous / drive 1–9 | next / previous / drive 1–9 |
 | `Tab` | switch panes | switch panes |
@@ -143,6 +153,11 @@ The mouse works too: the drive names, the disk meter, categories, rows, the brea
 
 The desktop app shows the same scan in a window. If its usual size does not fit your screen, it opens maximized. Click a drive on the left, then a category or a block of the disk bar. Click an item to see its details and actions; double-click a folder, or press **Open**, to look inside. Each item has **Show in Explorer**, folders also have **Open**, and when an item may be removed there is **Move to Recycle Bin** (or **Delete for good** in Caches and the Recycle Bin). The **Junk & unused** filter hides everything else, and the green button at the top clears everything that is safe to clear.
 
+- Tick the box beside items, in any list, to put them in the basket under the list. **Review and remove** shows everything in it, where each item goes and the total, and after one confirmation removes them all and says how much free space the drive got back.
+- Installed apps have an **Uninstall** button, which opens the app's own uninstaller (or *Settings › Apps*) after you confirm. Rescan once it is done.
+- Selecting **System data** shows its parts instead of files, each with what it is and how to shrink it, and a button for Storage Sense or Disk Cleanup where they help.
+- Selecting **Developer** shows the quick wins first: project folders that rebuild, to tick, and the WSL and Docker disks with **How to shrink**.
+- When folders could not be read, the banner has **Restart as administrator**. After something goes to the Recycle Bin, a banner says how much is in it, with **Empty Recycle Bin**.
 - Every removal opens a confirmation dialog first. *Cancel* has the focus.
 - The **Dry run** checkbox makes removals only pretend, and a banner stays at the top while it is on. Started with `--dry-run`, dry run stays on for the whole session.
 - To try it on the demo PC, run `& "$env:LOCALAPPDATA\spacehound\spacehound-desktop.exe" --demo` in PowerShell (that is where the setup `.exe` installs it).
@@ -163,8 +178,8 @@ The headline and the disk meter use the drive's own usage figures. Category size
 | Developer | `.cargo`, `.rustup`, `.nuget`, `.gradle`, Android SDK, Docker, npm globals, dot-folders in your home | no, review first |
 | Photos / Videos / Music | your Pictures, Videos and Music folders | no, yours |
 | Documents | Documents, Desktop, Downloads, OneDrive, the rest of your home and other top-level folders | no, review first |
-| System data | the page file, hibernation file, `Windows.old`, other accounts, Store apps, and everything not measured | no, Windows manages it |
-| Caches | `%TEMP%`, npm, pip, Yarn and Go caches, browser caches, shader caches, crash dumps | **yes** |
+| System data | the page file, hibernation file, `Windows.old`, other accounts, Store apps, and everything not measured | no, Windows manages it: each part says how to shrink it |
+| Caches | `%TEMP%`, npm, pip, Yarn, pnpm, NuGet and Go caches, browser caches, the caches inside apps (CapCut, Discord, VS Code and other Electron apps), shader caches, logs, crash dumps | **yes** |
 | Recycle Bin | your own Recycle Bin on the drive, listed by original name | **yes** |
 
 ### Labels
@@ -190,6 +205,33 @@ The rules live in [`crates/core/src/classify.rs`](crates/core/src/classify.rs). 
 
 While a drive is scanned, both apps show what has been measured out of about what the drive uses, and how long it has taken. From the second scan of a drive on, they also say about how long is left, based on how long the last scan took. There is no percent: a few big files measure fast and millions of small ones slowly, so bytes say little about time left.
 
+### Caches inside apps
+
+Before a scan starts, spacehound looks inside app folders in `AppData` for their cache folders: `Cache`, `Code Cache`, `GPUCache` and the like in Electron and Chromium apps, and their logs and crash reports. Each one becomes a Caches item named after its app (*CapCut cache*). The app's folder stays in Apps, measured without its caches, so nothing is counted twice; it is still dated by what changed inside them. Clearing a cache empties it and keeps the folder. Folders that hold your data (`Local Storage`, `IndexedDB`, cookies), source code, `.git`, links, installed programs and installer caches are never taken for caches.
+
+### System data
+
+System data is split into its parts: the page file, the hibernation file, the swap file, a previous Windows (`Windows.old`), upgrade leftovers, the Windows Update cache, restore points, the component store (`WinSxS`), other accounts, other system files, and what could not be measured. Each part shows its size, one line on what it is and the official way to shrink it, such as Storage Sense, Disk Cleanup or `powercfg /h off`. Restore points need administrator rights to measure, and the component store shares most of its files with Windows, so neither is given a size. spacehound removes none of it.
+
+### Shrinking WSL and Docker disks
+
+WSL distributions and Docker Desktop keep everything in one virtual disk file (`ext4.vhdx`, `docker_data.vhdx`). It grows as Linux or Docker writes and keeps its size when files inside are deleted, so deleting inside frees nothing on Windows until the file is compacted. Developer lists these disks with these steps; spacehound runs none of them for you.
+
+**A WSL distribution**
+
+1. Delete what you no longer need inside the distribution.
+2. Run `wsl --shutdown` so the disk is not in use.
+3. On WSL 2.0 or later, `wsl --manage <distro> --set-sparse true` gives space back on its own from then on.
+4. Or compact the file in an administrator terminal: `diskpart`, then `select vdisk file="<path to ext4.vhdx>"`, `attach vdisk readonly`, `compact vdisk`, `detach vdisk`.
+5. To remove the distribution and its disk for good: `wsl --unregister <distro>`.
+
+**Docker Desktop**
+
+1. Run `docker system prune` to remove stopped containers, unused networks, dangling images and build cache; add `-a` for every unused image.
+2. Quit Docker Desktop, then run `wsl --shutdown`.
+3. Compact the file with `diskpart` as above.
+4. *Docker Desktop › Troubleshoot › Clean / Purge data* empties it completely.
+
 ### Culprits
 
 For a folder, spacehound measures every subfolder once, then follows the biggest child down for as long as that child holds at least half of its parent. It stops at things that are one unit to you, like `node_modules` or a virtual disk, and ends at a single file if one file is most of the folder. When no one thing dominates, it shows the three biggest instead (*spread out*). Sizes measured along the way are reused, so opening those folders afterwards is instant.
@@ -200,9 +242,15 @@ spacehound deletes files, so the rules are strict. Both apps share them, because
 
 **What it removes, and how**
 
-- **Caches and Recycle Bin items** are deleted for good. Apps rebuild caches when they need them. Files an app is still using are left alone.
-- **Everything else** goes to the Recycle Bin, the same way Explorer's Delete does, so you can restore it. If Windows would have to delete something for good (for example, too big for the bin), it asks first.
-- Every removal needs a second keypress or a click in a confirmation dialog, and every item is checked again right before it is removed.
+- **Caches and Recycle Bin items** are deleted for good. Apps rebuild caches when they need them. Files an app is still using are left alone. A cache inside an app is emptied and its folder kept, wherever it is opened from.
+- **Everything else** goes to the Recycle Bin, the same way Explorer's Delete does, so you can restore it. If Windows would have to delete something for good (for example, too big for the bin), it asks first. The space comes back once the bin is emptied, and both apps say so.
+- Every removal needs a second keypress or a click in a confirmation dialog, and every item is checked again right before it is removed. Removing several items at once confirms once for all, with each item listed.
+
+**What it opens, and only when you ask**
+
+- An installed app's own uninstaller, or *Settings › Apps*, after you confirm. The uninstaller asks you again before it removes anything.
+- Storage Sense and Disk Cleanup, from the parts of System data they can shrink.
+- spacehound itself as administrator, when some folders could not be read. Windows asks first. In `--demo` these only say what they would open.
 
 **What it never removes**
 
@@ -210,7 +258,8 @@ spacehound deletes files, so the rules are strict. Both apps share them, because
 - Anything inside these sealed folders, or the folders themselves: `.ssh` and `.gnupg` (also `%APPDATA%\gnupg`), the profile folders of Chrome, Edge, Brave, Vivaldi, Chromium and Opera, Firefox's `Mozilla` folder in `AppData\Roaming`, and the `Microsoft` folders in `AppData\Local` and `AppData\Roaming`. The one exception is a cache folder spacehound clears on its own inside them (the browsers' `Cache` and `Code Cache`, Windows' `INetCache`).
 - Your `AppData` folder itself. Leftover folders of uninstalled apps inside `AppData\Local` and `AppData\Roaming` can still be moved to the Recycle Bin after you confirm, so look before you remove.
 - Installed programs and Store apps: `Program Files`, `Program Files (x86)`, `WindowsApps` and similar folders, **on every drive**. Uninstall them in *Settings › Apps*.
-- Apps installed elsewhere, such as in `AppData` (CapCut, Discord and the like), and any folder that holds one. spacehound finds them in Windows' list of installed programs. Uninstall them in *Settings › Apps* or with their own uninstaller. Their cache folders can still be cleared.
+- Apps installed elsewhere, such as in `AppData` (CapCut, Discord and the like), and any folder that holds one. spacehound finds them in Windows' list of installed programs. Uninstall them with their own uninstaller (the **Uninstall** button, or `u` in the terminal) or in *Settings › Apps*. Their cache folders can still be cleared.
+- WSL and Docker disks. Developer lists them with the steps to shrink them, but spacehound never shrinks or deletes them.
 - Installer caches (`Package Cache`), which programs need to repair or uninstall themselves.
 - Folders a tool manages: Docker's disk, Scoop apps, rustup toolchains and programs installed in `AppData\Local\Programs`. The reason says what to use instead.
 - The folders the scan starts from, such as Documents or Downloads themselves, and any folder above them or above a protected folder. It only removes items inside them.
@@ -223,7 +272,7 @@ spacehound deletes files, so the rules are strict. Both apps share them, because
 
 spacehound makes no network requests of its own: it sends no telemetry and does not check for updates. The desktop app's window is only allowed to talk to the app itself.
 
-On your PC, it reads (and never changes) Windows' list of installed programs and the Start menu's record of when each program was last started, to label and date app folders. It keeps one small file of its own, `%LOCALAPPDATA%\spacehound\scans.json`, which keeps how long the last scan of each drive took and how much it measured.
+On your PC, it reads (and never changes) Windows' list of installed programs and their uninstall commands, the Start menu's record of when each program was last started, to label and date app folders, and the list of WSL distributions, to find their disks. It keeps one small file of its own, `%LOCALAPPDATA%\spacehound\scans.json`, which keeps how long the last scan of each drive took and how much it measured.
 
 ## FAQ
 
@@ -236,13 +285,13 @@ It is built to be careful: only caches and the Recycle Bin are deleted for good,
 <details>
 <summary><b>Why is System data so big?</b></summary>
 
-System data is everything the drive reports as used that spacehound did not measure or that Windows manages: Windows itself, the page file, the hibernation file, restore points, other accounts and folders your account cannot read. Open it to see the big known files, each with a reason that says what tool can shrink it, for example `powercfg /h off` for the hibernation file.
+System data is everything the drive reports as used that spacehound did not measure or that Windows manages: Windows itself, the page file, the hibernation file, restore points, other accounts and folders your account cannot read. Select it to see its parts and their sizes, each with the official way to shrink it, for example `powercfg /h off` for the hibernation file, and a button for Storage Sense or Disk Cleanup where they help. See [System data](#system-data).
 </details>
 
 <details>
 <summary><b>Do I need to run it as administrator?</b></summary>
 
-No. Run it as yourself. Running as administrator only lets it measure folders your account cannot read, so less ends up in System data. The safety rules are the same either way.
+No. Run it as yourself. Running as administrator only lets it measure folders your account cannot read, so less ends up in System data. When some folders could not be read, press `a` in the terminal or **Restart as administrator** in the desktop app to start it again that way. The safety rules are the same either way.
 </details>
 
 <details>
@@ -289,7 +338,10 @@ crates/
     layout.rs      which folders count toward which category, what is protected
     categories.rs  the categories
     classify.rs    junk / unused / system labels and their reasons
-    apps.rs        installed apps outside Program Files
+    apps.rs        installed apps outside Program Files, and their uninstallers
+    appcaches.rs   the caches inside app folders
+    system_data.rs what System data is made of, and how to shrink each part
+    developer.rs   project folders that rebuild, WSL and Docker disks
     launches.rs    when each program was last started
     history.rs     how long the last scan of each drive took
     browse.rs      folder listing, culprits, last-used dates, reveal, remove
@@ -307,10 +359,13 @@ crates/
     meter.rs       the dot-matrix disk meter
     input.rs       keys and mouse
     plain.rs       --plain / --json / --drives
+    launch.rs      opening uninstallers, Settings and spacehound as administrator
   desktop/         the desktop app (Tauri)
     src/           the Rust side, calling into core
       main.rs      the commands the window may call
       engine.rs    state and actions, mirroring the terminal app
+      engine/      the view the window draws, and the basket
+      shell.rs     opening uninstallers, Settings and spacehound as administrator
     ui/            the window: plain HTML, CSS and JavaScript, no build step
 ```
 

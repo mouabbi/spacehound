@@ -9,16 +9,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use spacehound_core::apps::{self, InstalledApps};
+use spacehound_core::apps::{self, INSTALLED_TAG, InstalledApps};
 use spacehound_core::browse::{self, Culprit, ListHandle};
 use spacehound_core::categories::{CLEARABLE, CategoryId};
-use spacehound_core::classify::{Label, Usage, Verdict, classify_with, now_ms};
-use spacehound_core::drives::{self, Drive, Space};
-use spacehound_core::format::{size, tilde};
-use spacehound_core::layout::{self, Layout};
-use spacehound_core::paths::{inside, key, name};
+use spacehound_core::classify::{Label, Usage, UsageKind, Verdict, classify_with, now_ms};
+use spacehound_core::developer::{self, DevFolder, VirtualDisk};
+use spacehound_core::drives::{self, Drive, FreeChange, Space};
+use spacehound_core::format::{gb, size, tilde};
+use spacehound_core::layout::{self, Env, Layout};
+use spacehound_core::paths::{at_or_inside, inside, key, name};
 use spacehound_core::scan::{self, Item, Phase, ScanHandle, ScanSnapshot};
+use spacehound_core::system_data::{self, PartKind, SystemFacts, SystemPart};
 use spacehound_core::{clean, demo, recycle};
+
+use crate::launch;
 
 pub struct Options {
     pub demo: bool,
@@ -58,6 +62,77 @@ pub struct Action {
 pub enum Confirm {
     Category(CategoryId),
     Item(PathBuf),
+    /// Removing everything marked.
+    Marked,
+    /// Opening the uninstaller of the app in this folder.
+    Uninstall(PathBuf),
+    /// Starting again as administrator.
+    Admin,
+}
+
+/// An item marked to be removed with others, as it was when marked.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Mark {
+    pub item: Item,
+    /// The name it was listed under ("CapCut cache", a Recycle Bin item's original name).
+    pub name: String,
+    /// What it is removed as: a cache is deleted for good wherever it is
+    /// listed, anything else goes to the Recycle Bin.
+    pub category: CategoryId,
+    pub for_good: bool,
+}
+
+/// How an installed app is uninstalled.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Uninstall {
+    /// With its own uninstaller. Most ask before they remove anything;
+    /// Squirrel's (Discord, Slack) removes the app at once.
+    Own { name: String, command: String },
+    /// From Settings › Apps, when its uninstaller is not known.
+    Settings { name: String },
+}
+
+impl Uninstall {
+    /// What the second press does: "uninstall CapCut", "uninstall Discord
+    /// right away" (its uninstaller asks nothing more), "open Settings › Apps".
+    pub fn words(&self) -> String {
+        match self {
+            Uninstall::Own { name, command } if apps::removes_at_once(command) => format!("uninstall {name} right away"),
+            Uninstall::Own { name, .. } => format!("uninstall {name}"),
+            Uninstall::Settings { .. } => "open Settings › Apps".into(),
+        }
+    }
+}
+
+/// The Windows tools that shrink a part of System data, as the desktop app's
+/// System data cards offer them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tool {
+    StorageSense,
+    DiskCleanup,
+}
+
+impl Tool {
+    pub fn name(self) -> &'static str {
+        match self {
+            Tool::StorageSense => "Storage Sense",
+            Tool::DiskCleanup => "Disk Cleanup",
+        }
+    }
+
+    /// The key that opens it, and what the key says: "s open storage sense".
+    pub fn key(self) -> (&'static str, &'static str) {
+        match self {
+            Tool::StorageSense => ("s", "open storage sense"),
+            Tool::DiskCleanup => ("n", "open disk cleanup"),
+        }
+    }
+
+    /// The tools a part's way to shrink names: "Storage Sense or Disk Cleanup › …".
+    pub fn for_part(part: &SystemPart) -> Vec<Tool> {
+        let shrink = part.shrink.unwrap_or_default();
+        [Tool::StorageSense, Tool::DiskCleanup].into_iter().filter(|t| shrink.contains(t.name())).collect()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -75,14 +150,67 @@ enum Landed {
     /// Moved, but this account's Recycle Bin folder is unknown: it may be
     /// there, or Windows may have deleted it for good.
     Unsure,
+    /// A cache listed as one item, emptied but for what is in use: `freed`
+    /// bytes went, `left` says what stayed ("1 item in use stays").
+    Partly { freed: u64, left: String },
+}
+
+/// What a removal did to the lists.
+enum Taken {
+    /// Gone from the lists, with this many bytes: the item's, and those of
+    /// the caches inside it listed on their own.
+    Done(u64),
+    /// Moved, but Windows deleted it for good.
+    Lost(u64),
+    /// Moved, and where it went is unknown.
+    Unsure(u64),
+    /// Emptied but for what is in use, which stays listed.
+    Partly { freed: u64, left: String },
 }
 
 enum Job {
-    Removed { item: Item, category: CategoryId, for_good: bool, result: Result<Landed, String>, space: Option<Space> },
-    Planned { id: CategoryId, items: Vec<Item> },
-    CleanProgress { path: PathBuf, freed: u64 },
-    CleanDone { id: CategoryId, skipped: Vec<&'static str>, left: Option<u64>, space: Option<Space> },
-    Culprit { path: PathBuf, culprit: Culprit },
+    Removed {
+        item: Item,
+        category: CategoryId,
+        for_good: bool,
+        result: Result<Landed, String>,
+        space: Option<Space>,
+        change: Option<FreeChange>,
+    },
+    MarkProgress {
+        path: PathBuf,
+        done: usize,
+    },
+    MarkedDone {
+        outcomes: Vec<(Mark, Result<Landed, String>)>,
+        space: Option<Space>,
+        change: Option<FreeChange>,
+    },
+    Planned {
+        id: CategoryId,
+        items: Vec<Item>,
+    },
+    CleanProgress {
+        path: PathBuf,
+        freed: u64,
+    },
+    CleanDone {
+        id: CategoryId,
+        skipped: Vec<&'static str>,
+        left: Option<u64>,
+        space: Option<Space>,
+    },
+    Culprit {
+        path: PathBuf,
+        culprit: Culprit,
+    },
+    /// What a finished scan leaves to read: System data's parts, the developer quick wins, the virtual disks.
+    Extras {
+        drive: String,
+        facts: SystemFacts,
+        wins: Vec<DevFolder>,
+        disks: Vec<VirtualDisk>,
+    },
 }
 
 /// Longest list the detail pane draws.
@@ -130,7 +258,21 @@ pub struct App {
     pub scan_started: Instant,
     /// First line of the detail list on screen.
     pub scroll: usize,
+    /// Items marked to be removed together, in the order they were marked.
+    pub marks: Vec<Mark>,
+    /// While the marked items are removed: how many are done, of how many.
+    pub batch: Option<(usize, usize)>,
+    /// What System data's parts need beyond the scan; None until read.
+    pub system_facts: Option<SystemFacts>,
+    /// Project folders that rebuild, biggest first: the developer quick wins.
+    pub wins: Vec<DevFolder>,
+    /// The WSL and Docker disks on this drive.
+    pub disks: Vec<VirtualDisk>,
+    /// True when spacehound already runs as administrator.
+    pub elevated: bool,
 
+    /// The drive the extras on screen were read for.
+    extras_for: Option<String>,
     scans: HashMap<String, ScanSnapshot>,
     scan_handle: Option<ScanHandle>,
     scan_version: u64,
@@ -177,6 +319,13 @@ impl App {
             quit: false,
             scan_started: Instant::now(),
             scroll: 0,
+            marks: Vec::new(),
+            batch: None,
+            system_facts: None,
+            wins: Vec::new(),
+            disks: Vec::new(),
+            elevated: launch::is_elevated(),
+            extras_for: None,
             scans: HashMap::new(),
             scan_handle: None,
             scan_version: 0,
@@ -221,9 +370,21 @@ impl App {
         tilde(path, &self.home())
     }
 
-    /// The name to show for an item: its original name in the Recycle Bin.
+    /// The name to show for an item: its original name in the Recycle Bin,
+    /// and what a cache listed as one item belongs to ("CapCut cache").
     pub fn display_name(&self, path: &Path) -> String {
-        if self.selected == CategoryId::Trash && self.stack.is_empty() { recycle::display_name(path) } else { name(path) }
+        if self.selected == CategoryId::Trash && self.stack.is_empty() { recycle::display_name(path) } else { self.folder_name(path) }
+    }
+
+    /// A folder's name, or the name of the cache it is ("CapCut cache"):
+    /// `Cache` or `GPUCache` alone says nothing about whose it is.
+    pub fn folder_name(&self, path: &Path) -> String {
+        self.layout.as_ref().and_then(|l| l.root_name(path)).map_or_else(|| name(path), str::to_string)
+    }
+
+    /// "Demo" or "Dry run", for what a key would have done.
+    fn mode(&self) -> &'static str {
+        if self.opts.demo { "Demo" } else { "Dry run" }
     }
 
     // ---- background work ------------------------------------------------------
@@ -242,6 +403,7 @@ impl App {
                         self.scans.insert(drive.id.clone(), self.scan.clone());
                     }
                     self.scan_handle = None;
+                    self.ask_extras();
                     self.touch();
                 }
             }
@@ -287,11 +449,11 @@ impl App {
                     self.next_culprit();
                 }
             }
-            Job::Removed { item, category, for_good, result, space } => match result {
-                Ok(landed) => self.removed(item, category, for_good, landed, space),
+            Job::Removed { item, category, for_good, result, space, change } => match result {
+                Ok(landed) => self.removed(item, category, for_good, landed, space, change),
                 Err(error) => {
                     self.removing = None;
-                    let short: String = error.lines().next().unwrap_or("").chars().take(120).collect();
+                    let short = first_line(&error);
                     let name = self.display_name(&item.path);
                     self.note = Some(if short.is_empty() {
                         format!("Could not remove {name}.")
@@ -300,10 +462,69 @@ impl App {
                     });
                 }
             },
+            Job::MarkProgress { path, done } => {
+                if let Some((_, total)) = self.batch {
+                    self.batch = Some((done, total));
+                    self.removing = Some(path);
+                }
+            }
+            Job::MarkedDone { outcomes, space, change } => self.marked_done(outcomes, space, change),
             Job::Planned { id, items } => self.clean_queue_ready(id, items),
             Job::CleanProgress { path, freed } => self.clean_progress(&path, freed),
             Job::CleanDone { id, skipped, left, space } => self.clean_done(id, skipped, left, space),
+            Job::Extras { drive, facts, wins, disks } => {
+                if self.extras_for.as_ref() == Some(&drive) {
+                    self.set_extras(facts, wins, disks);
+                }
+            }
         }
+    }
+
+    /// Reads what a finished scan leaves to read, once per drive: what System
+    /// data is made of, which project folders rebuild, the WSL and Docker
+    /// disks. It reads the drive, so it runs on its own thread.
+    fn ask_extras(&mut self) {
+        let (Some(layout), Some(drive)) = (self.layout.clone(), self.drives.get(self.drive).cloned()) else { return };
+        if self.scan.phase != Phase::Done || self.extras_for.as_ref() == Some(&drive.id) {
+            return;
+        }
+        self.extras_for = Some(drive.id.clone());
+        if self.opts.demo {
+            // Made-up paths: quick_wins would find none of them on disk.
+            let mut wins = self.scan.developer.clone();
+            wins.sort_by_key(|w| std::cmp::Reverse(w.size));
+            return self.set_extras(demo::demo_system_facts(&drive), wins, demo::demo_virtual_disks(&drive));
+        }
+        let scan = self.scan.clone();
+        let tx = self.jobs_tx.clone();
+        std::thread::spawn(move || {
+            let facts = SystemFacts::read(&layout);
+            let wins = developer::quick_wins(&scan, &layout);
+            let root = key(&layout.drive.root);
+            let disks = developer::virtual_disks(&Env::current()).into_iter().filter(|d| at_or_inside(&key(&d.path), &root)).collect();
+            let _ = tx.send(Job::Extras { drive: drive.id, facts, wins, disks });
+        });
+    }
+
+    fn set_extras(&mut self, facts: SystemFacts, wins: Vec<DevFolder>, disks: Vec<VirtualDisk>) {
+        // The scan dated each one by the newest change inside it.
+        for win in &wins {
+            if let Some(at) = win.newest {
+                self.usage.insert(win.path.clone(), Usage { at, kind: UsageKind::Changed });
+            }
+        }
+        self.system_facts = Some(facts);
+        self.wins = wins;
+        self.disks = disks;
+        self.clamp_row();
+        self.touch();
+    }
+
+    fn forget_extras(&mut self) {
+        self.extras_for = None;
+        self.system_facts = None;
+        self.wins.clear();
+        self.disks.clear();
     }
 
     /// Asks for dates and culprits once things on screen settle.
@@ -412,6 +633,9 @@ impl App {
         self.note = None;
         self.reset_view();
         self.culprits.clear();
+        // Marked on the old scan; it may be gone or different now.
+        self.marks.clear();
+        self.forget_extras();
 
         let current = self.drives.get(self.drive).map(|d| d.id.clone());
         self.drives = if self.opts.demo { demo::demo_drives() } else { drives::list_drives() };
@@ -441,8 +665,10 @@ impl App {
     fn load(&mut self) {
         let Some(drive) = self.drives.get(self.drive).cloned() else { return };
         let layout = if self.opts.demo { demo::demo_layout(&drive) } else { layout::layout_for(&drive) };
-        // Read again by layout_for, so an app installed since is seen.
-        self.apps = if self.opts.demo { Arc::default() } else { apps::installed() };
+        // Read again by layout_for, so an app installed since is seen. The
+        // made-up PC's own apps (Discord), so labels and refusals there say
+        // what the desktop app says.
+        self.apps = apps::installed();
         let handle = if let Some(cached) = self.scans.get(&drive.id) {
             self.scan = cached.clone();
             self.touch();
@@ -458,6 +684,7 @@ impl App {
         self.layout = Some(layout);
         self.scan_version = 0;
         self.scan_handle = handle;
+        self.ask_extras();
     }
 
     fn reset_view(&mut self) {
@@ -485,6 +712,8 @@ impl App {
         self.drive = next;
         self.scan = ScanSnapshot::default();
         self.note = None;
+        self.marks.clear();
+        self.forget_extras();
         self.reset_view();
         self.pane = Pane::Sidebar;
         self.load();
@@ -525,10 +754,69 @@ impl App {
     }
 
     pub fn set_pane(&mut self, pane: Pane) {
-        if pane == Pane::List && self.entries().is_empty() {
+        if pane == Pane::List && self.row_count() == 0 {
             return;
         }
         self.pane = pane;
+    }
+
+    /// True while System data is shown part by part, instead of as items.
+    pub fn system_view(&self) -> bool {
+        self.selected == CategoryId::System && self.stack.is_empty()
+    }
+
+    /// True while Developer is shown with its quick wins first.
+    pub fn developer_view(&self) -> bool {
+        self.selected == CategoryId::Developer && self.stack.is_empty()
+    }
+
+    /// What System data is made of, biggest first, while it is on screen.
+    /// Empty until the scan is done and the drive's facts are read.
+    pub fn system_parts(&self) -> Vec<SystemPart> {
+        match (&self.system_facts, &self.layout) {
+            (Some(facts), Some(layout)) if self.system_view() => system_data::breakdown(&self.scan, &layout.drive.root, facts),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The folder a part of System data can be opened as, when it is one
+    /// this account may read.
+    pub fn part_folder(&self, part: &SystemPart) -> Option<Item> {
+        let (path, bytes) = (part.path.as_ref()?, part.size?);
+        let listed = self.scan.items(CategoryId::System).iter().any(|i| i.path == *path && i.dir);
+        // Measured, so this account may read it; the demo has no such folder.
+        let readable = self.system_facts.as_ref().is_some_and(|f| f.update_cache.is_some());
+        let update_cache = part.kind == PartKind::UpdateCache && !self.opts.demo && readable;
+        (listed || update_cache).then(|| Item { path: path.clone(), size: bytes, dir: true })
+    }
+
+    /// True for a developer quick win.
+    pub fn is_win(&self, path: &Path) -> bool {
+        self.wins.iter().any(|w| w.path == path)
+    }
+
+    /// Rows the list on screen has.
+    fn row_count(&self) -> usize {
+        if self.system_view() { self.system_parts().len() } else { self.entries().len() }
+    }
+
+    /// The list on screen before the junk filter: the opened folder's
+    /// contents, or the category's items. Developer lists its quick wins
+    /// first; System lists parts instead (see [`App::system_parts`]).
+    fn listed(&self) -> Vec<Item> {
+        if !self.stack.is_empty() {
+            return self.children.clone();
+        }
+        if self.system_view() {
+            return Vec::new();
+        }
+        let items = self.scan.items(self.selected);
+        if !self.developer_view() {
+            return items.to_vec();
+        }
+        let mut list: Vec<Item> = self.wins.iter().map(|w| Item { path: w.path.clone(), size: w.size, dir: true }).collect();
+        list.extend(items.iter().filter(|i| !self.is_win(&i.path)).cloned());
+        list
     }
 
     pub fn label(&self, item: &Item) -> Label {
@@ -542,11 +830,11 @@ impl App {
 
     /// Every entry of the list on screen, including those past the drawing limit.
     pub fn all_entries(&self) -> Vec<Item> {
-        let list = if self.stack.is_empty() { self.scan.items(self.selected) } else { &self.children };
+        let list = self.listed();
         if !self.junk_only {
-            return list.to_vec();
+            return list;
         }
-        list.iter().filter(|i| matches!(self.label(i).verdict, Verdict::Junk | Verdict::Unused)).cloned().collect()
+        list.into_iter().filter(|i| matches!(self.label(i).verdict, Verdict::Junk | Verdict::Unused)).collect()
     }
 
     /// What the detail pane draws.
@@ -558,9 +846,8 @@ impl App {
 
     /// Bytes in the list on screen labelled junk, and labelled unused.
     pub fn reclaimable(&self) -> (u64, u64) {
-        let list = if self.stack.is_empty() { self.scan.items(self.selected) } else { &self.children };
         let (mut junk, mut unused) = (0, 0);
-        for item in list {
+        for item in &self.listed() {
             match self.label(item).verdict {
                 Verdict::Junk => junk += item.size,
                 Verdict::Unused => unused += item.size,
@@ -584,12 +871,12 @@ impl App {
     }
 
     fn clamp_row(&mut self) {
-        let count = self.entries().len();
+        let count = self.row_count();
         self.row = self.row.min(count.saturating_sub(1));
     }
 
     pub fn move_row(&mut self, delta: isize) {
-        let count = self.entries().len();
+        let count = self.row_count();
         if count == 0 {
             return;
         }
@@ -612,12 +899,26 @@ impl App {
 
     /// Opens the highlighted folder and measures what is inside.
     pub fn open(&mut self) {
-        let Some(item) = self.entries().get(self.row).cloned() else { return };
+        let item = if self.system_view() {
+            self.system_parts().get(self.row).and_then(|part| self.part_folder(part))
+        } else {
+            self.entries().get(self.row).cloned()
+        };
+        let Some(item) = item else { return };
         if !item.dir || self.removing.is_some() {
             return;
         }
         self.note = None;
         self.open_item(&item, None);
+    }
+
+    /// The row of the category's top level that shows this path.
+    fn top_row(&self, path: &Path) -> usize {
+        if self.system_view() {
+            self.system_parts().iter().position(|p| p.path.as_deref() == Some(path)).unwrap_or(0)
+        } else {
+            self.all_entries().iter().position(|i| i.path == path).unwrap_or(0)
+        }
     }
 
     /// Opens a folder that is not necessarily in the current list.
@@ -659,7 +960,7 @@ impl App {
             None => {
                 self.children.clear();
                 self.listing = false;
-                self.row = self.all_entries().iter().position(|i| i.path == left.path).unwrap_or(0);
+                self.row = self.top_row(&left.path);
                 self.scroll = 0;
                 self.touch();
             }
@@ -714,13 +1015,13 @@ impl App {
 
     /// Why an item cannot be removed, or None.
     pub fn blocked(&self, item: Option<&Item>) -> Option<String> {
+        if self.selected == CategoryId::System {
+            return Some("Windows manages System data · the label says how to shrink it.".into());
+        }
         let Some(item) = item else { return Some("Nothing selected.".into()) };
         let Some(layout) = &self.layout else { return Some("Still working out this drive.".into()) };
         if let Some(why) = &layout.look_only {
             return Some(capitalize(why) + ".");
-        }
-        if self.selected == CategoryId::System {
-            return Some("Windows manages System data · the label says how to shrink it.".into());
         }
         if self.opts.demo {
             // The made-up PC has no installers to ask; go by the label
@@ -732,15 +1033,156 @@ impl App {
     }
 
     pub fn reveal(&mut self) {
-        let Some(item) = self.entries().get(self.row).cloned() else { return };
+        let path = if self.system_view() {
+            self.system_parts().get(self.row).and_then(|p| p.path.clone())
+        } else {
+            self.entries().get(self.row).map(|i| i.path.clone())
+        };
+        let Some(path) = path else { return };
         if self.opts.demo {
-            self.note = Some(format!("Demo: would show {} in Explorer.", self.short(&item.path)));
+            self.note = Some(format!("Demo: would show {} in Explorer.", self.short(&path)));
             return;
         }
-        self.note = Some(match browse::reveal(&item.path) {
-            Ok(()) => format!("Showing {} in Explorer.", self.display_name(&item.path)),
-            Err(_) => format!("Could not show {} in Explorer.", self.short(&item.path)),
+        self.note = Some(match browse::reveal(&path) {
+            Ok(()) => format!("Showing {} in Explorer.", self.display_name(&path)),
+            Err(_) => format!("Could not show {} in Explorer.", self.short(&path)),
         });
+    }
+
+    /// What removing the item does: a cache is deleted for good wherever it
+    /// is listed (CapCut's cache, opened from Apps), as moving it to the
+    /// Recycle Bin would free nothing; anything else goes by its list.
+    pub fn removal_category(&self, path: &Path) -> CategoryId {
+        self.layout.as_ref().map_or(self.selected, |l| browse::removal_category(path, self.selected, l))
+    }
+
+    /// True when removing the item deletes it for good, rather than moving it to the Recycle Bin.
+    pub fn for_good(&self, path: &Path) -> bool {
+        browse::deletes_for_good(self.removal_category(path))
+    }
+
+    /// "8.3 GB is in the recycle bin · c in Recycle Bin to empty it": moving
+    /// something there frees nothing until the bin is emptied.
+    pub fn bin_words(&self) -> String {
+        format!("{} is in the recycle bin · c in Recycle Bin to empty it", gb(self.scan.size(CategoryId::Trash)))
+    }
+
+    /// How the highlighted item is uninstalled, when it is an installed app:
+    /// with its own uninstaller when Windows lists one for its folder, else
+    /// from Settings › Apps.
+    pub fn uninstall_for(&self, item: &Item) -> Option<Uninstall> {
+        if !item.dir || self.selected == CategoryId::System {
+            return None;
+        }
+        let shown = self.display_name(&item.path);
+        let found = self.layout.as_ref().map(|l| l.uninstallers_in(&item.path)).unwrap_or_default();
+        match found.as_slice() {
+            [one] => {
+                let name = one.name.clone();
+                return Some(match one.command.clone().filter(|c| !c.trim().is_empty()) {
+                    Some(command) => Uninstall::Own { name, command },
+                    None => Uninstall::Settings { name },
+                });
+            }
+            [_, ..] => return Some(Uninstall::Settings { name: shown }),
+            [] => {}
+        }
+        // An installed program by where it is (Program Files, the demo's
+        // apps): its own folder, not one inside it.
+        let label = self.label(item);
+        let installed = label.tag() == INSTALLED_TAG || label.reason.starts_with("installed program");
+        (installed && self.stack.is_empty()).then_some(Uninstall::Settings { name: shown })
+    }
+
+    /// First press arms, a second press within a few seconds opens the
+    /// app's uninstaller, or Settings › Apps. spacehound removes nothing
+    /// itself; some uninstallers ask again, others remove the app at once,
+    /// so the armed line says which.
+    pub fn uninstall(&mut self) {
+        if self.action.is_some() || self.removing.is_some() {
+            return;
+        }
+        let Some(item) = self.entries().get(self.row).cloned() else { return };
+        let Some(how) = self.uninstall_for(&item) else { return };
+        if self.confirm != Some(Confirm::Uninstall(item.path.clone())) {
+            self.arm(Confirm::Uninstall(item.path));
+            return;
+        }
+        self.confirm = None;
+        let what = match &how {
+            Uninstall::Own { name, .. } => format!("the uninstaller of {name}"),
+            Uninstall::Settings { .. } => "Settings › Apps".into(),
+        };
+        if self.pretend() {
+            self.note = Some(format!("{}: would open {what}.", self.mode()));
+            return;
+        }
+        let result = match &how {
+            Uninstall::Own { command, .. } => launch::run_command(command),
+            Uninstall::Settings { .. } => launch::open(launch::APPS_SETTINGS),
+        };
+        self.note = Some(match (result, how) {
+            (Ok(()), Uninstall::Own { .. }) => format!("Opened {what} · r to rescan once it is done."),
+            (Ok(()), Uninstall::Settings { name }) => format!("Opened Settings › Apps · uninstall {name} there, then r to rescan."),
+            (Err(error), _) => format!("Could not open {what}: {error}."),
+        });
+    }
+
+    /// The Windows tools that shrink the highlighted part of System data.
+    pub fn tools(&self) -> Vec<Tool> {
+        self.system_parts().get(self.row).map(Tool::for_part).unwrap_or_default()
+    }
+
+    /// Opens Storage Sense or Disk Cleanup, when the highlighted part of
+    /// System data names it. Opening deletes nothing, so one press is
+    /// enough and a dry run opens it too; the demo only says what it would
+    /// open. The words are the desktop app's.
+    pub fn open_tool(&mut self, tool: Tool) {
+        if !self.tools().contains(&tool) {
+            return;
+        }
+        if self.opts.demo {
+            self.note = Some(format!("Demo: would open {}.", tool.name()));
+            return;
+        }
+        let result = match tool {
+            Tool::StorageSense => launch::open(launch::STORAGE_SENSE),
+            Tool::DiskCleanup => {
+                let letter = self.drives.get(self.drive).map(|d| d.letter).unwrap_or('C');
+                launch::run_command(&format!("cleanmgr.exe /d {letter}"))
+            }
+        };
+        self.note = Some(match result {
+            Ok(()) => format!("Opened {}.", tool.name()),
+            Err(error) => format!("Could not open {}: {error}.", tool.name()),
+        });
+    }
+
+    /// True when some folders could not be read and running as
+    /// administrator would read them.
+    pub fn can_elevate(&self) -> bool {
+        !self.elevated && self.scan.phase == Phase::Done && !self.scan.blocked.is_empty()
+    }
+
+    /// First press arms, a second press starts spacehound again as
+    /// administrator, with the same options, and closes this one.
+    pub fn run_as_admin(&mut self) {
+        if !self.can_elevate() || self.action.is_some() || self.removing.is_some() {
+            return;
+        }
+        if self.confirm != Some(Confirm::Admin) {
+            self.arm(Confirm::Admin);
+            return;
+        }
+        self.confirm = None;
+        if self.opts.demo {
+            self.note = Some("Demo: would start again as administrator.".into());
+            return;
+        }
+        match launch::restart_as_admin() {
+            Ok(()) => self.quit = true,
+            Err(error) => self.note = Some(format!("Did not start as administrator: {error}.")),
+        }
     }
 
     fn arm(&mut self, confirm: Confirm) {
@@ -769,7 +1211,7 @@ impl App {
     }
 
     fn start_remove(&mut self, item: Item) {
-        let category = self.selected;
+        let category = self.removal_category(&item.path);
         let for_good = browse::deletes_for_good(category);
         let pretend = self.pretend();
         let Some(layout) = self.layout.clone() else { return };
@@ -777,41 +1219,106 @@ impl App {
         self.note = None;
         let tx = self.jobs_tx.clone();
         std::thread::spawn(move || {
-            let (result, space) = if pretend {
+            let (result, space, change) = if pretend {
                 std::thread::sleep(Duration::from_millis(450));
-                (Ok(Landed::Gone), None)
+                (Ok(Landed::Gone), None, None)
             } else {
-                let result = if for_good {
-                    browse::delete_for_good(&item.path, category, &layout).map(|_| Landed::Gone)
-                } else {
-                    browse::move_to_recycle_bin(&item.path, &layout).map(|_| {
-                        // The first thing moved on a drive creates its bin folder, so look again.
-                        let bin = layout.roots_of(CategoryId::Trash).next().map(|r| r.path.clone());
-                        match bin.or_else(|| recycle::bin_folder(&layout.drive.root)) {
-                            Some(bin) => find_in_bin(&item.path, &bin).map_or(Landed::Gone, Landed::InBin),
-                            None => Landed::Unsure,
-                        }
-                    })
-                };
-                (result, Some(drives::disk_space(&layout.drive)))
+                let before = drives::free_now(&layout.drive);
+                let result = remove_one(&item, category, for_good, &layout);
+                (result, Some(drives::disk_space(&layout.drive)), Some(FreeChange::since(&layout.drive, before)))
             };
-            let _ = tx.send(Job::Removed { item, category, for_good, result, space });
+            let _ = tx.send(Job::Removed { item, category, for_good, result, space, change });
         });
     }
 
-    /// Takes a removed item out of every list that holds it, and shrinks the folders above it.
-    fn removed(&mut self, item: Item, category: CategoryId, for_good: bool, landed: Landed, space: Option<Space>) {
+    /// Tells what a removal did, once it is taken out of the lists.
+    fn removed(
+        &mut self,
+        item: Item,
+        category: CategoryId,
+        for_good: bool,
+        landed: Landed,
+        space: Option<Space>,
+        change: Option<FreeChange>,
+    ) {
         self.removing = None;
         let name = self.display_name(&item.path);
+        if self.opts.dry_run && !self.opts.demo {
+            let verb = if for_good { "delete" } else { "move to the Recycle Bin" };
+            self.note = Some(format!("Dry run: would {verb} {name} ({}).", size(self.whole_size(&item))));
+            return;
+        }
+        let old_unmeasured = self.scan.unmeasured();
+        let taken = self.take_out(&item, category, for_good, landed);
+        self.settle_space(space, old_unmeasured);
+        self.clamp_row();
+        self.touch();
+        // What the drive says, not what spacehound meant to free.
+        let said = |change: Option<FreeChange>| change.map(|c| c.words(false));
+        self.note = Some(match taken {
+            Taken::Lost(went) => format!("Deleted {name} ({}): Windows did not keep it in the Recycle Bin.", size(went)),
+            Taken::Unsure(went) => format!(
+                "Removed {name} ({}): it went to the Recycle Bin, or Windows deleted it for good if it was too big for it.",
+                size(went)
+            ),
+            // A running app holds a file or two of its cache open.
+            Taken::Partly { freed, left } => match said(change) {
+                Some(words) => format!("Deleted {} of {name} · {left} · {words}", size(freed)),
+                None => format!("Deleted {} of {name} · {left}.", size(freed)),
+            },
+            Taken::Done(went) if self.pretend() => {
+                let verb = if for_good { "deleted" } else { "moved to the Recycle Bin" };
+                format!("Demo, nothing changed. Would have {verb} {name} ({}).", size(went))
+            }
+            Taken::Done(went) if for_good => match said(change) {
+                Some(words) => format!("Deleted {name} ({}) · {words}", size(went)),
+                None => format!("Deleted {name} ({}).", size(went)),
+            },
+            Taken::Done(went) => format!("Moved {name} ({}) to the Recycle Bin · {}.", size(went), self.bin_words()),
+        });
+    }
+
+    /// The bytes of the caches listed on their own inside a folder (a
+    /// leftover app folder's old cache), which go with it. The scan lists the
+    /// folder without them; a folder opened from a list counts them in.
+    fn held_caches(&self, item: &Item) -> u64 {
+        let item_key = key(&item.path);
+        CategoryId::ALL.iter().flat_map(|c| self.scan.items(*c)).filter(|i| inside(&key(&i.path), &item_key)).map(|i| i.size).sum()
+    }
+
+    /// True when the scan lists the item itself: its size then leaves out
+    /// the caches inside it, which are listed on their own.
+    fn listed_whole(&self, item: &Item) -> bool {
+        CategoryId::ALL.iter().any(|c| self.scan.items(*c).iter().any(|i| i.path == item.path))
+    }
+
+    /// Everything removing an item takes off the drive: the item, and the
+    /// caches inside it listed on their own.
+    pub fn whole_size(&self, item: &Item) -> u64 {
+        if self.listed_whole(item) { item.size + self.held_caches(item) } else { item.size }
+    }
+
+    /// The category whose scan lists the item, or a folder it is in: a
+    /// node_modules shown in Developer's quick wins is counted in Documents.
+    fn holder(&self, path: &Path) -> Option<CategoryId> {
+        let target = key(path);
+        let listed = |exact: bool| {
+            CategoryId::ALL
+                .into_iter()
+                .find(|id| self.scan.items(*id).iter().any(|i| if exact { i.path == path } else { inside(&target, &key(&i.path)) }))
+        };
+        listed(true).or_else(|| listed(false))
+    }
+
+    /// Takes a removed item out of every list that holds it, and shrinks the
+    /// folders above it. The caches listed on their own inside it went along,
+    /// so they leave their list too. A cache emptied but for what is in use
+    /// stays listed, smaller.
+    fn take_out(&mut self, item: &Item, category: CategoryId, for_good: bool, landed: Landed) -> Taken {
         // Moved, but not found in this account's Recycle Bin afterwards:
         // Windows deleted it for good (too big for the bin).
         let lost = !for_good && !self.pretend() && matches!(landed, Landed::Gone);
         let unsure = matches!(landed, Landed::Unsure);
-        if self.opts.dry_run && !self.opts.demo {
-            let verb = if for_good { "delete" } else { "move to the Recycle Bin" };
-            self.note = Some(format!("Dry run: would {verb} {name} ({}).", size(item.size)));
-            return;
-        }
 
         browse::forget_sizes(&item.path);
         let item_key = key(&item.path);
@@ -820,20 +1327,32 @@ impl App {
             !(path_key == item_key || inside(&item_key, &path_key))
         });
 
-        let old_unmeasured = self.scan.unmeasured();
-        let ci = category.index();
+        let ci = self.holder(&item.path).unwrap_or(category).index();
+        if let Landed::Partly { freed, left } = landed {
+            self.shrink(item, ci, freed);
+            self.scan.measured = self.scan.measured.saturating_sub(freed);
+            self.freed += freed;
+            return Taken::Partly { freed, left };
+        }
+
+        // Caches listed on their own inside it went with it.
+        let whole = self.listed_whole(item);
+        let mut inner = 0;
+        for c in CategoryId::ALL {
+            let list = &mut self.scan.items[c.index()];
+            let bytes: u64 = list.iter().filter(|i| inside(&key(&i.path), &item_key)).map(|i| i.size).sum();
+            list.retain(|i| !inside(&key(&i.path), &item_key));
+            self.scan.sizes[c.index()] = self.scan.sizes[c.index()].saturating_sub(bytes);
+            inner += bytes;
+        }
+        // Its own bytes: a folder opened from a list was measured with its caches in.
+        let own = if whole { item.size } else { item.size.saturating_sub(inner) };
+        let went = own + inner;
+
         let before = self.scan.sizes[ci];
         self.scan.items[ci].retain(|i| i.path != item.path);
-        for i in &mut self.scan.items[ci] {
-            if inside(&item_key, &key(&i.path)) {
-                i.size = i.size.saturating_sub(item.size);
-            }
-        }
-        self.scan.sizes[ci] = before.saturating_sub(item.size);
-        let taken = before - self.scan.sizes[ci];
-        for level in &mut self.stack {
-            level.size = level.size.saturating_sub(item.size);
-        }
+        self.shrink(item, ci, own);
+        let taken = before - self.scan.sizes[ci] + inner;
 
         // Where the item is in the Recycle Bin now; the demo makes one up.
         let in_bin = match landed {
@@ -844,58 +1363,255 @@ impl App {
         if let Some(path) = in_bin {
             // Still on disk, in the Recycle Bin now.
             let trash = CategoryId::Trash.index();
-            self.scan.sizes[trash] += item.size;
-            self.scan.measured = self.scan.measured.saturating_sub(taken) + item.size;
-            self.scan.items[trash].push(Item { path, size: item.size, dir: item.dir });
+            self.scan.sizes[trash] += went;
+            self.scan.measured = self.scan.measured.saturating_sub(taken) + went;
+            self.scan.items[trash].push(Item { path, size: went, dir: item.dir });
             self.scan.items[trash].sort_by_key(|item| std::cmp::Reverse(item.size));
         } else {
             self.scan.measured = self.scan.measured.saturating_sub(taken);
             // Where it went is unknown: the drive's free space tells the rest.
             if !unsure {
-                self.freed += item.size;
+                self.freed += went;
             }
         }
-
         if self.opts.demo && for_good {
-            let taken = item.size.min(self.scan.space.used);
+            let taken = went.min(self.scan.space.used);
             self.scan.space.used -= taken;
             self.scan.space.available += taken;
-        } else if !self.pretend() {
-            if let Some(space) = space.filter(|s| s.total > 0) {
-                self.scan.space = space;
-            }
-            let now_unmeasured = self.scan.unmeasured();
-            let system = &mut self.scan.sizes[CategoryId::System.index()];
-            *system = (*system as i128 + now_unmeasured as i128 - old_unmeasured as i128).max(0) as u64;
         }
 
         if !self.stack.is_empty() {
             self.children.retain(|c| c.path != item.path);
         }
-        self.clamp_row();
+        // Nothing left to mark, or to win, or to look inside, at or inside it.
+        let gone = |path: &Path| at_or_inside(&key(path), &item_key);
+        if self.stack.iter().any(|level| gone(&level.path)) {
+            // A marked folder that was open: back to the category.
+            self.stop_listing();
+            self.reset_view();
+        }
+        self.marks.retain(|m| !gone(&m.item.path));
+        self.wins.retain(|w| !gone(&w.path));
+        self.scan.developer.retain(|w| !gone(&w.path));
         if lost {
-            self.note = Some(format!("Deleted {name} ({}): Windows did not keep it in the Recycle Bin.", size(item.size)));
-            self.touch();
-            return;
-        }
-        if unsure {
-            self.note = Some(format!(
-                "Removed {name} ({}): it went to the Recycle Bin, or Windows deleted it for good if it was too big for it.",
-                size(item.size)
-            ));
-            self.touch();
-            return;
-        }
-        let prefix = if self.pretend() {
-            format!("Demo, nothing changed. Would have {}", if for_good { "deleted" } else { "moved to the Recycle Bin" })
-        } else if for_good {
-            "Deleted".into()
+            Taken::Lost(went)
+        } else if unsure {
+            Taken::Unsure(went)
         } else {
-            "Moved to the Recycle Bin:".into()
-        };
-        let tail = if for_good || self.pretend() { "" } else { " Empty the Recycle Bin to get the space back." };
-        self.note = Some(format!("{prefix} {name} ({}).{tail}", size(item.size)));
+            Taken::Done(went)
+        }
+    }
+
+    /// Takes `bytes` off an item still listed (a cache emptied but for what
+    /// is in use), off its category, and off every folder above it.
+    fn shrink(&mut self, item: &Item, ci: usize, bytes: u64) {
+        let item_key = key(&item.path);
+        let before = self.scan.sizes[ci];
+        for i in &mut self.scan.items[ci] {
+            if i.path == item.path || inside(&item_key, &key(&i.path)) {
+                i.size = i.size.saturating_sub(bytes);
+            }
+        }
+        self.scan.sizes[ci] = before.saturating_sub(bytes);
+        // Marked items may be in other folders than the one open.
+        for level in self.stack.iter_mut().filter(|level| inside(&item_key, &key(&level.path))) {
+            level.size = level.size.saturating_sub(bytes);
+        }
+        for child in self.children.iter_mut().filter(|c| c.path == item.path) {
+            child.size = child.size.saturating_sub(bytes);
+        }
+    }
+
+    /// After a real removal: the drive's space as it is now, and System
+    /// data, which is what the drive uses beyond what was measured.
+    fn settle_space(&mut self, space: Option<Space>, old_unmeasured: u64) {
+        if self.pretend() {
+            return;
+        }
+        if let Some(space) = space.filter(|s| s.total > 0) {
+            self.scan.space = space;
+        }
+        let now_unmeasured = self.scan.unmeasured();
+        let system = &mut self.scan.sizes[CategoryId::System.index()];
+        *system = (*system as i128 + now_unmeasured as i128 - old_unmeasured as i128).max(0) as u64;
+    }
+
+    // ---- marking several items ------------------------------------------------------
+
+    pub fn is_marked(&self, path: &Path) -> bool {
+        self.marks.iter().any(|m| m.item.path == path)
+    }
+
+    /// How many are marked, and their size.
+    pub fn marked_total(&self) -> (usize, u64) {
+        (self.marks.len(), self.marks.iter().map(|m| self.whole_size(&m.item)).sum())
+    }
+
+    /// Where the marked items go: "2 to the recycle bin, 1 deleted for good".
+    pub fn marks_go(&self) -> String {
+        let for_good = self.marks.iter().filter(|m| m.for_good).count();
+        let to_bin = self.marks.len() - for_good;
+        let mut parts = Vec::new();
+        if to_bin > 0 {
+            parts.push(format!("{to_bin} to the recycle bin"));
+        }
+        if for_good > 0 {
+            parts.push(format!("{for_good} deleted for good"));
+        }
+        parts.join(", ")
+    }
+
+    /// Marks the highlighted item, or unmarks it. Only what may be removed
+    /// can be marked, and nothing twice: not a folder inside a marked one.
+    pub fn toggle_mark(&mut self) {
+        if self.action.is_some() || self.removing.is_some() || self.scan.phase != Phase::Done {
+            return;
+        }
+        if self.confirm == Some(Confirm::Marked) {
+            self.confirm = None;
+        }
+        let entries = self.entries();
+        let item = entries.get(self.row);
+        if let Some(at) = item.and_then(|i| self.marks.iter().position(|m| m.item.path == i.path)) {
+            self.marks.remove(at);
+            return;
+        }
+        if let Some(reason) = self.blocked(item) {
+            self.note = Some(reason);
+            return;
+        }
+        let item = item.cloned().expect("blocked() checks for an item");
+        let item_key = key(&item.path);
+        let name = self.display_name(&item.path);
+        if let Some(outer) = self.marks.iter().find(|m| inside(&item_key, &key(&m.item.path))) {
+            self.note = Some(format!("{name} is inside {}, which is marked already.", outer.name));
+            return;
+        }
+        // A folder marked takes what is inside it along.
+        self.marks.retain(|m| !inside(&key(&m.item.path), &item_key));
+        let category = self.removal_category(&item.path);
+        self.marks.push(Mark { item, name, category, for_good: browse::deletes_for_good(category) });
+    }
+
+    /// First press arms, a second press within a few seconds removes
+    /// everything marked, one after another.
+    pub fn remove_marked(&mut self) {
+        if self.marks.is_empty() || self.action.is_some() || self.removing.is_some() || self.scan.phase != Phase::Done {
+            return;
+        }
+        if self.confirm == Some(Confirm::Marked) {
+            self.confirm = None;
+            self.start_marked();
+            return;
+        }
+        self.arm(Confirm::Marked);
+    }
+
+    fn start_marked(&mut self) {
+        let Some(layout) = self.layout.clone() else { return };
+        let marks = self.marks.clone();
+        let pretend = self.pretend();
+        self.batch = Some((0, marks.len()));
+        self.removing = marks.first().map(|m| m.item.path.clone());
+        self.note = None;
+        let tx = self.jobs_tx.clone();
+        std::thread::spawn(move || {
+            let before = (!pretend).then(|| drives::free_now(&layout.drive));
+            let mut outcomes = Vec::new();
+            for (done, mark) in marks.into_iter().enumerate() {
+                let _ = tx.send(Job::MarkProgress { path: mark.item.path.clone(), done });
+                let result = if pretend {
+                    std::thread::sleep(Duration::from_millis(150));
+                    Ok(Landed::Gone)
+                } else {
+                    remove_one(&mark.item, mark.category, mark.for_good, &layout)
+                };
+                outcomes.push((mark, result));
+            }
+            let space = (!pretend).then(|| drives::disk_space(&layout.drive));
+            let change = before.map(|before| FreeChange::since(&layout.drive, before));
+            let _ = tx.send(Job::MarkedDone { outcomes, space, change });
+        });
+    }
+
+    fn marked_done(&mut self, outcomes: Vec<(Mark, Result<Landed, String>)>, space: Option<Space>, change: Option<FreeChange>) {
+        self.removing = None;
+        self.batch = None;
+        self.marks.clear();
+        let dry_run = self.opts.dry_run && !self.opts.demo;
+        let total = outcomes.len();
+        let old_unmeasured = self.scan.unmeasured();
+        let (mut bytes, mut to_bin, mut for_good) = (0, 0, 0);
+        let mut failed: Vec<(String, String)> = Vec::new();
+        // Caches emptied but for what is in use: done, with what stayed.
+        let mut partly: Vec<(String, String)> = Vec::new();
+        for (mark, result) in outcomes {
+            match result {
+                Ok(landed) => {
+                    if mark.for_good {
+                        for_good += 1;
+                    } else {
+                        to_bin += 1;
+                    }
+                    bytes += if dry_run {
+                        self.whole_size(&mark.item)
+                    } else {
+                        match self.take_out(&mark.item, mark.category, mark.for_good, landed) {
+                            Taken::Done(went) | Taken::Lost(went) | Taken::Unsure(went) => went,
+                            Taken::Partly { freed, left } => {
+                                partly.push((mark.name, left));
+                                freed
+                            }
+                        }
+                    };
+                }
+                Err(error) => failed.push((mark.name, first_line(&error).trim_end_matches('.').to_string())),
+            }
+        }
+        if !dry_run {
+            self.settle_space(space, old_unmeasured);
+        }
+        self.clamp_row();
         self.touch();
+
+        let done = to_bin + for_good;
+        let mut go = Vec::new();
+        if to_bin > 0 {
+            go.push(format!("{to_bin} to the recycle bin"));
+        }
+        if for_good > 0 {
+            go.push(format!("{for_good} deleted for good"));
+        }
+        let go = go.join(", ");
+        if self.pretend() {
+            let verb = if dry_run { "Dry run: would remove" } else { "Demo, nothing changed. Would have removed" };
+            self.note = Some(format!("{verb} {done} ({}): {go}.", size(bytes)));
+            return;
+        }
+        let mut parts = Vec::new();
+        if done == 0 {
+            parts.push(format!("Could not remove the {total} marked"));
+        } else if failed.is_empty() {
+            parts.push(format!("Removed {done} ({})", size(bytes)));
+        } else {
+            parts.push(format!("Removed {done} of {total} ({})", size(bytes)));
+        }
+        // What the drive says: moving to the Recycle Bin frees nothing yet.
+        if let Some(change) = change.filter(|_| for_good > 0) {
+            parts.push(change.words(false).trim_end_matches('.').to_string());
+        }
+        if to_bin > 0 {
+            parts.push(self.bin_words());
+        }
+        if let Some((name, left)) = partly.first() {
+            let more = if partly.len() > 1 { format!(" and {} more", partly.len() - 1) } else { String::new() };
+            parts.push(format!("{name}{more}: {left}"));
+        }
+        if let Some((name, why)) = failed.first() {
+            let more = if failed.len() > 1 { format!(" and {} more", failed.len() - 1) } else { String::new() };
+            parts.push(format!("{name}{more} not removed: {}", why.to_lowercase()));
+        }
+        self.note = Some(parts.join(" · ") + ".");
     }
 
     // ---- clearing a whole category -------------------------------------------------
@@ -1011,6 +1727,8 @@ impl App {
         } else {
             self.scan.items[ci].clear();
             self.freed += freed;
+            // Cleared along with the rest.
+            self.marks.retain(|m| m.category != id);
         }
         let outcome = if dry_run { "would be cleared" } else { "cleared (estimated)" };
         let mut note = format!("{}: {} {outcome}.", id.name(), size(freed));
@@ -1046,6 +1764,40 @@ fn paths_name(path: &Path) -> String {
     name(path)
 }
 
+/// The first line of an error, at most 120 characters.
+fn first_line(error: &str) -> String {
+    error.lines().next().unwrap_or("").chars().take(120).collect()
+}
+
+/// Removes one item for real: deleted for good, or moved to the Recycle Bin.
+/// Checked again right before, as the list may be minutes old: it must
+/// still be there, and still be something spacehound may remove.
+fn remove_one(item: &Item, category: CategoryId, for_good: bool, layout: &Layout) -> Result<Landed, String> {
+    if std::fs::symlink_metadata(&item.path).is_err() {
+        return Err("It is not there any more.".into());
+    }
+    if let Some(why) = browse::cannot_remove(&item.path, layout) {
+        return Err(why);
+    }
+    if for_good {
+        return browse::delete_for_good(&item.path, category, layout).map(|done| {
+            let left = done.left_words().unwrap_or_default();
+            match done {
+                browse::Deleted::All => Landed::Gone,
+                browse::Deleted::Partly { freed, .. } => Landed::Partly { freed, left },
+            }
+        });
+    }
+    browse::move_to_recycle_bin(&item.path, layout).map(|_| {
+        // The first thing moved on a drive creates its bin folder, so look again.
+        let bin = layout.roots_of(CategoryId::Trash).next().map(|r| r.path.clone());
+        match bin.or_else(|| recycle::bin_folder(&layout.drive.root)) {
+            Some(bin) => find_in_bin(&item.path, &bin).map_or(Landed::Gone, Landed::InBin),
+            None => Landed::Unsure,
+        }
+    })
+}
+
 /// After moving something to the Recycle Bin, finds the `$R` item it became,
 /// so it can be listed (and removed for good) right away. When several came
 /// from the same place, the newest is the one just moved.
@@ -1070,4 +1822,273 @@ fn deleted_at(item: &Path) -> i64 {
         // FILETIME counts 100-nanosecond steps from 1601.
         (since_1970.as_secs() as i64 + 11_644_473_600) * 10_000_000 + i64::from(since_1970.subsec_nanos() / 100)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spacehound_core::apps::InstalledApp;
+
+    const GB: u64 = 1_000_000_000;
+
+    /// The demo PC, measured; with `real`, its lists but a real run's words.
+    fn measured(real: bool) -> App {
+        let mut app = App::new(Options { demo: true, dry_run: false, drive: None });
+        let start = Instant::now();
+        while (app.scan.phase != Phase::Done || app.system_facts.is_none()) && start.elapsed() < Duration::from_secs(10) {
+            app.tick();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        app.opts.demo = !real;
+        app
+    }
+
+    fn item(app: &App, category: CategoryId, wanted: &str) -> Item {
+        app.scan.items(category).iter().find(|i| name(&i.path) == wanted).cloned().unwrap_or_else(|| panic!("no {wanted}"))
+    }
+
+    fn mark(app: &App, item: &Item, category: CategoryId) -> Mark {
+        let for_good = browse::deletes_for_good(category);
+        Mark { item: item.clone(), name: app.folder_name(&item.path), category, for_good }
+    }
+
+    #[test]
+    fn a_move_to_the_recycle_bin_says_it_frees_nothing_yet() {
+        let mut app = measured(true);
+        app.select(CategoryId::Documents, Pane::List);
+        let thesis = item(&app, CategoryId::Documents, "thesis");
+        let in_bin = PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21-demo\$RA1B2C3");
+        let change = FreeChange { before: 81 * GB, after: 81 * GB };
+        let result = Ok(Landed::InBin(in_bin.clone()));
+        let job =
+            Job::Removed { item: thesis, category: CategoryId::Documents, for_good: false, result, space: None, change: Some(change) };
+        app.finish(job);
+        assert_eq!(
+            app.note.as_deref(),
+            Some("Moved thesis (1.2 GB) to the Recycle Bin · 8.3 GB is in the recycle bin · c in Recycle Bin to empty it.")
+        );
+        assert!(app.scan.items(CategoryId::Trash).iter().any(|i| i.path == in_bin));
+    }
+
+    #[test]
+    fn a_deletion_says_what_the_drive_gained() {
+        let mut app = measured(true);
+        app.select(CategoryId::Caches, Pane::List);
+        let npm = item(&app, CategoryId::Caches, "npm-cache");
+        let change = FreeChange { before: 81 * GB, after: 82_600_000_000 };
+        let job = Job::Removed {
+            item: npm,
+            category: CategoryId::Caches,
+            for_good: true,
+            result: Ok(Landed::Gone),
+            space: None,
+            change: Some(change),
+        };
+        app.finish(job);
+        assert_eq!(app.note.as_deref(), Some("Deleted npm cache (1.6 GB) · 1.6 GB more free space · 82.6 GB free now."));
+    }
+
+    #[test]
+    fn a_cache_opened_from_apps_is_removed_as_a_cache() {
+        let mut app = measured(false);
+        let cache = item(&app, CategoryId::Caches, "Cache");
+        assert_eq!(app.folder_name(&cache.path), "CapCut cache");
+        app.select(CategoryId::Apps, Pane::List);
+        // Deleted for good: in the Recycle Bin it would free nothing.
+        assert_eq!(app.removal_category(&cache.path), CategoryId::Caches);
+        assert!(app.for_good(&cache.path));
+        assert_eq!(app.removal_category(Path::new(r"C:\Users\you\AppData\Local\CapCut")), CategoryId::Apps);
+
+        // Taken out of Caches, where the scan counted it, not out of Apps.
+        let (apps, caches) = (app.scan.size(CategoryId::Apps), app.scan.size(CategoryId::Caches));
+        let job = Job::Removed {
+            item: cache.clone(),
+            category: CategoryId::Caches,
+            for_good: true,
+            result: Ok(Landed::Gone),
+            space: None,
+            change: None,
+        };
+        app.finish(job);
+        assert_eq!(app.scan.size(CategoryId::Apps), apps);
+        assert_eq!(app.scan.size(CategoryId::Caches), caches - cache.size);
+    }
+
+    #[test]
+    fn a_cache_emptied_but_for_a_file_in_use_counts_as_done() {
+        let mut app = measured(true);
+        app.select(CategoryId::Caches, Pane::List);
+        let npm = item(&app, CategoryId::Caches, "npm-cache");
+        let caches = app.scan.size(CategoryId::Caches);
+        let change = FreeChange { before: 81 * GB, after: 82 * GB };
+        let result = Ok(Landed::Partly { freed: GB, left: "1 item in use stays".into() });
+        app.finish(Job::Removed {
+            item: npm.clone(),
+            category: CategoryId::Caches,
+            for_good: true,
+            result,
+            space: None,
+            change: Some(change),
+        });
+        assert_eq!(
+            app.note.as_deref(),
+            Some(format!("Deleted {} of npm cache · 1 item in use stays · 1.0 GB more free space · 82.0 GB free now.", size(GB)).as_str())
+        );
+        // Still listed, with what is left.
+        assert_eq!(item(&app, CategoryId::Caches, "npm-cache").size, npm.size - GB);
+        assert_eq!(app.scan.size(CategoryId::Caches), caches - GB);
+        assert_eq!(app.freed, GB);
+    }
+
+    #[test]
+    fn a_leftover_app_folder_takes_its_cache_along() {
+        let mut app = measured(false);
+        app.select(CategoryId::Apps, Pane::List);
+        // Roaming\discord: Discord itself is installed in Local, this is what it left.
+        let roaming = item(&app, CategoryId::Apps, "discord");
+        let cache = app.scan.items(CategoryId::Caches).iter().find(|i| i.path == roaming.path.join("Cache")).cloned().unwrap();
+        assert_eq!(app.blocked(Some(&roaming)), None);
+        assert_eq!(app.whole_size(&roaming), roaming.size + cache.size);
+        let (apps, caches, trash) = (app.scan.size(CategoryId::Apps), app.scan.size(CategoryId::Caches), app.scan.size(CategoryId::Trash));
+        let job = Job::Removed {
+            item: roaming.clone(),
+            category: CategoryId::Apps,
+            for_good: false,
+            result: Ok(Landed::Gone),
+            space: None,
+            change: None,
+        };
+        app.finish(job);
+        assert!(app.scan.items(CategoryId::Caches).iter().all(|i| i.path != cache.path), "its cache went with it");
+        assert_eq!(app.scan.size(CategoryId::Caches), caches - cache.size);
+        assert_eq!(app.scan.size(CategoryId::Apps), apps - roaming.size);
+        assert_eq!(app.scan.size(CategoryId::Trash), trash + roaming.size + cache.size);
+        let went = size(roaming.size + cache.size);
+        assert_eq!(app.note, Some(format!("Demo, nothing changed. Would have moved to the Recycle Bin discord ({went}).")));
+    }
+
+    #[test]
+    fn the_demo_refuses_its_installed_app_as_the_desktop_does() {
+        let mut app = measured(false);
+        app.select(CategoryId::Apps, Pane::List);
+        let discord = item(&app, CategoryId::Apps, "Discord");
+        assert_eq!(app.label(&discord).tag(), INSTALLED_TAG);
+        let why = app.blocked(Some(&discord)).unwrap();
+        assert!(why.starts_with("Installed app · uninstall it"), "{why}");
+        // Its own uninstaller, which removes it at once: the armed line says so.
+        let how = app.uninstall_for(&discord).unwrap();
+        assert_eq!(how.words(), "uninstall Discord right away");
+        app.row = app.entries().iter().position(|i| i.path == discord.path).unwrap();
+        app.remove_item();
+        assert_eq!(app.note.as_deref(), Some(why.as_str()));
+        assert!(app.marks.is_empty());
+        app.toggle_mark();
+        assert!(app.marks.is_empty(), "an installed app cannot be marked either");
+    }
+
+    #[test]
+    fn removing_marked_items_says_what_happened_to_each() {
+        let mut app = measured(true);
+        let thesis = item(&app, CategoryId::Documents, "thesis");
+        let npm = item(&app, CategoryId::Caches, "npm-cache");
+        let zip = item(&app, CategoryId::Documents, "Archive.zip");
+        let in_bin = PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21-demo\$RA1B2C3");
+        let outcomes = vec![
+            (mark(&app, &thesis, CategoryId::Documents), Ok(Landed::InBin(in_bin))),
+            (mark(&app, &npm, CategoryId::Caches), Ok(Landed::Gone)),
+            (mark(&app, &zip, CategoryId::Documents), Err("Some of it is in use.".to_string())),
+        ];
+        app.marks = outcomes.iter().map(|(m, _)| m.clone()).collect();
+        app.batch = Some((2, 3));
+        let change = FreeChange { before: 81 * GB, after: 82_600_000_000 };
+        app.finish(Job::MarkedDone { outcomes, space: None, change: Some(change) });
+        assert_eq!(
+            app.note.as_deref(),
+            Some(
+                "Removed 2 of 3 (2.8 GB) · 1.6 GB more free space · 82.6 GB free now · 8.3 GB is in the recycle bin · \
+                 c in Recycle Bin to empty it · Archive.zip not removed: some of it is in use."
+            )
+        );
+        assert!(app.marks.is_empty() && app.batch.is_none() && app.removing.is_none());
+        assert!(app.scan.items(CategoryId::Documents).iter().all(|i| i.path != thesis.path));
+        assert!(app.scan.items(CategoryId::Documents).iter().any(|i| i.path == zip.path), "the one left alone stays listed");
+
+        // Nothing went: no free space to talk about.
+        let outcomes = vec![(mark(&app, &zip, CategoryId::Documents), Err("It is not there any more.".to_string()))];
+        app.finish(Job::MarkedDone { outcomes, space: None, change: Some(FreeChange { before: GB, after: GB }) });
+        assert_eq!(app.note.as_deref(), Some("Could not remove the 1 marked · Archive.zip not removed: it is not there any more."));
+    }
+
+    #[test]
+    fn removing_a_folder_drops_the_marks_and_quick_wins_inside_it() {
+        let mut app = measured(false);
+        app.select(CategoryId::Documents, Pane::List);
+        let code = item(&app, CategoryId::Documents, "code");
+        let inside_code = code.path.join("shop\\node_modules");
+        assert!(app.wins.iter().any(|w| w.path == inside_code));
+        app.marks.push(mark(&app, &Item { path: inside_code.clone(), size: GB, dir: true }, CategoryId::Developer));
+        let job = Job::Removed {
+            item: code,
+            category: CategoryId::Documents,
+            for_good: false,
+            result: Ok(Landed::Gone),
+            space: None,
+            change: None,
+        };
+        app.finish(job);
+        assert!(app.marks.is_empty());
+        assert!(app.wins.iter().all(|w| w.path != inside_code) && app.scan.developer.iter().all(|w| w.path != inside_code));
+    }
+
+    #[test]
+    fn an_app_with_its_own_uninstaller_opens_it() {
+        let mut app = measured(true);
+        app.opts.dry_run = true;
+        let local = Path::new(r"C:\Users\you\AppData\Local");
+        let command = format!(r#""{}\CapCut\Apps\uninst.exe""#, local.display());
+        let capcut = InstalledApp { name: "CapCut".into(), folder: local.join(r"CapCut\Apps"), uninstall: Some(command.clone()) };
+        let installed = Arc::new(InstalledApps::new(vec![capcut]));
+        app.apps = installed.clone();
+        app.layout = app.layout.take().map(|l| l.with_apps(installed));
+        let folder = Item { path: local.join("CapCut"), size: 2 * GB, dir: true };
+        app.scan.items[CategoryId::Apps.index()].insert(0, folder.clone());
+        app.select(CategoryId::Apps, Pane::List);
+        app.row = 0;
+        assert_eq!(app.uninstall_for(&folder), Some(Uninstall::Own { name: "CapCut".into(), command }));
+        // Inside the app: nothing to uninstall there.
+        assert_eq!(app.uninstall_for(&Item { path: local.join(r"CapCut\Apps\resources"), size: 1, dir: true }), None);
+        app.uninstall();
+        assert_eq!(app.confirm, Some(Confirm::Uninstall(folder.path.clone())));
+        app.uninstall();
+        assert_eq!(app.note.as_deref(), Some("Dry run: would open the uninstaller of CapCut."));
+    }
+}
+
+#[cfg(test)]
+mod open_folder_tests {
+    use super::*;
+
+    #[test]
+    fn removing_the_open_folder_goes_back_to_the_category() {
+        let mut app = App::new(Options { demo: true, dry_run: false, drive: None });
+        let start = Instant::now();
+        while app.scan.phase != Phase::Done && start.elapsed() < Duration::from_secs(10) {
+            app.tick();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        app.select(CategoryId::Documents, Pane::List);
+        app.row = app.entries().iter().position(|i| name(&i.path) == "thesis").unwrap();
+        app.toggle_mark();
+        app.open();
+        assert_eq!(app.stack.len(), 1);
+        app.remove_marked();
+        app.remove_marked();
+        let start = Instant::now();
+        while app.batch.is_some() && start.elapsed() < Duration::from_secs(5) {
+            app.tick();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(app.stack.is_empty() && app.children.is_empty());
+        assert!(app.entries().iter().all(|i| name(&i.path) != "thesis"));
+    }
 }
