@@ -137,7 +137,7 @@ fn entries(drive: &Drive) -> Vec<(CategoryId, &'static str, f64, bool)> {
     vec![
         (Apps, "C:\\Program Files (x86)\\Steam", 64.0, true),
         (Apps, "C:\\Program Files\\Adobe", 18.2, true),
-        (Apps, "C:\\Users\\you\\AppData\\Local\\Microsoft", 9.1, true),
+        (Apps, "C:\\Users\\you\\AppData\\Local\\JetBrains", 9.1, true),
         (Apps, "C:\\Users\\you\\AppData\\Local\\Programs", 6.7, true),
         (Apps, "C:\\ProgramData\\Package Cache", 3.4, true),
         (Apps, "C:\\Users\\you\\AppData\\Roaming\\Code", 2.3, true),
@@ -246,18 +246,80 @@ fn hash(text: &str) -> f64 {
 /// name above it, and the deepest folders always have something to show.
 fn pool(category: CategoryId) -> &'static [&'static str] {
     match category {
-        Apps => &["steamapps", "Resources", "locales", "Cache", "plugins", "bin", "resources.pak", "app.asar"],
-        Developer => &["wsl", "toolchains", "registry", "packages", "system-images", "node_modules", "target", "build.log", "ext4.vhdx"],
+        Apps => &["bin", "Resources", "locales", "plugins", "data", "resources.pak", "app.asar"],
+        Developer => &["packages", "cache", "lib", "tools", "bin", "index.json", "store.bin"],
         Photos => &["2024", "2023", "RAW", "Edits", "Exports", "IMG_2041.jpg", "Thumbnails"],
         Videos => &["Render Files", "Proxy Media", "Raw Footage", "Exports", "Final.mp4", "Draft 2.mp4"],
         Music => &["Projects", "Samples", "Bounces", "Plugins", "Presets", "mix-final.wav"],
         Caches => &["Cache_Data", "index-v5", "content-v2", "tmp", "blobs", "data_1", "f_000a1c.bin"],
         Trash => &["exports", "renders", "build", "old", "backup.zip", "recording.mp4"],
         System => &["WinSxS", "System32", "Installer", "SoftwareDistribution", "Logs", "MEMORY.DMP"],
-        Documents => {
-            &["node_modules", "renders", ".next", "target", "Screen Recording 2025-01-12 101500.mp4", "data", "Archive.zip", "notes.md"]
-        }
+        Documents => &["assets", "data", "exports", "old", "Archive.zip", "Screen Recording 2025-01-12 101500.mp4", "notes.md"],
     }
+}
+
+/// What well-known folders hold, by the folder's name, so a culprit reads like
+/// a real PC (*Steam › steamapps › common*) instead of a name drawn from the
+/// category's pool. Each list keeps a large file, like the pools.
+fn known(category: CategoryId, folder: &str) -> Option<&'static [&'static str]> {
+    let list: &[&str] = match (category, folder.to_lowercase().as_str()) {
+        (Apps, "steam") => &["steamapps", "appcache", "depotcache", "logs", "steamui.dll"],
+        (Apps, "steamapps") => &["common", "shadercache", "downloading", "workshop", "appmanifest_1091500.acf"],
+        (Apps, "common") => &["Cyberpunk 2077", "Baldur's Gate 3", "ELDEN RING", "Hades II", "Counter-Strike 2", "steam_api64.dll"],
+        (Apps, "adobe") => {
+            &["Adobe Premiere Pro 2025", "Adobe Photoshop 2025", "Adobe After Effects 2025", "Adobe Creative Cloud", "AdobeGenuine.exe"]
+        }
+        (Apps, "jetbrains") => &["IntelliJIdea2024", "PyCharm2023", "WebStorm2024", "Toolbox", "idea64.exe"],
+        (Apps, "programs") => &["Microsoft VS Code", "Obsidian", "Python", "GitHub Desktop", "Notion", "Update.exe"],
+        (Apps, "package cache") => &["vcredist_x64", "dotnet-runtime-8", "windowssdk", "vs_setup_bootstrapper", "VC_redist.x64.exe"],
+        (Apps, "code") => &["User", "CachedData", "logs", "Backups", "state.vscdb"],
+        (Apps, "discord") => &["modules", "Local Storage", "blob_storage", "app.asar"],
+        (Developer, "docker") => &["wsl", "log", "run", "settings-store.json"],
+        (Developer, "wsl") => &["disk", "main", "install.log"],
+        (Developer, "disk") => &["docker_data.vhdx"],
+        (Developer, "main") => &["ext4.vhdx"],
+        (Developer, "android") => &["Sdk", "emulator.log"],
+        (Developer, "sdk") => &["system-images", "platforms", "build-tools", "emulator", "ndk", "platform-tools", "source.properties"],
+        (Developer, ".android") => &["avd", "cache", "adbkey", "Pixel_8_API_35.ini"],
+        (Developer, "avd") => &["Pixel_8_API_35", "Pixel_6_API_33", "Medium_Tablet_API_34", "hardware-qemu.ini"],
+        (Developer, ".rustup") => &["toolchains", "downloads", "tmp", "settings.toml"],
+        (Developer, "toolchains") => {
+            &["stable-x86_64-pc-windows-msvc", "nightly-x86_64-pc-windows-msvc", "1-82-x86_64-pc-windows-msvc", "rust-std.tar.xz"]
+        }
+        (Developer, ".cargo") => &["registry", "git", "bin", "config.toml"],
+        (Developer, "registry") => &["cache", "src", "index", "crates.tar.gz"],
+        (Developer, ".nuget") => &["packages", "v3-cache", "packages.lock.json"],
+        (Developer, ".gradle") => &["caches", "wrapper", "daemon", "native", "gradle.properties"],
+        (Photos, "camera roll") => &["2024", "2023", "2022", "WhatsApp", "IMG_2041.jpg", "VID_20240611_181502.mp4"],
+        (Photos, "lightroom") => &["Lightroom Catalog Previews", "Lightroom Catalog Helper", "Backups", "Lightroom Catalog.lrcat"],
+        (Videos, "captures") => &[
+            "ELDEN RING 2025-02-11 21-04-33.mp4",
+            "Cyberpunk 2077 2024-12-30 22-15-08.mp4",
+            "Desktop 2025-01-20 14-02-51.mp4",
+            "Teams meeting 2025-03-01.mp4",
+        ],
+        (Videos, "projects") => &["Wedding Edit", "YouTube Intro", "Travel Vlog", "Render Files", "Final.mp4"],
+        (Music, "fl studio") => &["Projects", "Samples", "Recorded", "Presets", "Rendered", "beat-final.flp"],
+        (Music, "library") => &["Albums", "Podcasts", "Playlists", "mix-final.wav"],
+        (Documents, "code") => &["website", "ml-experiments", "mobile-app", "spacehound", "api", "notes.md"],
+        // The made-up projects, and what builds up in them.
+        (Documents, "website" | "ml-experiments" | "mobile-app" | "spacehound" | "api") => {
+            &["node_modules", "target", ".next", ".venv", ".git", "src", "dataset.parquet", "README.md"]
+        }
+        (Documents | Developer, "node_modules") => &["@next", "typescript", "@swc", "esbuild", "react-dom", "@img", "sharp.node"],
+        (Documents | Developer, "target") => &["debug", "release", "doc", "app.pdb"],
+        (Documents | Developer, "debug" | "release") => &["deps", "build", "incremental", "app.exe"],
+        (Documents, ".next") => &["cache", "server", "static", "trace"],
+        (Documents, ".venv") => &["Lib", "Scripts", "share", "torch_cpu.dll"],
+        (Documents, "documents") => &["Work", "School", "Scans", "Taxes 2024", "Report Q4.pdf"],
+        (Documents, "xampp") => &["mysql", "htdocs", "apache", "php", "xampp-control.exe"],
+        (Documents, "mysql") => &["data", "bin", "backup", "share", "my.ini"],
+        (Documents, "htdocs") => &["wordpress", "shop", "dashboard", "index.php"],
+        (Documents, "thesis") => &["data", "figures", "drafts", "references", "thesis.pdf"],
+        (System, "windows.old") => &["Windows", "Program Files", "Users", "ProgramData", "setupact.log"],
+        _ => return None,
+    };
+    Some(list)
 }
 
 /// Kinds of file that are small on a real disk: a notes.md of several GB
@@ -273,18 +335,29 @@ fn is_small_kind(name: &str) -> bool {
 pub fn demo_children(category: CategoryId, path: &Path, size: u64, depth: usize) -> Vec<Item> {
     let text = path.to_string_lossy();
     let above: Vec<String> = path.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
-    let names: Vec<&str> = pool(category).iter().copied().filter(|n| !above.contains(&n.to_lowercase())).collect();
+    let own = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let curated = known(category, &own);
+    let names: Vec<&str> = curated.unwrap_or(pool(category)).iter().copied().filter(|n| !above.contains(&n.to_lowercase())).collect();
     // The pools always keep a file, so this only guards a future pool without
     // one: a folder that shows a size must not open empty.
     if names.is_empty() {
         return vec![Item { path: path.join("data.bin"), size, dir: false }];
     }
-    let count = 4 + (hash(&text) * (names.len() as f64 - 3.0)) as usize;
-    let start = (hash(&format!("{text}#")) * names.len() as f64) as usize;
-    let picked: Vec<&str> = (0..count.min(names.len())).map(|i| names[(start + i) % names.len()]).collect();
+    // A well-known folder shows all of its usual contents, in their usual
+    // order, biggest first; other folders draw a few names from the pool.
+    let picked: Vec<&str> = if curated.is_some() {
+        names
+    } else {
+        let count = 4 + (hash(&text) * (names.len() as f64 - 3.0)) as usize;
+        let start = (hash(&format!("{text}#")) * names.len() as f64) as usize;
+        (0..count.min(names.len())).map(|i| names[(start + i) % names.len()]).collect()
+    };
+    // In a well-known folder the files beside its folders are the small ones
+    // (a steamui.dll of 25 GB gives the made-up PC away); elsewhere it is the small kinds.
+    let small_one = |n: &str| if curated.is_some() { n.contains('.') && !n.starts_with('.') } else { is_small_kind(n) };
     // About half the folders have one child holding most of the space, so there are culprits to find.
     let lopsided = hash(&format!("{text}!")) < 0.55;
-    let big = picked.iter().position(|n| !is_small_kind(n));
+    let big = picked.iter().position(|n| !small_one(n));
     let weights: Vec<f64> = picked
         .iter()
         .enumerate()
@@ -292,7 +365,7 @@ pub fn demo_children(category: CategoryId, path: &Path, size: u64, depth: usize)
         .collect();
     let sum: f64 = weights.iter().sum();
     // Small kinds get a few KB to a few MB, never more than their share; the rest goes to the others.
-    let capped: Vec<bool> = picked.iter().map(|n| big.is_some() && is_small_kind(n)).collect();
+    let capped: Vec<bool> = picked.iter().map(|n| big.is_some() && small_one(n)).collect();
     let mut sizes: Vec<u64> = picked
         .iter()
         .zip(&weights)

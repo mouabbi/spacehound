@@ -863,15 +863,23 @@ function card(item, open, color) {
   });
   if (item.dir) box.addEventListener("dblclick", () => call("open", { path: item.path }));
 
-  const top = el("div", "row");
+  const top = el("div", "row item-row");
   if (item.pickable && !view.look_only) top.appendChild(pickBox(item.path, item.picked, item.name));
   top.appendChild(icon(item.dir ? "folder" : "file", item.dir ? color : "var(--faint)"));
-  top.appendChild(el("span", "name", item.name + (item.dir ? "\\" : "")));
-  if (item.place) top.appendChild(el("span", "place", item.place));
+  const shown = el("span", "name", item.name + (item.dir ? "\\" : ""));
+  shown.title = item.name;
+  top.appendChild(shown);
+  if (item.place) {
+    const place = el("span", "place", item.place);
+    place.title = item.place;
+    top.appendChild(place);
+  }
   if (item.tag) top.appendChild(el("span", "tag " + item.tag, item.tag_text));
   if (!open && item.used) top.appendChild(el("span", "small" + (item.stale ? " stale" : ""), item.used));
-  top.appendChild(el("span", "size", item.size));
-  top.appendChild(el("span", "pct", item.pct));
+  // Size and share stay together, so a long row never leaves the share alone on a line.
+  const amount = el("span", "amount");
+  amount.append(el("span", "size", item.size), el("span", "pct", item.pct));
+  top.appendChild(amount);
   box.appendChild(top);
 
   if (open) {
