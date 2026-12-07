@@ -9,15 +9,16 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 
-use spacehound_core::apps::INSTALLED_TAG;
+use spacehound_core::apps::installed_tag;
 use spacehound_core::categories::{CategoryId, Tier};
 use spacehound_core::classify::{Label, Verdict, after_tag, now_ms, short_age};
 use spacehound_core::format::{capacity, gb, pct, size};
 use spacehound_core::history::{Estimate, progress_words};
 use spacehound_core::paths::{name, relative};
 use spacehound_core::scan::{Item, Phase};
+use spacehound_core::{t, tn};
 
-use crate::app::{App, Confirm, CulpritState, MAX_ROWS, Pane, Tool};
+use crate::app::{App, Confirm, CulpritState, ItemType, MAX_ROWS, Pane, Tool};
 use crate::console;
 use crate::input::Cmd;
 use crate::meter::{self, Meter};
@@ -63,6 +64,8 @@ pub enum Hit {
 pub struct Ui {
     pub hits: Vec<(Rect, Hit)>,
     pub meter: Meter,
+    /// Drawn for a light background (--light, or COLORFGBG says so).
+    pub light: bool,
 }
 
 impl Ui {
@@ -177,7 +180,7 @@ fn put_spans(buf: &mut Buffer, x: u16, y: u16, limit: u16, spans: &[Span]) -> u1
 fn progress_lines(measured: u64, used: u64, elapsed: Duration, estimate: Option<&Estimate>) -> Vec<String> {
     let words = progress_words(measured, used, elapsed, estimate);
     let line = |parts: &[&str]| {
-        let mut all = vec!["measuring"];
+        let mut all = vec![t!("scan.measuring")];
         all.extend(parts.iter().copied().chain(words.left.as_deref()));
         all.join(" · ")
     };
@@ -186,8 +189,8 @@ fn progress_lines(measured: u64, used: u64, elapsed: Duration, estimate: Option<
         line(&[&words.amount]),
         line(&[&words.measured]),
         line(&[]),
-        format!("measuring · {}", words.measured),
-        "measuring".into(),
+        format!("{} · {}", t!("scan.measuring"), words.measured),
+        t!("scan.measuring").into(),
     ];
     let mut seen = std::collections::HashSet::new();
     lines.retain(|line| seen.insert(line.clone()));
@@ -208,7 +211,7 @@ fn spread_text(entries: &[(String, String)], max: u16) -> String {
     for shown in (1..=whole.len()).rev() {
         let mut text = whole[..shown].join("  ·  ");
         if shown < whole.len() {
-            text += &format!("  ·  +{} more", whole.len() - shown);
+            text += &format!("  ·  {}", t!("ui.plus_more", n = whole.len() - shown));
         }
         if fits(&text) {
             return text;
@@ -258,18 +261,31 @@ impl Hint {
 
 fn verdict_style(verdict: Verdict) -> (Color, &'static str) {
     match verdict {
-        Verdict::Junk => (GREEN, "junk"),
-        Verdict::Unused => (AMBER, "unused"),
+        Verdict::Junk => (GREEN, t!("tag.junk")),
+        Verdict::Unused => (AMBER, t!("tag.unused")),
         Verdict::Yours => (MUTED, ""),
-        Verdict::System => (SYSTEM, "system"),
+        Verdict::System => (SYSTEM, t!("tag.system")),
     }
 }
 
 /// The colour and the tag of a label in the list. An installed app is not
-/// "system": it is yours to uninstall. Its tag column is six wide, so the
+/// "system": it is yours to uninstall. Its tag column is narrow, so the
 /// row says "app" and the words under it "installed app", as the desktop's tag does.
 fn label_style(label: &Label) -> (Color, &'static str) {
-    if label.tag() == INSTALLED_TAG { (APP, "app") } else { verdict_style(label.verdict) }
+    if label.tag() == installed_tag() { (APP, t!("tag.app")) } else { verdict_style(label.verdict) }
+}
+
+/// How wide the tag column of the list is: its longest word in the language
+/// shown ("unused", "inutilisé"), and never less than six.
+fn tag_width() -> u16 {
+    [t!("tag.junk"), t!("tag.unused"), t!("tag.system"), t!("tag.app")].into_iter().map(width).max().unwrap_or(0).max(6)
+}
+
+/// How wide the last-used column is: its longest date ("today", "11 mois"),
+/// and never less than six.
+fn age_width() -> u16 {
+    const DAY: i64 = 86_400_000;
+    [0, 29 * DAY, 330 * DAY, 3650 * DAY].map(|age| width(&short_age(age))).into_iter().max().unwrap_or(0).max(6)
 }
 
 fn tier_color(tier: Tier) -> Color {
@@ -282,12 +298,66 @@ fn tier_color(tier: Tier) -> Color {
 
 fn action_label(id: CategoryId) -> (&'static str, &'static str) {
     match id {
-        CategoryId::Trash => ("empty recycle bin", "emptying the recycle bin"),
-        _ => ("clear caches", "clearing caches"),
+        CategoryId::Trash => (t!("action.empty_bin"), t!("action.emptying_bin")),
+        _ => (t!("action.clear_caches"), t!("action.clearing_caches")),
+    }
+}
+
+/// The same colour for a light background. Its hue stays and its lightness
+/// turns around: black becomes white, light text dark text, and a dimmed
+/// (darker) shade a paler one, so what stands out on black stands out on
+/// white. A little darker than a plain flip, so coloured text keeps its
+/// contrast on white.
+pub fn for_light(color: Color) -> Color {
+    let Color::Rgb(r, g, b) = color else { return color };
+    let [r, g, b] = [r, g, b].map(|c| c as f64 / 255.0);
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    let lightness = (max + min) / 2.0;
+    let chroma = max - min;
+    let saturation = if chroma == 0.0 { 0.0 } else { chroma / (1.0 - (2.0 * lightness - 1.0).abs()) };
+    let hue = if chroma == 0.0 {
+        0.0
+    } else if max == r {
+        ((g - b) / chroma).rem_euclid(6.0)
+    } else if max == g {
+        (b - r) / chroma + 2.0
+    } else {
+        (r - g) / chroma + 4.0
+    };
+    let lightness = (1.0 - lightness).powf(1.3);
+    let chroma = (1.0 - (2.0 * lightness - 1.0).abs()) * saturation.min(1.0);
+    let x = chroma * (1.0 - (hue.rem_euclid(2.0) - 1.0).abs());
+    let (r, g, b) = match hue as u32 {
+        0 => (chroma, x, 0.0),
+        1 => (x, chroma, 0.0),
+        2 => (0.0, chroma, x),
+        3 => (0.0, x, chroma),
+        4 => (x, 0.0, chroma),
+        _ => (chroma, 0.0, x),
+    };
+    let m = lightness - chroma / 2.0;
+    let channel = |c: f64| ((c + m) * 255.0).round().clamp(0.0, 255.0) as u8;
+    Color::Rgb(channel(r), channel(g), channel(b))
+}
+
+/// Turns every colour drawn into its light-background twin.
+fn lighten(buf: &mut Buffer) {
+    for cell in &mut buf.content {
+        cell.fg = for_light(cell.fg);
+        cell.bg = for_light(cell.bg);
     }
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App, ui: &mut Ui) {
+    ui.meter.light = ui.light;
+    draw_view(frame, app, ui);
+    if ui.light {
+        lighten(frame.buffer_mut());
+    }
+}
+
+/// Draws the view in its own colours, for a dark background.
+fn draw_view(frame: &mut Frame, app: &mut App, ui: &mut Ui) {
     let area = frame.area();
     let buf = frame.buffer_mut();
     buf.set_style(area, Style::default().bg(BG).fg(FG));
@@ -297,7 +367,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, ui: &mut Ui) {
         // The list of keys cannot be shown here, so close it: otherwise it would
         // still swallow the next key (q would only close an overlay nobody sees).
         app.help = false;
-        let text = format!("make this window bigger · spacehound needs 80 × 22, it has {} × {}", area.width, area.height);
+        let text = t!("ui.too_small", w = area.width, h = area.height);
         put(buf, area.x + 1, area.y + area.height / 2, area.right(), &text, style(MUTED));
         return;
     }
@@ -312,9 +382,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, ui: &mut Ui) {
     y += 1;
     let excess = app.scan.measured.saturating_sub(app.scan.space.used);
     if app.scan.phase == Phase::Scanning {
-        put(buf, x0, y, right, &format!("{} measured so far", gb(app.scan.measured)), style(MUTED));
+        put(buf, x0, y, right, &t!("ui.measured_so_far", size = gb(app.scan.measured)), style(MUTED));
     } else if app.scan.space.total > 0 && excess > 0 {
-        put(buf, x0, y, right, &format!("{} measured · {} above drive usage", gb(app.scan.measured), size(excess)), style(MUTED));
+        put(buf, x0, y, right, &t!("ui.measured_above", size = gb(app.scan.measured), above = size(excess)), style(MUTED));
     }
     y += 1;
 
@@ -351,9 +421,9 @@ fn top_line(buf: &mut Buffer, ui: &mut Ui, app: &App, x0: u16, right: u16, y: u1
         x += 2;
     }
     let mode = if app.opts.demo {
-        Some("demo disk")
+        Some(t!("ui.demo_disk"))
     } else if app.opts.dry_run {
-        Some("dry run")
+        Some(t!("ui.dry_run"))
     } else {
         None
     };
@@ -361,7 +431,7 @@ fn top_line(buf: &mut Buffer, ui: &mut Ui, app: &App, x0: u16, right: u16, y: u1
         x = put(buf, x, y, right, mode, style(AMBER)) + 2;
     }
     if app.layout.as_ref().is_some_and(|l| l.look_only.is_some()) {
-        x = put(buf, x, y, right, "look only", style(AMBER)) + 2;
+        x = put(buf, x, y, right, t!("ui.look_only"), style(AMBER)) + 2;
     }
 
     // Status on the right.
@@ -378,22 +448,26 @@ fn top_line(buf: &mut Buffer, ui: &mut Ui, app: &App, x0: u16, right: u16, y: u1
         let last = candidates.last().cloned().unwrap_or_default();
         let head = candidates.into_iter().find(|h| width(h) + 2 <= room).unwrap_or(last);
         (head, FG, app.short(Path::new(&app.scan.current)))
+    } else if let Some(saved) = &app.saved {
+        // Saved results on screen: how old they are, and that new ones are coming.
+        let words = saved.refreshing_words(now_ms());
+        let head = if width(&words) + 2 <= room { words } else { t!("ui.refreshing").into() };
+        (head, FG, app.short(Path::new(&app.refresh_at)))
     } else if app.confirm == Some(Confirm::Admin) {
-        (format!("a again to start as administrator{}", app.marker()), RED, String::new())
+        (format!("{}{}", t!("ui.admin_again"), app.marker()), RED, String::new())
     } else {
         let blocked = app.scan.blocked.len();
-        let folders = if blocked == 1 { "folder" } else { "folders" };
         let text = if blocked > 0 && app.can_elevate() {
             // The key matters more than the words around it.
-            let fitting = [format!("{blocked} {folders} unreadable · "), format!("{blocked} unreadable · "), String::new()]
+            let fitting = [tn!("ui.unreadable", blocked) + " · ", tn!("ui.unreadable_short", blocked) + " · ", String::new()]
                 .into_iter()
-                .map(|start| start + "a to run as administrator")
+                .map(|start| start + t!("ui.a_admin"))
                 .find(|text| width(text) <= room);
-            fitting.unwrap_or_else(|| "a to run as administrator".into())
+            fitting.unwrap_or_else(|| t!("ui.a_admin").into())
         } else if blocked > 0 {
-            format!("{blocked} {folders} unreadable · run as administrator to include them")
+            tn!("ui.unreadable_admin", blocked)
         } else {
-            "scan complete".into()
+            t!("ui.scan_complete").into()
         };
         (String::new(), FG, text)
     };
@@ -417,14 +491,14 @@ fn totals(buf: &mut Buffer, app: &App, x0: u16, right: u16, y: u16) {
     let space = app.scan.space;
     let known = space.total > 0;
     let value = |v: String| if known { v } else { "…".into() };
-    let used_of = if known { format!(" used of {}", capacity(space.total)) } else { " used".into() };
+    let used_of = if known { format!(" {}", t!("ui.used_of", total = capacity(space.total))) } else { format!(" {}", t!("ui.used")) };
     let mut parts: Vec<(String, Style)> = vec![
         (value(gb(space.used)), bold(FG)),
         (used_of, style(MUTED)),
         (value(gb(space.available)), style(FG)),
-        (" free".into(), style(MUTED)),
+        (format!(" {}", t!("ui.free")), style(MUTED)),
         (value(pct(space.used, space.total)), style(FG)),
-        (" full".into(), style(MUTED)),
+        (format!(" {}", t!("ui.full")), style(MUTED)),
     ];
     // What is in the Recycle Bin is still used space until the bin is
     // emptied. Narrow, the gaps shrink before it goes.
@@ -432,9 +506,9 @@ fn totals(buf: &mut Buffer, app: &App, x0: u16, right: u16, y: u16) {
     let base: u16 = parts.iter().map(|(text, _)| width(text)).sum();
     let fits = |gap: &str, words: &str| x0 + base + width(gap) * 3 + width(&gb(bin)) + width(words) <= right;
     let wide = "   ·   ";
-    let layout = [(wide, " in the recycle bin"), (wide, " in the bin"), (" · ", " in the recycle bin"), (" · ", " in the bin")]
-        .into_iter()
-        .find(|(gap, words)| bin > 0 && fits(gap, words));
+    let (long, short) = (format!(" {}", t!("ui.in_bin")), format!(" {}", t!("ui.in_bin_short")));
+    let layout =
+        [(wide, &long), (wide, &short), (" · ", &long), (" · ", &short)].into_iter().find(|(gap, words)| bin > 0 && fits(gap, words));
     if let Some((_, words)) = layout {
         parts.extend([(gb(bin), style(AMBER)), (words.to_string(), style(MUTED))]);
     }
@@ -448,7 +522,7 @@ fn totals(buf: &mut Buffer, app: &App, x0: u16, right: u16, y: u16) {
     }
 
     let (text, color) = if app.freed > 0 {
-        (format!("~{} cleared this session", gb(app.freed)), GREEN)
+        (t!("ui.cleared_session", size = gb(app.freed)), GREEN)
     } else if let Some(drive) = app.drives.get(app.drive) {
         (drive.detail(), FAINT)
     } else {
@@ -462,7 +536,7 @@ fn totals(buf: &mut Buffer, app: &App, x0: u16, right: u16, y: u16) {
 
 fn categories(buf: &mut Buffer, ui: &mut Ui, app: &App, area: Rect) {
     let limit = area.right();
-    put(buf, area.x + 2, area.y, limit, "categories", style(if app.pane == Pane::Sidebar { MUTED } else { FAINT }));
+    put(buf, area.x + 2, area.y, limit, t!("ui.categories"), style(if app.pane == Pane::Sidebar { MUTED } else { FAINT }));
     let largest = app.scan.sizes.iter().copied().max().unwrap_or(1).max(1);
     for (i, id) in CategoryId::ALL.into_iter().enumerate() {
         let y = area.y + 2 + i as u16;
@@ -490,10 +564,11 @@ fn categories(buf: &mut Buffer, ui: &mut Ui, app: &App, area: Rect) {
         } else {
             style(BRIGHT)
         };
-        put(buf, area.x + 4, y, limit, info.name, name_style);
+        put(buf, area.x + 4, y, limit, info.name(), name_style);
         put_right(buf, area.x + 26, y, &gb(bytes), style(if selected { FG } else { MUTED }));
         if area.width >= LEFT {
-            meter::dots(buf, Position::new(area.x + 28, y), 14, bytes as f64 / largest as f64, info.color, i as u32 * 7 + 3, dimmed);
+            let fraction = bytes as f64 / largest as f64;
+            meter::dots(buf, Position::new(area.x + 28, y), 14, fraction, info.color, i as u32 * 7 + 3, dimmed, ui.light);
         }
         ui.hits.push((Rect::new(area.x, y, area.width, 1), Hit::Category(id)));
     }
@@ -517,7 +592,20 @@ fn quick_wins(buf: &mut Buffer, ui: &mut Ui, app: &App, area: Rect) {
         }
     } else if app.scan.phase != Phase::Done {
         lines.push(Box::new(move |buf, _, y| {
-            put(buf, x, y, limit, "looking for space you can get back…", style(FAINT));
+            put(buf, x, y, limit, t!("ui.looking_for_space"), style(FAINT));
+        }));
+    } else if app.saved.is_some() {
+        // What was safe to clear last time; clearing goes by the fresh sizes.
+        let total: u64 =
+            [CategoryId::Caches, CategoryId::Trash].into_iter().filter(|id| app.worth_clearing(*id)).map(|id| app.scan.size(id)).sum();
+        if total > 0 {
+            lines.push(Box::new(move |buf, _, y| {
+                let end = put(buf, x, y, limit, &gb(total), bold(GREEN));
+                put(buf, end, y, limit, &format!(" {}", t!("ui.safe_to_clear")), style(MUTED));
+            }));
+        }
+        lines.push(Box::new(move |buf, _, y| {
+            put(buf, x, y, limit, t!("ui.clear_once_refreshed"), style(FAINT));
         }));
     } else {
         let ids: Vec<CategoryId> = [CategoryId::Caches, CategoryId::Trash]
@@ -526,13 +614,13 @@ fn quick_wins(buf: &mut Buffer, ui: &mut Ui, app: &App, area: Rect) {
             .collect();
         if ids.is_empty() {
             lines.push(Box::new(move |buf, _, y| {
-                put(buf, x, y, limit, "nothing left that is safe to clear", style(FAINT));
+                put(buf, x, y, limit, t!("ui.nothing_safe"), style(FAINT));
             }));
         } else {
             let total: u64 = ids.iter().map(|id| app.scan.size(*id)).sum();
             lines.push(Box::new(move |buf, _, y| {
                 let end = put(buf, x, y, limit, &gb(total), bold(GREEN));
-                put(buf, end, y, limit, " safe to clear", style(MUTED));
+                put(buf, end, y, limit, &format!(" {}", t!("ui.safe_to_clear")), style(MUTED));
             }));
             let busy = app.action.is_some() || app.removing.is_some();
             let marker = app.marker();
@@ -540,6 +628,7 @@ fn quick_wins(buf: &mut Buffer, ui: &mut Ui, app: &App, area: Rect) {
                 let armed = app.confirm == Some(Confirm::Category(id));
                 let bytes = app.scan.size(id);
                 let color = id.info().color;
+                let marker = marker.clone();
                 lines.push(Box::new(move |buf, ui, y| {
                     put(buf, x, y, limit, "■", style(rgb(color)));
                     if armed {
@@ -547,12 +636,16 @@ fn quick_wins(buf: &mut Buffer, ui: &mut Ui, app: &App, area: Rect) {
                         // permanent; a pretend run only needs its marker.
                         let candidates = if marker.is_empty() {
                             [
-                                format!("delete {} for good? press again", gb(bytes)),
-                                format!("{} for good? again", gb(bytes)),
-                                "delete for good? again".to_string(),
+                                t!("ui.delete_for_good_again", size = gb(bytes)),
+                                t!("ui.for_good_again", size = gb(bytes)),
+                                t!("ui.delete_for_good_again_short").to_string(),
                             ]
                         } else {
-                            [format!("delete {}? press again{marker}", gb(bytes)), format!("press again{marker}"), format!("again{marker}")]
+                            [
+                                format!("{}{marker}", t!("ui.delete_again", size = gb(bytes))),
+                                format!("{}{marker}", t!("ui.press_again")),
+                                format!("{}{marker}", t!("ui.again")),
+                            ]
                         };
                         let [.., last] = &candidates;
                         let text = candidates.iter().find(|t| x + 2 + width(t) <= limit).unwrap_or(last);
@@ -634,15 +727,17 @@ struct Groups {
 
 /// What a WSL or Docker disk says under it. It keeps its size after files
 /// inside are deleted, until it is compacted: the README has the steps.
-const DISK_WHY: &str = "└ shrink: see README · it never shrinks on its own";
+fn disk_why() -> String {
+    format!("└ {}", t!("ui.disk_why"))
+}
 
 fn groups(app: &App, all: &[Item], entries: &[Item]) -> Groups {
     let items_title = |count: usize| {
         format!(
-            "{count} {}{}{}",
-            if count == 1 { "item" } else { "items" },
-            if app.junk_only { " labelled junk or unused" } else { "" },
-            if app.listing { " · measuring" } else { "" }
+            "{}{}{}",
+            if app.junk_only { tn!("ui.items_junk", count) } else { tn!("ui.items", count) },
+            type_words(app),
+            if app.listing { format!(" · {}", t!("scan.measuring")) } else { String::new() }
         )
     };
     if !app.developer_view() {
@@ -652,15 +747,14 @@ fn groups(app: &App, all: &[Item], entries: &[Item]) -> Groups {
     let split = entries.iter().take_while(|i| app.is_win(&i.path)).count();
     let disks = if app.junk_only { 0 } else { app.disks.len() };
     let rest = all.len() - wins.len();
-    let disks_title = "wsl and docker disks".to_string();
+    let disks_title = t!("ui.disks").to_string();
     let mut middle = Vec::new();
     let (header, dated) = if !wins.is_empty() {
         if disks > 0 {
             middle.push(Line::Group(disks_title, false));
         }
         let bytes: u64 = wins.iter().map(|w| w.size).sum();
-        let (folders, rebuild) = if wins.len() == 1 { ("folder", "rebuilds") } else { ("folders", "rebuild") };
-        (format!("quick wins · {} in {} project {folders} that {rebuild}", gb(bytes), wins.len()), true)
+        (tn!("ui.quick_wins", wins.len(), size = gb(bytes)), true)
     } else if disks > 0 {
         (disks_title, false)
     } else {
@@ -685,7 +779,7 @@ fn columns(width: u16) -> (u16, u16) {
         _ => 0,
     };
     let dots_block = if dot_count > 0 { dot_count + 1 + 4 + 1 } else { 0 };
-    (dot_count, 6 + 1 + 8 + 1 + dots_block + 6)
+    (dot_count, tag_width() + 1 + 8 + 1 + dots_block + age_width())
 }
 
 /// The lines of the list, and the first and last line of the highlighted
@@ -733,8 +827,8 @@ fn list_lines(
             if !said_below(&label.reason, blocked.as_deref()) && (!label.reason.is_empty() || label.verdict != Verdict::Yours) {
                 let (color, _) = label_style(&label);
                 let word = match label.verdict {
-                    Verdict::Unused => "probably unused",
-                    Verdict::Yours => "yours",
+                    Verdict::Unused => t!("ui.probably_unused"),
+                    Verdict::Yours => t!("ui.yours"),
                     _ => label.tag(),
                 };
                 let reason = after_tag(&label.reason, word);
@@ -746,7 +840,7 @@ fn list_lines(
             lines.extend(under);
             lines.push(Line::Actions(i));
             if let Some(reason) = blocked {
-                let text = format!("can't remove: {}", reason.to_lowercase());
+                let text = t!("ui.cant_remove", why = reason.to_lowercase());
                 let most = rows.saturating_sub(lines.len() - start).min(3);
                 lines.extend(wrap(&[(text.as_str(), style(FAINT))], width, most).into_iter().map(Line::Text));
             }
@@ -781,14 +875,11 @@ fn inside(buf: &mut Buffer, ui: &mut Ui, app: &mut App, area: Rect) {
 
     // Breadcrumb, with the size of what is on screen at the right; the share
     // of the disk and the tier give way when the breadcrumb needs the room.
-    let mut parts: Vec<(String, Option<usize>)> = vec![(info.name.to_string(), None)];
+    let mut parts: Vec<(String, Option<usize>)> = vec![(info.name().to_string(), None)];
     parts.extend(app.stack.iter().enumerate().map(|(i, level)| (app_name(app, &level.path, i), Some(i))));
     let crumb_len: u16 = parts.iter().map(|(label, _)| width(label)).sum::<u16>() + 3 * (parts.len() as u16 - 1);
-    let share = if app.scan.space.total > 0 {
-        format!("about {} of the disk", pct(scope, app.scan.space.total))
-    } else {
-        "size of the disk unknown".into()
-    };
+    let share =
+        if app.scan.space.total > 0 { t!("ui.share", pct = pct(scope, app.scan.space.total)) } else { t!("ui.share_unknown").into() };
     let tier = info.tier.label().to_lowercase();
     let mut right_parts = vec![(gb(scope), bold(FG)), (share, style(MUTED)), (tier, style(tier_color(info.tier)))];
     let right_len = |parts: &[(String, Style)]| parts.iter().map(|(text, _)| width(text) + 2).sum::<u16>() - 2;
@@ -824,7 +915,7 @@ fn inside(buf: &mut Buffer, ui: &mut Ui, app: &mut App, area: Rect) {
     if can_clear {
         let armed = app.confirm == Some(Confirm::Category(app.selected));
         if armed {
-            let text = format!("c again to delete all {}{}", gb(scope), app.marker());
+            let text = format!("{}{}", t!("ui.clear_again", size = gb(scope)), app.marker());
             let start = put_right(buf, limit, y, &text, style(RED));
             ui.hits.push((Rect::new(start, y, width(&text), 1), Hit::Cmd(Cmd::Press(app.selected))));
             text_limit = start.saturating_sub(2);
@@ -840,7 +931,7 @@ fn inside(buf: &mut Buffer, ui: &mut Ui, app: &mut App, area: Rect) {
         y += 1;
     } else {
         // The whole description, on as many lines as it needs, up to three.
-        let lines = wrap(&[(info.blurb, style(FAINT))], text_limit.saturating_sub(area.x), 3);
+        let lines = wrap(&[(info.blurb(), style(FAINT))], text_limit.saturating_sub(area.x), 3);
         for line in &lines {
             put_spans(buf, area.x, y, text_limit, line);
             y += 1;
@@ -854,17 +945,17 @@ fn inside(buf: &mut Buffer, ui: &mut Ui, app: &mut App, area: Rect) {
         let mut x = area.x;
         if junk >= 1_000_000 {
             x = put(buf, x, y, limit, &size(junk), bold(GREEN));
-            x = put(buf, x, y, limit, " junk", style(MUTED));
+            x = put(buf, x, y, limit, &format!(" {}", t!("tag.junk")), style(MUTED));
         }
         if junk >= 1_000_000 && unused >= 1_000_000 {
             x = put(buf, x, y, limit, "   ·   ", style(FAINT));
         }
         if unused >= 1_000_000 {
             x = put(buf, x, y, limit, &size(unused), bold(AMBER));
-            x = put(buf, x, y, limit, " probably unused", style(MUTED));
+            x = put(buf, x, y, limit, &format!(" {}", t!("ui.probably_unused")), style(MUTED));
         }
         // The long label when there is room for it, else the footer's.
-        let labels = if app.junk_only { ["show everything", "everything"] } else { ["show only junk & unused", "junk only"] };
+        let labels = if app.junk_only { [t!("ui.show_everything"), t!("ui.everything")] } else { [t!("ui.show_junk"), t!("ui.junk_only")] };
         let key_color = if app.junk_only { AMBER } else { FG };
         let h = labels.into_iter().map(|label| Hint { key_color, ..hint("f", label, Cmd::Filter) }).find(|h| x + 2 + h.len() <= limit);
         if let Some(h) = h {
@@ -881,7 +972,7 @@ fn inside(buf: &mut Buffer, ui: &mut Ui, app: &mut App, area: Rect) {
     let entries: Vec<Item> = all.iter().take(MAX_ROWS).cloned().collect();
     let groups = groups(app, &all, &entries);
     let title_style = style(if app.pane == Pane::List { MUTED } else { FAINT });
-    group_title(buf, area.x + 2, y, limit, &groups.header, groups.dated, title_style);
+    list_header(buf, app, Rect::new(area.x + 2, y, limit.saturating_sub(area.x + 2), 1), &groups, all.len(), title_style);
     y += 1;
 
     let list_area = Rect::new(area.x, y, area.width, area.bottom().saturating_sub(y));
@@ -921,19 +1012,19 @@ fn inside(buf: &mut Buffer, ui: &mut Ui, app: &mut App, area: Rect) {
                 put_spans(buf, area.x + 4, y, limit, spans);
             }
             Line::Pending => {
-                put(buf, area.x + 4, y, limit, "└ finding what is taking the space…", style(FAINT));
+                put(buf, area.x + 4, y, limit, &format!("└ {}", t!("ui.finding_culprit")), style(FAINT));
             }
             Line::Culprit(i, highlighted) => culprit_line(buf, app, &entries[*i], area.x + 4, y, limit, *highlighted),
             Line::Spread(i) => {
                 if let Some(CulpritState::Done(c)) = app.culprits.get(&entries[*i].path) {
-                    let x = put(buf, area.x + 4, y, limit, "└ spread out: ", style(FAINT));
+                    let x = put(buf, area.x + 4, y, limit, &format!("└ {} ", t!("ui.spread_out")), style(FAINT));
                     let shown: Vec<(String, String)> = c.top.iter().map(|t| (name(&t.path), size(t.size))).collect();
                     put(buf, x, y, limit, &spread_text(&shown, limit.saturating_sub(x)), style(MUTED));
                 }
             }
             Line::Actions(i) => actions_line(buf, ui, app, &entries[*i], area.x + 4, y, limit),
             Line::More(count) => {
-                put(buf, area.x + 4, y, limit, &format!("… and {count} smaller"), style(FAINT));
+                put(buf, area.x + 4, y, limit, &format!("… {}", t!("ui.and_smaller", n = count)), style(FAINT));
             }
             Line::Group(title, dated) => group_title(buf, area.x + 2, y, limit, title, *dated, title_style),
             Line::Disk(d) => {
@@ -942,12 +1033,12 @@ fn inside(buf: &mut Buffer, ui: &mut Ui, app: &mut App, area: Rect) {
                     let name_limit = block_x.saturating_sub(1);
                     let x = put(buf, area.x + 4, y, name_limit, &disk.name, style(BRIGHT));
                     put(buf, x + 2, y, name_limit, &name(&disk.path), style(FAINT));
-                    put(buf, block_x, y, limit, "system", style(SYSTEM));
-                    put_right(buf, block_x + 7 + 8, y, &size(disk.size), style(MUTED));
+                    put(buf, block_x, y, limit, t!("tag.system"), style(SYSTEM));
+                    put_right(buf, block_x + tag_width() + 1 + 8, y, &size(disk.size), style(MUTED));
                 }
             }
             Line::DiskWhy => {
-                put(buf, area.x + 4, y, limit, DISK_WHY, style(FAINT));
+                put(buf, area.x + 4, y, limit, &disk_why(), style(FAINT));
             }
         }
     }
@@ -957,14 +1048,37 @@ fn inside(buf: &mut Buffer, ui: &mut Ui, app: &mut App, area: Rect) {
         let smaller: usize = below.iter().map(|l| if let Line::More(n) = l { *n } else { 0 }).sum();
         if items + smaller > 0 {
             let y = list_area.y + rows as u16;
-            put(buf, area.x + 4, y, limit, &format!("↓ {} more", items + smaller), style(FAINT));
+            put(buf, area.x + 4, y, limit, &format!("↓ {}", t!("ui.more", n = items + smaller)), style(FAINT));
         }
     }
 }
 
+/// " · videos" while the list shows one type of item, else nothing.
+fn type_words(app: &App) -> String {
+    if app.item_type == ItemType::All { String::new() } else { format!(" · {}", app.item_type.words()) }
+}
+
+/// The line above the list: what it holds and in which order ("24 items ·
+/// by size"), or, while there is a search, the search line ("/ cap_ · 3 of
+/// 24 items · by size"), with "last used" at the right when its rows are dated.
+fn list_header(buf: &mut Buffer, app: &App, at: Rect, groups: &Groups, shown: usize, title_style: Style) {
+    let (x, y, limit) = (at.x, at.y, at.right());
+    if !app.searching && app.search.is_empty() {
+        let title = format!("{} · {}", groups.header, app.sort.words());
+        return group_title(buf, x, y, limit, &title, groups.dated, title_style);
+    }
+    let end = if groups.dated { put_right(buf, limit, y, t!("ui.last_used"), style(FAINT)).saturating_sub(2) } else { limit };
+    let x = put(buf, x, y, end, "/ ", style(MUTED));
+    let x = put(buf, x, y, end, &app.search, bold(FG));
+    let x = if app.searching { put(buf, x, y, end, "_", style(FG)) } else { x };
+    let total = app.unfiltered_count();
+    let rest = format!(" · {}{} · {}", tn!("ui.shown_of", total, shown = shown), type_words(app), app.sort.words());
+    put(buf, x, y, end, &rest, title_style);
+}
+
 /// The title of a group of rows, and "last used" at the right when its rows are dated.
 fn group_title(buf: &mut Buffer, x: u16, y: u16, limit: u16, title: &str, dated: bool, title_style: Style) {
-    let end = if dated { put_right(buf, limit, y, "last used", style(FAINT)).saturating_sub(2) } else { limit };
+    let end = if dated { put_right(buf, limit, y, t!("ui.last_used"), style(FAINT)).saturating_sub(2) } else { limit };
     put(buf, x, y, end, title, title_style);
 }
 
@@ -982,12 +1096,12 @@ fn system_list(buf: &mut Buffer, ui: &mut Ui, app: &mut App, area: Rect, y: u16)
     let limit = area.right();
     let parts = app.system_parts();
     if !parts.is_empty() {
-        let title = format!("{} parts · and how to shrink each", parts.len());
+        let title = t!("ui.parts", n = parts.len());
         put(buf, area.x + 2, y, limit, &title, style(if app.pane == Pane::List { MUTED } else { FAINT }));
     }
     let list_area = Rect::new(area.x, y + 1, area.width, area.bottom().saturating_sub(y + 1));
     if parts.is_empty() {
-        let text = if app.scan.phase == Phase::Done { "working out what system data is made of…" } else { "still measuring…" };
+        let text = if app.scan.phase == Phase::Done { t!("ui.working_system") } else { t!("ui.still_measuring") };
         put(buf, area.x + 4, list_area.y + 1, limit, text, style(FAINT));
         return;
     }
@@ -1010,7 +1124,7 @@ fn system_list(buf: &mut Buffer, ui: &mut Ui, app: &mut App, area: Rect, y: u16)
         // comes first, then one line of what it is, then the rest of that,
         // then its actions (o is in the footer too).
         let extra = room.saturating_sub(1);
-        let shrink = part.shrink.map(|text| [("to shrink:", bold(GREEN)), (text, style(BRIGHT))]);
+        let shrink = part.shrink.map(|text| [(t!("ui.to_shrink"), bold(GREEN)), (text, style(BRIGHT))]);
         let shrink_rows = shrink.as_ref().map_or(0, |s| wrap(s, width, 3).len().min(extra.saturating_sub(1).max(1)));
         let about = wrap(&[(part.about, style(MUTED))], width, extra.saturating_sub(shrink_rows).clamp(1, 3));
         let acts = app.part_folder(part).is_some() || part.path.is_some() || !Tool::for_part(part).is_empty();
@@ -1052,9 +1166,9 @@ fn system_list(buf: &mut Buffer, ui: &mut Ui, app: &mut App, area: Rect, y: u16)
                 put(buf, area.x + 4, y, block_x.saturating_sub(1), part.name, if selected { bold(FG) } else { style(BRIGHT) });
                 let (amount, tone) = match part.size {
                     Some(bytes) => (size(bytes), if selected { FG } else { MUTED }),
-                    None => ("unknown".to_string(), FAINT),
+                    None => (t!("ui.unknown").to_string(), FAINT),
                 };
-                put_right(buf, block_x + 7 + 8, y, &amount, style(tone));
+                put_right(buf, block_x + tag_width() + 1 + 8, y, &amount, style(tone));
                 ui.hits.push((Rect::new(area.x, y, area.width, 1), Hit::Row(*i)));
             }
             PartLine::Text(spans) => {
@@ -1064,7 +1178,7 @@ fn system_list(buf: &mut Buffer, ui: &mut Ui, app: &mut App, area: Rect, y: u16)
                 let part = &parts[*i];
                 let mut x = area.x + 4;
                 if app.part_folder(part).is_some() {
-                    x = hint("→", "open", Cmd::Open).draw(buf, ui, x, y, limit) + 3;
+                    x = hint("→", t!("hint.open"), Cmd::Open).draw(buf, ui, x, y, limit) + 3;
                 }
                 // The tool that shrinks it, before seeing its folder: the way out is worth more.
                 for tool in Tool::for_part(part) {
@@ -1072,7 +1186,7 @@ fn system_list(buf: &mut Buffer, ui: &mut Ui, app: &mut App, area: Rect, y: u16)
                     x = Hint { key_color: GREEN, ..hint(key, words, Cmd::Tool(tool)) }.draw(buf, ui, x, y, limit) + 3;
                 }
                 if part.path.is_some() {
-                    hint("o", "show in explorer", Cmd::Reveal).draw(buf, ui, x, y, limit);
+                    hint("o", t!("hint.reveal"), Cmd::Reveal).draw(buf, ui, x, y, limit);
                 }
             }
         }
@@ -1080,7 +1194,7 @@ fn system_list(buf: &mut Buffer, ui: &mut Ui, app: &mut App, area: Rect, y: u16)
     if overflow {
         let below = lines[(app.scroll + rows).min(lines.len())..].iter().filter(|l| matches!(l, PartLine::Part(_))).count();
         if below > 0 {
-            put(buf, area.x + 4, list_area.y + rows as u16, limit, &format!("↓ {below} more"), style(FAINT));
+            put(buf, area.x + 4, list_area.y + rows as u16, limit, &format!("↓ {}", t!("ui.more", n = below)), style(FAINT));
         }
     }
 }
@@ -1090,22 +1204,29 @@ fn app_name(app: &App, path: &Path, level: usize) -> String {
 }
 
 fn empty_text(app: &App) -> String {
+    let filtered = app.unfiltered_count() > 0;
+    if filtered && !app.search.is_empty() {
+        return t!("ui.no_name_match", search = app.search);
+    }
+    if filtered && app.item_type != ItemType::All {
+        return t!("ui.no_type", kind = app.item_type.words());
+    }
     let text = if app.listing {
-        "measuring what is inside…"
+        t!("ui.measuring_inside")
     } else if app.layout.is_none() {
-        "looking at this drive…"
+        t!("ui.looking_at_drive")
     } else if app.junk_only {
-        "nothing here looks like junk · f to show everything"
+        t!("ui.nothing_junk")
     } else if app.scan.phase == Phase::Scanning && app.stack.is_empty() {
-        "still measuring…"
+        t!("ui.still_measuring")
     } else if app.selected == CategoryId::System {
-        "windows itself, restore points and anything this scan could not read. windows manages it."
+        t!("ui.system_empty")
     } else if !app.stack.is_empty() {
-        "empty, or could not be read"
+        t!("ui.empty_folder")
     } else if app.scan.size(app.selected) < 1_000_000 {
-        "nothing here"
+        t!("ui.nothing_here")
     } else {
-        "nothing large enough to list"
+        t!("ui.nothing_large")
     };
     text.into()
 }
@@ -1160,7 +1281,7 @@ fn item_line(buf: &mut Buffer, ui: &mut Ui, app: &App, item: &Item, index: usize
 
     let mut x = block_x;
     put(buf, x, y, limit, tag, style(verdict_color));
-    x += 7;
+    x += tag_width() + 1;
     put_right(buf, x + 8, y, &size(item.size), style(if selected { FG } else { MUTED }));
     x += 9;
     let color = if label.verdict == Verdict::Yours {
@@ -1180,6 +1301,7 @@ fn item_line(buf: &mut Buffer, ui: &mut Ui, app: &App, item: &Item, index: usize
             color,
             index as u32 + 3,
             label.verdict == Verdict::Yours && !selected,
+            ui.light,
         );
         x += dot_count + 1;
         put_right(buf, x + 4, y, &pct(item.size, app.scope_size()), style(FAINT));
@@ -1189,7 +1311,7 @@ fn item_line(buf: &mut Buffer, ui: &mut Ui, app: &App, item: &Item, index: usize
     // made in 2024 whose files changed today): no date until it is measured.
     if let Some(used) = app.usage.get(&item.path).filter(|u| u.kind.telling()) {
         let age = now_ms() - used.at;
-        put_right(buf, x + 6, y, &short_age(age), style(if age > 180 * 86_400_000 { AMBER } else { FAINT }));
+        put_right(buf, x + age_width(), y, &short_age(age), style(if age > 180 * 86_400_000 { AMBER } else { FAINT }));
     }
     ui.hits.push((Rect::new(area.x, y, area.width, 1), Hit::Row(index)));
 }
@@ -1205,7 +1327,7 @@ fn culprit_line(buf: &mut Buffer, app: &App, item: &Item, x: u16, y: u16, limit:
     if verdict != Verdict::Yours && !tag.is_empty() {
         tail += &format!("  {tag}");
     }
-    let x = put(buf, x, y, limit, "└ mostly in ", style(FAINT));
+    let x = put(buf, x, y, limit, &format!("└ {} ", t!("ui.mostly_in")), style(FAINT));
     let path = relative(&item.path, &last.path) + if last.dir { "\\" } else { "" };
     let x = put(buf, x, y, limit.saturating_sub(width(&tail)), &path, style(if highlighted { FG } else { MUTED }));
     let size_text = format!("  {}", size(last.size));
@@ -1221,13 +1343,13 @@ fn culprit_line(buf: &mut Buffer, app: &App, item: &Item, x: u16, y: u16, limit:
 fn actions_line(buf: &mut Buffer, ui: &mut Ui, app: &App, item: &Item, x: u16, y: u16, limit: u16) {
     let for_good = app.for_good(&item.path);
     if app.removing.as_ref() == Some(&item.path) {
-        put(buf, x, y, limit, if for_good { "deleting…" } else { "moving to the recycle bin…" }, style(MUTED));
+        put(buf, x, y, limit, if for_good { t!("ui.deleting") } else { t!("ui.moving_to_bin") }, style(MUTED));
         return;
     }
     let uninstall = app.uninstall_for(item);
     if let Some(how) = uninstall.as_ref().filter(|_| app.confirm == Some(Confirm::Uninstall(item.path.clone()))) {
         let marker = app.marker();
-        let candidates = [format!("u again to {}{marker}", how.words()), format!("u again{marker}")];
+        let candidates = [format!("{}{marker}", t!("ui.u_again_to", what = how.words())), format!("{}{marker}", t!("ui.u_again"))];
         let [.., last] = &candidates;
         let text = candidates.iter().find(|t| x + width(t) <= limit).unwrap_or(last);
         let end = put(buf, x, y, limit, text, bold(APP));
@@ -1243,15 +1365,15 @@ fn actions_line(buf: &mut Buffer, ui: &mut Ui, app: &App, item: &Item, x: u16, y
         // words before cutting them.
         let candidates = if for_good {
             [
-                format!("del again to delete {bytes} for good{marker}"),
-                format!("del again: {bytes} for good{marker}"),
-                format!("del again{marker}"),
+                format!("{}{marker}", t!("ui.del_again_good", size = bytes)),
+                format!("{}{marker}", t!("ui.del_again_good_short", size = bytes)),
+                format!("{}{marker}", t!("ui.del_again")),
             ]
         } else {
             [
-                format!("del again to move {bytes} to the recycle bin{marker}"),
-                format!("del again: recycle {bytes}{marker}"),
-                format!("del again{marker}"),
+                format!("{}{marker}", t!("ui.del_again_bin", size = bytes)),
+                format!("{}{marker}", t!("ui.del_again_bin_short", size = bytes)),
+                format!("{}{marker}", t!("ui.del_again")),
             ]
         };
         let [.., last] = &candidates;
@@ -1262,20 +1384,20 @@ fn actions_line(buf: &mut Buffer, ui: &mut Ui, app: &App, item: &Item, x: u16, y
     }
     let mut hints = Vec::new();
     if item.dir {
-        hints.push(hint("→", "open", Cmd::Open));
+        hints.push(hint("→", t!("hint.open"), Cmd::Open));
     }
     if matches!(app.culprits.get(&item.path), Some(CulpritState::Done(c)) if !c.chain.is_empty()) {
-        hints.push(Hint { key_color: AMBER, ..hint("g", "go to culprit", Cmd::Culprit) });
+        hints.push(Hint { key_color: AMBER, ..hint("g", t!("hint.go_to_culprit"), Cmd::Culprit) });
     }
     // Before "show in explorer": the way out for an app is worth more than seeing its folder.
     if uninstall.is_some() {
-        hints.push(Hint { key_color: APP, ..hint("u", "uninstall", Cmd::Uninstall) });
+        hints.push(Hint { key_color: APP, ..hint("u", t!("key.uninstall"), Cmd::Uninstall) });
     }
-    hints.push(hint("o", "show in explorer", Cmd::Reveal));
+    hints.push(hint("o", t!("hint.reveal"), Cmd::Reveal));
     if app.selected != CategoryId::System && app.blocked(Some(item)).is_none() {
-        let label = if for_good { "delete" } else { "move to recycle bin" };
+        let label = if for_good { t!("hint.delete") } else { t!("hint.to_bin") };
         hints.push(Hint { key_color: RED, ..hint("del", label, Cmd::Remove) });
-        let mark = if app.is_marked(&item.path) { "unmark" } else { "mark" };
+        let mark = if app.is_marked(&item.path) { t!("hint.unmark") } else { t!("key.mark") };
         hints.push(Hint { key_color: AMBER, ..hint("m", mark, Cmd::Mark) });
     }
     let mut x = x;
@@ -1288,51 +1410,70 @@ fn actions_line(buf: &mut Buffer, ui: &mut Ui, app: &App, item: &Item, x: u16, y
 
 fn bottom_line(buf: &mut Buffer, ui: &mut Ui, app: &App, x0: u16, right: u16, y: u16) {
     let mut keys: Vec<(&'static str, &'static str, Cmd)> = Vec::new();
+    if app.searching {
+        // Letters type into the search: only the keys that do something else.
+        let keys = [
+            ("↑↓", t!("key.move"), Cmd::Down),
+            ("enter", t!("key.keep_search"), Cmd::CloseSearch),
+            ("esc", t!("key.clear_search"), Cmd::ClearSearch),
+        ];
+        let mut x = x0;
+        for (k, l, c) in keys {
+            x = Hint { key_color: MUTED, color: FAINT, ..hint(k, l, c) }.draw(buf, ui, x, y, right) + 3;
+        }
+        return;
+    }
     if app.pane == Pane::List {
         let entries = app.entries();
         let item = entries.get(app.row);
-        keys.push(("↑↓", "move", Cmd::Down));
+        keys.push(("↑↓", t!("key.move"), Cmd::Down));
         if item.is_some_and(|i| i.dir) {
-            keys.push(("→", "open", Cmd::Open));
+            keys.push(("→", t!("hint.open"), Cmd::Open));
         }
-        keys.push(("←", "back", Cmd::Back));
+        keys.push(("←", t!("key.back"), Cmd::Back));
         if item.is_some_and(|i| matches!(app.culprits.get(&i.path), Some(CulpritState::Done(c)) if !c.chain.is_empty())) {
-            keys.push(("g", "culprit", Cmd::Culprit));
+            keys.push(("g", t!("key.culprit"), Cmd::Culprit));
         }
-        keys.push(("f", "junk only", Cmd::Filter));
-        keys.push(("o", "reveal", Cmd::Reveal));
+        keys.push(("f", t!("ui.junk_only"), Cmd::Filter));
+        keys.push(("o", t!("key.reveal"), Cmd::Reveal));
         if app.selected != CategoryId::System {
-            keys.push(("del", "remove", Cmd::Remove));
+            keys.push(("del", t!("key.remove"), Cmd::Remove));
             if item.is_some_and(|i| app.is_marked(&i.path) || app.blocked(Some(i)).is_none()) {
-                keys.push(("m", "mark", Cmd::Mark));
+                keys.push(("m", t!("key.mark"), Cmd::Mark));
             }
         }
         if item.is_some_and(|i| app.uninstall_for(i).is_some()) {
-            keys.push(("u", "uninstall", Cmd::Uninstall));
+            keys.push(("u", t!("key.uninstall"), Cmd::Uninstall));
         }
         for tool in app.tools() {
             keys.push(match tool {
-                Tool::StorageSense => ("s", "storage sense", Cmd::Tool(tool)),
-                Tool::DiskCleanup => ("n", "disk cleanup", Cmd::Tool(tool)),
+                Tool::StorageSense => ("s", t!("key.storage_sense_short"), Cmd::Tool(tool)),
+                Tool::DiskCleanup => ("n", t!("key.disk_cleanup_short"), Cmd::Tool(tool)),
             });
         }
+        // Last, so they give way first when the window is narrow; ? lists them.
+        if app.sortable() {
+            keys.push(("/", t!("key.search"), Cmd::Search));
+            keys.push(("s", t!("key.sort"), Cmd::Sort));
+            keys.push(("t", t!("key.type"), Cmd::Type));
+        }
     } else {
-        keys.push(("↑↓", "category", Cmd::Down));
-        keys.push(("→", "look inside", Cmd::Open));
-        keys.push(("f", "junk only", Cmd::Filter));
+        keys.push(("↑↓", t!("key.category"), Cmd::Down));
+        keys.push(("→", t!("key.look_inside"), Cmd::Open));
+        keys.push(("f", t!("ui.junk_only"), Cmd::Filter));
         if app.can_clear(app.selected) || app.suggestion().is_some() {
-            keys.push(("c", "clear", Cmd::Clear));
+            keys.push(("c", t!("key.clear"), Cmd::Clear));
         }
         if app.drives.len() > 1 {
-            keys.push(("v", "drive", Cmd::NextDrive));
+            keys.push(("v", t!("key.drive"), Cmd::NextDrive));
         }
-        keys.push(("r", "rescan", Cmd::Rescan));
+        keys.push(("r", t!("key.rescan"), Cmd::Rescan));
         if app.can_elevate() {
-            keys.push(("a", "admin", Cmd::Admin));
+            keys.push(("a", t!("key.admin"), Cmd::Admin));
         }
     }
-    keys.push(("q", "quit", Cmd::Quit));
-    keys.push(("?", "keys", Cmd::Help));
+    keys.push(("q", t!("key.quit"), Cmd::Quit));
+    keys.push(("?", t!("key.keys"), Cmd::Help));
 
     // What is marked comes first, and stays when the keys give way.
     let x0 = marked_line(buf, ui, app, x0, right, y);
@@ -1362,7 +1503,7 @@ fn bottom_line(buf: &mut Buffer, ui: &mut Ui, app: &App, x0: u16, right: u16, y:
 /// Returns where the keys may start.
 fn marked_line(buf: &mut Buffer, ui: &mut Ui, app: &App, x0: u16, right: u16, y: u16) -> u16 {
     if let Some((done, total)) = app.batch {
-        return put(buf, x0, y, right, &format!("removing {} of {total}…", done + 1), style(AMBER)) + 3;
+        return put(buf, x0, y, right, &t!("ui.removing_n", n = done + 1, total = total), style(AMBER)) + 3;
     }
     if app.marks.is_empty() {
         return x0;
@@ -1371,12 +1512,12 @@ fn marked_line(buf: &mut Buffer, ui: &mut Ui, app: &App, x0: u16, right: u16, y:
     if app.confirm == Some(Confirm::Marked) {
         let marker = app.marker();
         let for_good = app.marks.iter().filter(|m| m.for_good).count();
-        let good = if for_good > 0 { format!(" · {for_good} for good") } else { String::new() };
+        let good = if for_good > 0 { format!(" · {}", t!("ui.n_for_good", n = for_good)) } else { String::new() };
         // "for good" and the marker survive narrow windows: shorter words before cutting them.
         let candidates = [
-            format!("x again to remove {count} · {} · {}{marker}", size(bytes), app.marks_go()),
-            format!("x again: {count} · {}{good}{marker}", size(bytes)),
-            format!("x again{good}{marker}"),
+            format!("{} · {} · {}{marker}", t!("ui.x_again_to", n = count), size(bytes), app.marks_go()),
+            format!("{} · {}{good}{marker}", t!("ui.x_again_n", n = count), size(bytes)),
+            format!("{}{good}{marker}", t!("ui.x_again")),
         ];
         let [.., last] = &candidates;
         let text = candidates.iter().find(|t| x0 + width(t) <= right).unwrap_or(last);
@@ -1384,42 +1525,57 @@ fn marked_line(buf: &mut Buffer, ui: &mut Ui, app: &App, x0: u16, right: u16, y:
         ui.hits.push((Rect::new(x0, y, end - x0, 1), Hit::Cmd(Cmd::RemoveMarked)));
         return end + 3;
     }
-    let x = put(buf, x0, y, right, &format!("{count} marked · {}", size(bytes)), bold(AMBER));
+    let x = put(buf, x0, y, right, &format!("{} · {}", tn!("ui.marked", count), size(bytes)), bold(AMBER));
     let x = put(buf, x, y, right, " · ", style(FAINT));
     let busy = app.action.is_some() || app.removing.is_some();
-    let h = Hint { key_color: if busy { FAINT } else { RED }, color: MUTED, ..hint("x", "remove marked", Cmd::RemoveMarked) };
+    let h = Hint { key_color: if busy { FAINT } else { RED }, color: MUTED, ..hint("x", t!("key.remove_marked"), Cmd::RemoveMarked) };
     h.draw(buf, ui, x, y, right) + 3
 }
 
 /// Every key, grouped, for the list that opens with ?.
-const KEYS: [(&str, &[(&str, &str)]); 5] = [
-    ("move", &[("↑↓ j k", "move"), ("PgUp PgDn", "move 10 rows"), ("Home End", "first, last row"), ("Tab", "switch side")]),
-    (
-        "look",
-        &[
-            ("→ l Enter", "open, look inside"),
-            ("← h Esc", "back"),
-            ("g", "go to the culprit"),
-            ("f", "junk & unused only"),
-            ("o space", "show in explorer"),
-            ("s", "open storage sense"),
-            ("n", "open disk cleanup"),
-        ],
-    ),
-    (
-        "act",
-        &[
-            ("d Del", "remove, press twice"),
-            ("m", "mark, unmark"),
-            ("x", "remove marked, twice"),
-            ("c", "clear, press twice"),
-            ("u", "uninstall, twice"),
-            ("a", "run as admin, twice"),
-        ],
-    ),
-    ("drives", &[("v V", "next, previous drive"), ("1-9", "drive by number"), ("r", "rescan")]),
-    ("other", &[("?", "these keys"), ("q", "quit"), ("mouse", "click, scroll")]),
-];
+type KeyGroup = (&'static str, Vec<(&'static str, &'static str)>);
+
+fn keys() -> [KeyGroup; 5] {
+    [
+        (
+            t!("keys.move"),
+            vec![
+                ("↑↓ j k", t!("key.move")),
+                ("PgUp PgDn", t!("keys.ten_rows")),
+                ("Home End", t!("keys.first_last")),
+                ("Tab", t!("keys.switch")),
+            ],
+        ),
+        (
+            t!("keys.look"),
+            vec![
+                ("→ l Enter", t!("keys.open")),
+                ("← h Esc", t!("key.back")),
+                ("g", t!("keys.culprit")),
+                ("f", t!("keys.junk")),
+                ("/", t!("keys.search")),
+                ("s", t!("keys.sort")),
+                ("t", t!("keys.type")),
+                ("o space", t!("hint.reveal")),
+                ("s", t!("keys.storage_sense")),
+                ("n", t!("keys.disk_cleanup")),
+            ],
+        ),
+        (
+            t!("keys.act"),
+            vec![
+                ("d Del", t!("keys.remove")),
+                ("m", t!("keys.mark")),
+                ("x", t!("keys.remove_marked")),
+                ("c", t!("keys.clear")),
+                ("u", t!("keys.uninstall")),
+                ("a", t!("keys.admin")),
+            ],
+        ),
+        (t!("keys.drives"), vec![("v V", t!("keys.next_drive")), ("1-9", t!("keys.drive_number")), ("r", t!("key.rescan"))]),
+        (t!("keys.more"), vec![("?", t!("keys.these")), ("q", t!("key.quit")), (t!("keys.mouse_key"), t!("keys.mouse"))]),
+    ]
+}
 
 /// The list of keys, in two columns over a dimmed view. ?, Esc or q closes
 /// it, and so does a click anywhere. It also closes when the window gets too
@@ -1435,10 +1591,13 @@ fn help(buf: &mut Buffer, ui: &mut Ui, area: Rect) {
     ui.hits.push((area, Hit::Cmd(Cmd::Help)));
 
     const KEY: u16 = 10;
-    const COLUMN: u16 = KEY + 2 + 20;
-    let (left, right) = KEYS.split_at(2);
-    let rows = |groups: &[(&str, &[(&str, &str)])]| groups.iter().map(|(_, keys)| keys.len() as u16 + 2).sum::<u16>() - 1;
-    let w = (COLUMN * 2 + 4 + 6).min(area.width);
+    let all = keys();
+    // Twenty wide in English; as wide as the longest words in another language.
+    let words = all.iter().flat_map(|(_, keys)| keys.iter().map(|(_, what)| width(what))).max().unwrap_or(0).max(20);
+    let column = KEY + 2 + words;
+    let (left, right) = all.split_at(2);
+    let rows = |groups: &[KeyGroup]| groups.iter().map(|(_, keys)| keys.len() as u16 + 2).sum::<u16>() - 1;
+    let w = (column * 2 + 4 + 6).min(area.width);
     let h = (rows(left).max(rows(right)) + 4).min(area.height);
     let panel = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
     buf.set_style(panel, Style::default().bg(PANEL));
@@ -1451,15 +1610,15 @@ fn help(buf: &mut Buffer, ui: &mut Ui, area: Rect) {
     let limit = panel.right() - 3;
     let x0 = panel.x + 3;
     let top = panel.y + 1;
-    put(buf, x0, top, limit, "keys", bold(FG));
-    put_right(buf, limit, top, "? esc q  close", style(FAINT));
-    for (column, groups) in [left, right].into_iter().enumerate() {
-        let x = x0 + column as u16 * (COLUMN + 4);
+    put(buf, x0, top, limit, t!("key.keys"), bold(FG));
+    put_right(buf, limit, top, &format!("? esc q  {}", t!("keys.close")), style(FAINT));
+    for (index, groups) in [left, right].into_iter().enumerate() {
+        let x = x0 + index as u16 * (column + 4);
         let mut y = top + 2;
         for (title, keys) in groups {
             put(buf, x, y, limit, title, style(MUTED));
             y += 1;
-            for (key, what) in *keys {
+            for (key, what) in keys {
                 put(buf, x, y, limit, key, bold(FG));
                 put(buf, x + KEY + 2, y, limit, what, style(BRIGHT));
                 y += 1;
@@ -1563,6 +1722,60 @@ mod tests {
         assert!(tiny.contains("make this window bigger"));
     }
 
+    /// The demo PC in French at the usual window size: the words fit their
+    /// places, the columns keep their room, and the list of keys is whole.
+    #[test]
+    fn french_fits_the_usual_window() {
+        use spacehound_core::i18n::{Lang, scoped};
+        scoped(Lang::Fr, || {
+            let (mut app, mut ui) = demo();
+            let home = render(&mut app, &mut ui, 118, 34);
+            println!("{home}");
+            for words in
+                ["431,0 Go utilisés sur 512 Go", "81,0 Go libres", "84 % rempli", "catégories", "à vider sans risque", " % du disque"]
+            {
+                assert!(home.contains(words), "{words}:\n{home}");
+            }
+            // Every category name keeps a space before its size.
+            for id in CategoryId::ALL {
+                let row = home.lines().find(|l| l.contains(id.name())).unwrap_or_else(|| panic!("{:?}:\n{home}", id));
+                assert!(row.contains(&format!("{} ", id.name())), "{row}");
+            }
+
+            app.select(CategoryId::Documents, Pane::List);
+            settle(&mut app, Duration::from_millis(900));
+            let list = render(&mut app, &mut ui, 118, 34);
+            println!("{list}");
+            assert!(list.contains("dernier usage") && list.contains("par taille"), "{list}");
+            // The tag column is as wide as its longest word: the size never runs into it.
+            let iso = list.lines().find(|l| l.contains("Win11_24H2")).unwrap_or_else(|| panic!("{list}"));
+            assert!(iso.contains(" jetable  "), "{iso}");
+            let old = list.lines().find(|l| l.contains("xampp")).unwrap_or_else(|| panic!("{list}"));
+            assert!(old.contains(" oublié  ") && old.ends_with(" 2 ans"), "{old}");
+            // The quick wins keep a space between what a button does and its size.
+            assert!(list.contains("■ vider corbeille ") && list.contains("■ vider les caches "), "{list}");
+            assert!(list.contains("? touches"), "{list}");
+
+            app.select(CategoryId::Caches, Pane::List);
+            settle(&mut app, Duration::from_millis(300));
+            let caches = render(&mut app, &mut ui, 118, 34);
+            assert!(caches.contains("Cache de CapCut"), "{caches}");
+
+            for (w, h) in [(118, 34), (80, 24)] {
+                press(&mut app, KeyCode::Char('?'));
+                let screen = render(&mut app, &mut ui, w, h);
+                println!("{screen}");
+                for (group, keys) in keys() {
+                    assert!(screen.contains(group), "{group} at {w}x{h}:\n{screen}");
+                    for (key, what) in keys {
+                        assert!(screen.lines().any(|l| l.contains(key) && l.contains(what)), "{key} {what} at {w}x{h}:\n{screen}");
+                    }
+                }
+                press(&mut app, KeyCode::Char('?'));
+            }
+        });
+    }
+
     #[test]
     fn descriptions_wrap_instead_of_being_cut() {
         let (mut app, mut ui) = demo();
@@ -1572,7 +1785,7 @@ mod tests {
                 let screen = render(&mut app, &mut ui, w, h);
                 let rows = detail(&screen, w)[9..14].join(" ");
                 let text = squash(&rows.replace("c clear caches", "").replace("c empty recycle bin", ""));
-                assert!(text.contains(id.info().blurb), "{id:?} at {w}x{h}:\n{screen}");
+                assert!(text.contains(id.info().blurb()), "{id:?} at {w}x{h}:\n{screen}");
             }
         }
     }
@@ -1699,7 +1912,7 @@ mod tests {
             assert!(app.help);
             let screen = render(&mut app, &mut ui, w, h);
             println!("{screen}");
-            for (group, keys) in KEYS {
+            for (group, keys) in keys() {
                 assert!(screen.contains(group), "{group}");
                 for (key, what) in keys {
                     let line = screen.lines().find(|l| l.contains(key) && l.contains(what));
@@ -1825,7 +2038,7 @@ mod tests {
 
     #[test]
     fn installed_apps_say_why_once() {
-        use spacehound_core::apps::{INSTALLED_REFUSAL, InstalledApp, InstalledApps};
+        use spacehound_core::apps::{InstalledApp, InstalledApps, installed_refusal};
         use std::sync::Arc;
         let (mut app, mut ui) = demo();
         // The demo's files, but a real run: CapCut is installed in AppData.
@@ -1844,7 +2057,7 @@ mod tests {
         // Its row is tagged as an app, not as Windows'.
         let row = |screen: &str| screen.lines().find(|l| l.contains("CapCut\\")).unwrap_or_default().to_string();
 
-        let refusal = format!("can't remove: {}", INSTALLED_REFUSAL.to_lowercase());
+        let refusal = format!("can't remove: {}", installed_refusal().to_lowercase());
         for (w, h) in [(118, 34), (80, 24)] {
             let screen = render(&mut app, &mut ui, w, h);
             assert!(detail_words(&screen, w).contains(&refusal), "{w}x{h}:\n{screen}");
@@ -2227,10 +2440,252 @@ mod tests {
 
     #[test]
     fn help_shows_the_new_keys() {
-        let keys: Vec<&str> = KEYS.iter().flat_map(|(_, keys)| keys.iter().map(|(key, _)| *key)).collect();
-        for key in ["m", "x", "u", "a"] {
+        let keys: Vec<&str> = keys().iter().flat_map(|(_, keys)| keys.iter().map(|(key, _)| *key)).collect();
+        for key in ["m", "x", "u", "a", "/", "s", "t"] {
             assert!(keys.contains(&key), "{key}");
         }
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for c in text.chars() {
+            press(app, KeyCode::Char(c));
+        }
+    }
+
+    fn names(app: &App) -> Vec<String> {
+        app.entries().iter().map(|i| app.display_name(&i.path)).collect()
+    }
+
+    /// The line above the list.
+    fn header(screen: &str, w: u16) -> String {
+        detail(screen, w).into_iter().find(|l| l.contains(" items") || l.contains(" item ")).unwrap_or_default()
+    }
+
+    #[test]
+    fn slash_searches_the_list_by_name() {
+        let (mut app, mut ui) = demo();
+        app.select(CategoryId::Documents, Pane::Sidebar);
+        let total = app.entries().len();
+        press(&mut app, KeyCode::Char('/'));
+        assert!(app.searching && app.pane == Pane::List);
+        // Every letter goes into the search, q and ? included: none quits or opens the keys.
+        type_text(&mut app, "q?");
+        assert_eq!(app.search, "q?");
+        assert!(!app.quit && !app.help);
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Backspace);
+        type_text(&mut app, "ZIP");
+        assert_eq!(names(&app), ["Archive.zip"], "any case");
+        for (w, h) in [(118, 34), (80, 24)] {
+            let screen = render(&mut app, &mut ui, w, h);
+            assert!(header(&screen, w).contains(&format!("/ ZIP_ · 1 of {total} items")), "{w}x{h}:\n{screen}");
+            assert!(footer(&screen, h).contains("enter keep this search") && !footer(&screen, h).contains("q quit"), "{w}x{h}:\n{screen}");
+        }
+
+        // Enter keeps it and gives the keys back; Esc empties it.
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.searching && app.search == "ZIP");
+        let screen = render(&mut app, &mut ui, 118, 34);
+        assert!(header(&screen, 118).contains(&format!("/ ZIP · 1 of {total} items · by size")), "{screen}");
+        assert!(footer(&screen, 34).contains("q quit"), "{screen}");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.search.is_empty() && app.pane == Pane::List, "esc clears before it goes back");
+        assert_eq!(app.entries().len(), total);
+
+        // Nothing matches: the list says so, and how to get it back.
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "zzz");
+        let screen = render(&mut app, &mut ui, 118, 34);
+        assert!(screen.contains("no name here contains zzz · esc clears the search"), "{screen}");
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.searching && app.search.is_empty());
+
+        // A search is for the list it was typed in: opening a folder forgets it.
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "code");
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.stack.len(), 1);
+        assert!(app.search.is_empty() && !app.searching);
+    }
+
+    #[test]
+    fn s_sorts_the_list_and_t_shows_one_type() {
+        let (mut app, mut ui) = demo();
+        app.select(CategoryId::Documents, Pane::List);
+        settle(&mut app, Duration::from_millis(300));
+        let by_size = names(&app);
+        assert!(header(&render(&mut app, &mut ui, 118, 34), 118).contains(" items · by size"));
+
+        // By last used: untouched longest first, undated last.
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(app.sort, crate::app::Sort::LastUsed);
+        let dates: Vec<i64> =
+            app.entries().iter().map(|i| app.usage.get(&i.path).filter(|u| u.kind.telling()).map_or(i64::MAX, |u| u.at)).collect();
+        assert!(dates.windows(2).all(|d| d[0] <= d[1]) && dates[0] < i64::MAX, "{dates:?}");
+        assert!(header(&render(&mut app, &mut ui, 118, 34), 118).contains(" items · by last used"));
+
+        // By name, A to Z, still on the item that was highlighted.
+        app.row = 2;
+        let highlighted = names(&app)[2].clone();
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(app.sort, crate::app::Sort::Name);
+        let mut sorted = by_size.clone();
+        sorted.sort_by_key(|n| n.to_lowercase());
+        assert_eq!(names(&app), sorted);
+        assert_eq!(names(&app)[app.row], highlighted);
+        assert!(header(&render(&mut app, &mut ui, 118, 34), 118).contains(" items · by name"));
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(names(&app), by_size, "and back to biggest first");
+
+        // One type at a time, said in the header.
+        press(&mut app, KeyCode::Char('t'));
+        assert!(app.entries().is_empty(), "no videos in Documents: {:?}", names(&app));
+        let screen = render(&mut app, &mut ui, 118, 34);
+        assert!(screen.contains("no videos here · t to show other types"), "{screen}");
+        press(&mut app, KeyCode::Char('t'));
+        assert_eq!(names(&app), ["Archive.zip"]);
+        assert!(header(&render(&mut app, &mut ui, 118, 34), 118).contains("1 item · archives · by size"));
+        press(&mut app, KeyCode::Char('t'));
+        assert_eq!(names(&app), ["VSCodeUserSetup-x64-1.96.0.exe"]);
+        press(&mut app, KeyCode::Char('t'));
+        assert_eq!(names(&app), ["Win11_24H2_English_x64.iso"]);
+        press(&mut app, KeyCode::Char('t'));
+        assert!(!app.entries().is_empty() && app.entries().iter().all(|i| i.dir));
+        press(&mut app, KeyCode::Char('t'));
+        assert_eq!(names(&app), by_size);
+
+        // System data's parts keep their order: there s opens Storage Sense.
+        app.select(CategoryId::System, Pane::List);
+        press(&mut app, KeyCode::Char('t'));
+        assert_eq!(app.item_type, ItemType::All);
+        assert!(!footer(&render(&mut app, &mut ui, 130, 34), 34).contains("s sort"));
+    }
+
+    #[test]
+    fn developer_keeps_its_quick_wins_first_in_any_order() {
+        let (mut app, _) = demo();
+        app.select(CategoryId::Developer, Pane::List);
+        let wins = app.wins.len();
+        assert!(wins > 1);
+        for _ in 0..2 {
+            press(&mut app, KeyCode::Char('s'));
+            let entries = app.entries();
+            assert!(entries[..wins].iter().all(|i| app.is_win(&i.path)), "{:?}", app.sort);
+            assert!(entries[wins..].iter().all(|i| !app.is_win(&i.path)), "{:?}", app.sort);
+        }
+    }
+
+    #[test]
+    fn saved_results_show_at_once_and_nothing_goes_until_they_are_fresh() {
+        use crate::app::refreshing;
+        use spacehound_core::browse::Culprit;
+        use spacehound_core::saved::SavedScan;
+        const HOUR: i64 = 3_600_000;
+        let (done, _) = demo();
+        let mut last_time = done.scan.clone();
+        // Last time, Documents held 1 GB more.
+        last_time.sizes[CategoryId::Documents.index()] += 1_000_000_000;
+        let mut saved = SavedScan::new(&last_time, 'C', now_ms() - 2 * HOUR - 60_000);
+        let code = done.scan.items(CategoryId::Documents).iter().find(|i| name(&i.path) == "code").cloned().unwrap();
+        let culprit = Culprit { chain: vec![Item { path: code.path.join("shop"), size: code.size / 2, dir: true }], top: vec![] };
+        saved.culprits.push((code.path.clone(), culprit.clone()));
+
+        // A start: the fresh scan has only begun, the saved one is drawn at once.
+        let mut app = App::new(Options { demo: true, dry_run: false, drive: None });
+        let mut ui = Ui::default();
+        app.show_saved(saved.clone());
+        settle(&mut app, Duration::from_millis(200));
+        assert!(app.saved.is_some(), "the demo scan takes longer than this");
+        assert_eq!(app.scan.sizes, last_time.sizes, "the saved sizes stay until the fresh ones are complete");
+        assert!(matches!(app.culprits.get(&code.path), Some(CulpritState::Done(c)) if *c == culprit));
+        for (w, h) in [(130, 36), (80, 24)] {
+            let screen = render(&mut app, &mut ui, w, h);
+            let top = screen.lines().nth(1).unwrap();
+            assert!(top.contains("results from 2 hours ago · refreshing"), "{w}x{h}: {top}");
+            assert!(w < 130 || screen.contains("15.8 GB safe to clear") && screen.contains("clear once refreshed"), "{w}x{h}:\n{screen}");
+        }
+
+        // Nothing is removed, marked or cleared by sizes that may be old.
+        app.select(CategoryId::Documents, Pane::List);
+        let row = app.entries().iter().position(|i| i.path == code.path).unwrap();
+        app.row = row;
+        press(&mut app, KeyCode::Delete);
+        assert_eq!((app.confirm.clone(), app.note.as_deref()), (None, Some(refreshing())));
+        press(&mut app, KeyCode::Char('m'));
+        assert!(app.marks.is_empty());
+        let screen = render(&mut app, &mut ui, 118, 34);
+        assert!(
+            detail_words(&screen, 118).contains("can't remove: still refreshing · these results are from an earlier scan."),
+            "{screen}"
+        );
+        assert!(!screen.contains("del move to recycle bin"), "{screen}");
+        app.select(CategoryId::Caches, Pane::Sidebar);
+        app.note = None;
+        press(&mut app, KeyCode::Char('c'));
+        assert_eq!((app.confirm.clone(), app.note.as_deref()), (None, Some(refreshing())));
+
+        // The fresh scan is in: its sizes, and removing works again.
+        let start = Instant::now();
+        while app.saved.is_some() && start.elapsed() < Duration::from_secs(10) {
+            settle(&mut app, Duration::from_millis(50));
+        }
+        assert!(app.saved.is_none() && app.settled());
+        assert_eq!(app.scan.sizes, done.scan.sizes);
+        assert!(!render(&mut app, &mut ui, 118, 34).contains("refreshing"));
+        app.select(CategoryId::Documents, Pane::List);
+        highlight(&mut app, "thesis");
+        press(&mut app, KeyCode::Delete);
+        assert!(matches!(app.confirm, Some(Confirm::Item(_))));
+    }
+
+    /// The colours of the view as drawn.
+    fn render_buffer(app: &mut App, ui: &mut Ui, w: u16, h: u16) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        for _ in 0..60 {
+            ui.meter.step(app);
+        }
+        terminal.draw(|f| draw(f, app, ui)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn luma(color: Color) -> f64 {
+        let Color::Rgb(r, g, b) = color else { panic!("{color:?}") };
+        0.2126 * r as f64 + 0.7152 * g as f64 + 0.0722 * b as f64
+    }
+
+    #[test]
+    fn a_light_background_turns_the_colors_around() {
+        assert_eq!(for_light(BG), Color::Rgb(255, 255, 255));
+        assert_eq!(for_light(Color::Reset), Color::Reset);
+        // Text stays in the same order of strength, now dark on white.
+        let text = [FG, BRIGHT, MUTED, FAINT].map(|c| luma(for_light(c)));
+        assert!(text.windows(2).all(|t| t[0] < t[1]) && text[0] < 30.0 && text[3] < 200.0, "{text:?}");
+        // Colours keep their hue, darker: green stays green.
+        let Color::Rgb(r, g, b) = for_light(GREEN) else { unreachable!() };
+        assert!(g > r && g > b && luma(Color::Rgb(r, g, b)) < luma(GREEN), "{r} {g} {b}");
+        // A dimmed shade is paler than the full colour, as it is darker on black.
+        assert!(luma(for_light(meter::shade((59, 130, 246), 0.3))) > luma(for_light(Color::Rgb(59, 130, 246))));
+
+        let (mut app, mut ui) = demo();
+        let dark = render_buffer(&mut app, &mut ui, 118, 34);
+        ui.light = true;
+        let light = render_buffer(&mut app, &mut ui, 118, 34);
+        assert_eq!(dark[(0, 0)].bg, BG);
+        assert_eq!(light[(0, 0)].bg, Color::Rgb(255, 255, 255));
+        // "spacehound", top left: dark on white, the same words.
+        assert_eq!(light[(2, 1)].symbol(), "s");
+        assert!(luma(light[(2, 1)].fg) < 30.0, "{:?}", light[(2, 1)].fg);
+        for (a, b) in dark.content.iter().zip(&light.content) {
+            assert_eq!(a.symbol(), b.symbol());
+        }
+        // The meter's white glints are left out rather than turned into dark specks.
+        let dots: Vec<(u16, u16)> =
+            (0..118).flat_map(|x| (5..8).map(move |y| (x, y))).filter(|at| light[*at].symbol() == console::dot()).collect();
+        assert!(dots.len() > 100 && dots.iter().all(|at| dark[*at].symbol() == console::dot()));
+        assert!(dots.iter().any(|at| dark[*at].fg == Color::Rgb(235, 235, 235)), "the dark meter has glints");
+        let darkest = dots.iter().map(|at| luma(light[*at].fg)).fold(f64::MAX, f64::min);
+        assert!(darkest > 25.0, "{darkest}");
     }
 
     #[test]

@@ -54,6 +54,20 @@ pub fn folder() -> &'static str {
     if PLAIN.load(Ordering::Relaxed) { "►" } else { "▸" }
 }
 
+/// True when the terminal says its background is light. Windows' terminals
+/// do not say, and crossterm cannot ask them; some terminals (and shells set
+/// up for a light theme) set COLORFGBG to "foreground;background" in the 16
+/// ANSI colours, where 7 and 9 to 15 are the light ones.
+pub fn light_background() -> bool {
+    light_in_colorfgbg(std::env::var("COLORFGBG").ok().as_deref())
+}
+
+/// [`light_background`] for a given COLORFGBG: "0;15" and "0;default;15" are light.
+fn light_in_colorfgbg(value: Option<&str>) -> bool {
+    let background = value.and_then(|v| v.rsplit(';').next()).map(str::trim);
+    matches!(background.map(str::parse::<u8>), Some(Ok(7 | 9..=15)))
+}
+
 /// True when the terminal can draw ● and ▸: Windows Terminal and other
 /// modern terminals fall back to another font for a missing glyph; the
 /// classic console window does not, so its font has to be Consolas.
@@ -117,5 +131,16 @@ mod tests {
     #[test]
     fn a_shared_console_is_not_ours() {
         assert!(!owns_console());
+    }
+
+    #[test]
+    fn colorfgbg_says_when_the_background_is_light() {
+        for light in ["0;15", "0;7", "0;default;15", "12;9", " 0 ; 15 "] {
+            assert!(light_in_colorfgbg(Some(light)), "{light}");
+        }
+        for dark in ["15;0", "7;8", "15;default;0", "15;default", "", "light", "0;16"] {
+            assert!(!light_in_colorfgbg(Some(dark)), "{dark}");
+        }
+        assert!(!light_in_colorfgbg(None));
     }
 }

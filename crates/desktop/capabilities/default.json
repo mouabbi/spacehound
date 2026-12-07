@@ -13,6 +13,7 @@
     "allow-culprit",
     "allow-focus",
     "allow-filter",
+    "allow-find",
     "allow-reveal",
     "allow-ask-remove",
     "allow-ask-clear",
@@ -23,6 +24,10 @@
     "allow-ask-basket",
     "allow-ask-uninstall",
     "allow-open-tool",
+    "allow-set-theme",
+    "allow-set-language",
+    "allow-strings",
+    "allow-tour-seen",
     "allow-restart-as-admin"
   ]
 }

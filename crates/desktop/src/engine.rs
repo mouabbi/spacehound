@@ -12,6 +12,7 @@
 //! does the asking.
 
 mod basket;
+mod find;
 mod view;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -29,14 +30,18 @@ use spacehound_core::classify::{Label, Usage, Verdict, classify, now_ms};
 use spacehound_core::developer::{self, DevFolder, VirtualDisk};
 use spacehound_core::drives::{self, Drive, FreeChange, Space};
 use spacehound_core::format::{gb, size, tilde};
+use spacehound_core::i18n::{self, Lang};
 use spacehound_core::layout::{self, Env, Layout};
 use spacehound_core::paths::{at_or_inside, inside, key, name};
+use spacehound_core::saved::{self, SavedScan};
 use spacehound_core::scan::{self, Item, Phase, ScanHandle, ScanSnapshot};
 use spacehound_core::system_data::SystemFacts;
-use spacehound_core::{clean, demo, recycle};
+use spacehound_core::{clean, demo, recycle, t, tn};
 
+use crate::settings::{self, Settings, Theme};
 use crate::shell::{self, Launch};
 use basket::{Batch, BatchResult, Picked};
+use find::Find;
 
 pub use view::View;
 
@@ -117,11 +122,17 @@ enum Job {
         path: PathBuf,
         culprit: Culprit,
     },
-    Usage(Vec<(PathBuf, Usage)>),
-    /// `generation` tells extras read before a rescan from those read after.
+    /// `round` tells these dates from those asked for before folder dates
+    /// were last forgotten: such an answer may be a folder's own date.
+    Usage {
+        round: u64,
+        found: Vec<(PathBuf, Usage)>,
+    },
+    /// `ticket` tells these extras from those asked for before a rescan, or
+    /// before a fresh scan took the place of a kept one.
     Extras {
         drive: String,
-        generation: u64,
+        ticket: u64,
         extras: Extras,
     },
     /// An uninstaller or a Windows tool was opened, or could not be.
@@ -170,17 +181,17 @@ impl Tool {
     /// The button's words.
     pub fn label(self) -> &'static str {
         match self {
-            Tool::StorageSense => "Open Storage Sense",
-            Tool::DiskCleanup => "Open Disk Cleanup",
-            Tool::Apps => "Open Settings › Apps",
+            Tool::StorageSense => t!("tool.open_storage_sense"),
+            Tool::DiskCleanup => t!("tool.open_disk_cleanup"),
+            Tool::Apps => t!("tool.open_apps"),
         }
     }
 
     fn name(self) -> &'static str {
         match self {
-            Tool::StorageSense => "Storage Sense",
-            Tool::DiskCleanup => "Disk Cleanup",
-            Tool::Apps => "Settings › Apps",
+            Tool::StorageSense => t!("tool.storage_sense"),
+            Tool::DiskCleanup => t!("tool.disk_cleanup"),
+            Tool::Apps => t!("uninstall.settings"),
         }
     }
 
@@ -198,7 +209,7 @@ impl Tool {
         [Tool::StorageSense, Tool::DiskCleanup, Tool::Apps]
             .into_iter()
             .find(|t| serde_json::to_value(t).ok().and_then(|v| v.as_str().map(|s| s == text)).unwrap_or(false))
-            .ok_or_else(|| format!("Unknown tool {text}."))
+            .ok_or_else(|| t!("refuse.unknown_tool", tool = text))
     }
 }
 
@@ -251,6 +262,15 @@ struct Pending {
     at: Instant,
 }
 
+/// A drive's scan kept from an earlier run, on screen while a fresh one runs.
+/// Nothing may be removed meanwhile: what it lists may be gone, or bigger or
+/// smaller now, so sizes and what removing frees would be wrong.
+struct Refresh {
+    kept: SavedScan,
+    /// The fresh scan so far, for its progress.
+    live: ScanSnapshot,
+}
+
 /// What the window shows in its confirmation dialog. Only `token` comes back.
 #[derive(Clone, Debug, Serialize)]
 pub struct Confirmation {
@@ -277,13 +297,16 @@ pub struct Target {
     /// What happens or happened to it, when a list mixes ways:
     /// "Recycle Bin", "deleted for good", "could not remove · in use".
     pub fate: Option<String>,
+    /// Where it went, for the window's colours whatever the language: "bin",
+    /// "gone" (deleted for good), or "" when neither is known.
+    pub went: &'static str,
     /// The fate is bad news.
     pub failed: bool,
 }
 
 impl Target {
     fn path(text: String, size: String) -> Target {
-        Target { text, size, path: true, fate: None, failed: false }
+        Target { text, size, path: true, fate: None, went: "", failed: false }
     }
 }
 
@@ -296,12 +319,16 @@ pub struct Note {
 
 /// Longest list the detail panel shows.
 const MAX_ROWS: usize = 150;
+/// Most items whose dates are read to sort a list by last use: the biggest.
+/// Smaller ones have no date yet, so they come last, by size.
+const DATED_FOR_SORT: usize = 2_000;
 /// Sizes below this are not worth suggesting.
 const WORTH_CLEARING: u64 = 50_000_000;
 /// How long a confirmation stays valid.
 const CONFIRM_FOR: Duration = Duration::from_secs(120);
-const NOT_LISTED: &str = "That item is not in the list on screen any more.";
-const UNCLEAR: &str = "Two items on screen have names spacehound cannot tell apart. Use File Explorer for these.";
+// The ids of two refusals, matched on before they are put in words.
+const NOT_LISTED: &str = "refuse.not_listed";
+const UNCLEAR: &str = "refuse.unclear";
 
 pub struct Engine {
     demo: bool,
@@ -335,6 +362,8 @@ pub struct Engine {
     junk_only: bool,
     usage: HashMap<PathBuf, Usage>,
     usage_asked: HashSet<PathBuf>,
+    /// Counts how often dates were forgotten: answers to an earlier round are dropped.
+    usage_round: u64,
     culprits: HashMap<PathBuf, CulpritState>,
     culprit_queue: VecDeque<Item>,
     culprit_job: Option<(PathBuf, Arc<AtomicBool>)>,
@@ -363,9 +392,19 @@ pub struct Engine {
     binned: bool,
     /// What the scan cannot say alone, by drive id.
     extras: HashMap<String, Extras>,
-    extras_asked: HashSet<String>,
-    /// Counts rescans, so extras read before one are not kept after it.
-    extras_generation: u64,
+    /// The ticket of the extras asked for, by drive id: only those are kept.
+    extras_asked: HashMap<String, u64>,
+    next_ticket: u64,
+    /// What the list on screen is narrowed to, and its order.
+    find: Find,
+    /// A scan kept from an earlier run, on screen while a fresh one runs.
+    refresh: Option<Refresh>,
+    /// Drives whose kept scan was looked for: only the first look in a
+    /// session shows one. A rescan shows the scan as it goes, as before.
+    kept_looked: HashSet<String>,
+    settings: Settings,
+    /// Where the settings are kept; None keeps them in memory only.
+    settings_file: Option<PathBuf>,
     elevated: bool,
     /// Opens uninstallers and Windows tools; tests put a stand-in here.
     launcher: fn(&Launch) -> Result<(), String>,
@@ -406,6 +445,7 @@ impl Engine {
             junk_only: false,
             usage: HashMap::new(),
             usage_asked: HashSet::new(),
+            usage_round: 0,
             culprits: HashMap::new(),
             culprit_queue: VecDeque::new(),
             culprit_job: None,
@@ -423,8 +463,13 @@ impl Engine {
             next_result: 1,
             binned: false,
             extras: HashMap::new(),
-            extras_asked: HashSet::new(),
-            extras_generation: 0,
+            extras_asked: HashMap::new(),
+            next_ticket: 1,
+            find: Find::default(),
+            refresh: None,
+            kept_looked: HashSet::new(),
+            settings: Settings::default(),
+            settings_file: None,
             elevated: opts.elevated,
             launcher: shell::launch,
             jobs_tx,
@@ -483,13 +528,24 @@ impl Engine {
                 self.scan_version = version;
                 let snap = handle.snapshot();
                 let done = snap.phase == Phase::Done;
-                self.scan = snap;
+                match &mut self.refresh {
+                    // The kept scan stays on screen until the fresh one is whole.
+                    Some(refresh) if !done => refresh.live = snap,
+                    _ => {
+                        if self.refresh.is_some() {
+                            self.drop_kept();
+                        }
+                        self.scan = snap;
+                    }
+                }
                 if done {
                     if let Some(drive) = self.drives.get(self.drive) {
                         self.scans.insert(drive.id.clone(), self.scan.clone());
                     }
                     self.scan_handle = None;
-                    self.dirty = true;
+                    // Dates asked for while a kept scan was on screen were
+                    // read before the scan measured those folders.
+                    self.forget_all_dates();
                     self.ask_extras();
                 }
             }
@@ -528,29 +584,36 @@ impl Engine {
                     self.next_culprit();
                 }
             }
-            Job::Usage(found) => self.usage.extend(found),
+            Job::Usage { round, found } => {
+                if round == self.usage_round {
+                    self.usage.extend(found);
+                }
+            }
             Job::Removed { item, shown, for_good, result, space, free } => match result {
                 Ok(landed) => self.removed(item, shown, for_good, landed, space, free),
                 Err(error) => {
                     self.removing = None;
                     let name = self.display_name(&item.path);
                     let short = first_line(&error);
-                    let text =
-                        if short.is_empty() { format!("Could not remove {name}.") } else { format!("Could not remove {name}: {short}") };
+                    let text = if short.is_empty() {
+                        t!("note.could_not_remove", name = name)
+                    } else {
+                        t!("note.could_not_remove_why", name = name, why = short)
+                    };
                     self.note = Some(Note { text, error: true });
                 }
             },
             Job::CleanProgress { id, path, freed } => self.clean_progress(id, &path, freed),
             Job::CleanDone { id, skipped, left, space } => self.clean_done(id, skipped, left, space),
-            Job::Extras { drive, generation, extras } => {
-                if generation == self.extras_generation {
+            Job::Extras { drive, ticket, extras } => {
+                if self.extras_asked.get(&drive) == Some(&ticket) {
                     self.extras.insert(drive, extras);
                 }
             }
             Job::Launched { done, failed, result } => match result {
                 Ok(()) if done.is_empty() => {}
                 Ok(()) => self.say(done),
-                Err(why) => self.note = Some(Note { text: format!("{failed}: {why}."), error: true }),
+                Err(why) => self.note = Some(Note { text: t!("note.failed_why", failed = failed, why = why), error: true }),
             },
             Job::BatchNext { path } => self.batch_next(path),
             Job::BatchItem { item, shown, for_good, result } => self.batch_item(item, shown, for_good, result),
@@ -561,9 +624,12 @@ impl Engine {
     /// Reads what the scan cannot say alone, once per finished scan of a drive.
     fn ask_extras(&mut self) {
         let Some(drive) = self.drives.get(self.drive).cloned() else { return };
-        if self.scan.phase != Phase::Done || self.extras.contains_key(&drive.id) || !self.extras_asked.insert(drive.id.clone()) {
+        if self.scan.phase != Phase::Done || self.extras.contains_key(&drive.id) || self.extras_asked.contains_key(&drive.id) {
             return;
         }
+        let ticket = self.next_ticket;
+        self.next_ticket += 1;
+        self.extras_asked.insert(drive.id.clone(), ticket);
         if self.demo {
             // Made-up paths: checking them on this PC would drop them all.
             let extras = Extras {
@@ -577,14 +643,55 @@ impl Engine {
         let Some(layout) = self.layout.clone() else { return };
         let scan = self.scan.clone();
         let tx = self.jobs_tx.clone();
-        let generation = self.extras_generation;
         std::thread::spawn(move || {
             let root = key(&layout.drive.root);
             let mut disks = developer::virtual_disks(&Env::current());
             disks.retain(|d| inside(&key(&d.path), &root));
             let extras = Extras { facts: SystemFacts::read(&layout), wins: developer::quick_wins(&scan, &layout), disks };
-            let _ = tx.send(Job::Extras { drive: drive.id, generation, extras });
+            let _ = tx.send(Job::Extras { drive: drive.id, ticket, extras });
         });
+    }
+
+    /// Forgets the extras of the drive on screen, read from a scan that is
+    /// being replaced, so the next finished scan reads them again.
+    fn forget_extras(&mut self) {
+        let id = self.drive_id();
+        self.extras.remove(&id);
+        self.extras_asked.remove(&id);
+    }
+
+    /// Shows a drive's scan kept from an earlier run while a fresh one runs,
+    /// with the culprits found after it.
+    fn show_kept(&mut self, kept: SavedScan) {
+        self.scan = kept.snapshot();
+        for (path, culprit) in &kept.culprits {
+            self.culprits.entry(path.clone()).or_insert_with(|| CulpritState::Done(culprit.clone()));
+        }
+        self.refresh = Some(Refresh { kept, live: ScanSnapshot::default() });
+        self.dirty = true;
+        self.ask_extras();
+    }
+
+    /// The fresh scan is whole, or the drive is left: lets go of the kept
+    /// scan, the culprits it came with and the extras read from it. What
+    /// was found during the fresh scan was read from the disk, so it stays.
+    fn drop_kept(&mut self) {
+        let Some(refresh) = self.refresh.take() else { return };
+        for (path, culprit) in &refresh.kept.culprits {
+            if matches!(self.culprits.get(path), Some(CulpritState::Done(c)) if c == culprit) {
+                self.culprits.remove(path);
+            }
+        }
+        // Picked from a list that may be out of date.
+        self.basket.clear();
+        self.forget_extras();
+        self.dirty = true;
+    }
+
+    /// True once the scan on screen is the drive as it is now: whole, and not
+    /// one kept from an earlier run. Removing waits for it.
+    fn fresh(&self) -> bool {
+        self.scan.phase == Phase::Done && self.refresh.is_none()
     }
 
     /// The extras of the drive on screen, once read.
@@ -597,8 +704,16 @@ impl Engine {
         if self.scan.phase != Phase::Done && self.stack.is_empty() {
             return;
         }
+        // Sorted by last use, the dates of more than the first screenful decide what comes first.
+        let wanted = if self.find.sort == find::Sort::Used {
+            let mut all = self.found(true);
+            all.truncate(DATED_FOR_SORT);
+            all
+        } else {
+            self.entries()
+        };
         let missing: Vec<PathBuf> =
-            self.entries().into_iter().map(|i| i.path).filter(|p| !self.usage.contains_key(p) && !self.usage_asked.contains(p)).collect();
+            wanted.into_iter().map(|i| i.path).filter(|p| !self.usage.contains_key(p) && !self.usage_asked.contains(p)).collect();
         if !missing.is_empty() {
             self.usage_asked.extend(missing.iter().cloned());
             if self.demo {
@@ -608,8 +723,9 @@ impl Engine {
                 }
             } else {
                 let tx = self.jobs_tx.clone();
+                let round = self.usage_round;
                 std::thread::spawn(move || {
-                    let _ = tx.send(Job::Usage(browse::usage(&missing).into_iter().collect()));
+                    let _ = tx.send(Job::Usage { round, found: browse::usage(&missing).into_iter().collect() });
                 });
             }
         }
@@ -630,13 +746,21 @@ impl Engine {
 
     /// Drops the dates that were only a folder's own, asked for before the
     /// folder was measured, so they are asked again now that what is inside
-    /// is known: a folder made in 2024 may hold files changed today.
+    /// is known: a folder made in 2024 may hold files changed today. Dates
+    /// still on their way were asked for before, so they are dropped when
+    /// they come and asked for again too.
     fn forget_folder_dates(&mut self) {
-        let unmeasured: Vec<PathBuf> = self.usage.iter().filter(|(_, u)| !u.kind.telling()).map(|(p, _)| p.clone()).collect();
-        for path in unmeasured {
-            self.usage.remove(&path);
-            self.usage_asked.remove(&path);
-        }
+        self.usage.retain(|_, u| u.kind.telling());
+        self.usage_asked.retain(|p| self.usage.contains_key(p));
+        self.usage_round += 1;
+        self.dirty = true;
+    }
+
+    /// Drops every date, for a drive just measured: what was read before
+    /// may have been a folder's own date, or one an earlier scan knew.
+    fn forget_all_dates(&mut self) {
+        self.usage.clear();
+        self.forget_folder_dates();
     }
 
     fn next_culprit(&mut self) {
@@ -654,6 +778,10 @@ impl Engine {
         let demo = self.demo;
         let category = self.selected;
         let depth = self.stack.len() + 1;
+        // Added to the drive's kept scan, so the next start shows it at once.
+        // Only once the scan on screen is fresh: the one being written now
+        // would be overwritten with the old one and this culprit.
+        let keep_in = self.layout.as_ref().filter(|l| !demo && l.remembers_scans() && self.fresh()).map(|l| l.drive.clone());
         std::thread::spawn(move || {
             let culprit = if demo {
                 std::thread::sleep(Duration::from_millis(350));
@@ -662,6 +790,9 @@ impl Engine {
                 browse::find_culprit(&item.path, &cancel)
             };
             if !cancel.load(Ordering::Relaxed) {
+                if let Some(drive) = keep_in {
+                    saved::remember_culprit(&drive, &item.path, &culprit);
+                }
                 let _ = tx.send(Job::Culprit { path: item.path, culprit });
             }
         });
@@ -696,7 +827,7 @@ impl Engine {
     /// Lists the drives again and measures the one on screen from scratch.
     pub fn rescan(&mut self) -> Result<(), String> {
         if self.busy() {
-            return self.refuse("Wait for the current removal to finish.");
+            return self.refuse(t!("refuse.wait_removal"));
         }
         self.rescan_drives();
         Ok(())
@@ -710,10 +841,10 @@ impl Engine {
         self.note = None;
         self.reset_view();
         self.culprits.clear();
-        self.usage_asked.clear();
+        self.forget_all_dates();
         self.extras.clear();
         self.extras_asked.clear();
-        self.extras_generation += 1;
+        self.refresh = None;
         self.forget_basket();
 
         let current = self.drives.get(self.drive).map(|d| d.id.clone());
@@ -722,7 +853,7 @@ impl Engine {
             self.drives.iter().map(|d| (d.id.clone(), if self.demo { demo::demo_space(d) } else { drives::disk_space(d) })).collect();
         if self.drives.is_empty() {
             self.layout = None;
-            self.note = Some(Note { text: "No drives found.".into(), error: true });
+            self.note = Some(Note { text: t!("note.no_drives").into(), error: true });
             return;
         }
         self.drive = current.and_then(|id| self.drives.iter().position(|d| d.id == id)).unwrap_or(0);
@@ -730,8 +861,13 @@ impl Engine {
     }
 
     /// Works out the drive's layout, then shows its last scan or measures it.
+    /// The first time a drive is shown, the scan kept from an earlier run is
+    /// shown at once while it is measured again.
     fn load(&mut self) {
         let Some(drive) = self.drives.get(self.drive).cloned() else { return };
+        // Read before the layout, which takes longer. Never in the demo: its drives have real letters.
+        let first_look = self.kept_looked.insert(drive.id.clone());
+        let kept = (first_look && !self.demo && !self.scans.contains_key(&drive.id)).then(|| saved::load(&drive)).flatten();
         let layout = if self.demo { demo::demo_layout(&drive) } else { layout::layout_for(&drive) };
         let handle = if let Some(cached) = self.scans.get(&drive.id) {
             self.scan = cached.clone();
@@ -749,7 +885,11 @@ impl Engine {
         }
         self.layout = Some(layout);
         self.scan_version = 0;
+        let measuring = handle.is_some();
         self.scan_handle = handle;
+        if let Some(kept) = kept.filter(|_| measuring) {
+            self.show_kept(kept);
+        }
     }
 
     fn reset_view(&mut self) {
@@ -757,23 +897,26 @@ impl Engine {
         self.children.clear();
         self.listing = false;
         self.focus = None;
+        self.find.reset();
     }
 
     /// Shows another drive, by its id ("D:").
     pub fn open_drive(&mut self, id: &str) -> Result<(), String> {
         let Some(next) = self.drives.iter().position(|d| d.id == id) else {
-            return self.refuse("That drive is not in the list.");
+            return self.refuse(t!("refuse.no_such_drive"));
         };
         if self.busy() {
-            return self.refuse("Wait for the current removal to finish.");
+            return self.refuse(t!("refuse.wait_removal"));
         }
         if next == self.drive {
             return Ok(());
         }
-        // Keep what this drive's scan knows, removals included.
-        if self.scan.phase == Phase::Done {
+        // Keep what this drive's scan knows, removals included; a kept scan is
+        // not this drive as it is now, so the next look measures it again.
+        if self.fresh() {
             self.scans.insert(self.drives[self.drive].id.clone(), self.scan.clone());
         }
+        self.drop_kept();
         self.stop_work();
         self.drive = next;
         self.scan = ScanSnapshot::default();
@@ -807,13 +950,37 @@ impl Engine {
         classify(item, category, self.usage.get(&item.path), now_ms())
     }
 
-    /// Every entry of the list on screen, including those past the limit.
-    fn all_entries(&self) -> Vec<Item> {
+    /// Every entry of the list on screen the Junk & unused filter keeps, and
+    /// the search and kinds too when `searched`, in the order measured.
+    fn found(&self, searched: bool) -> Vec<Item> {
         let list = if self.stack.is_empty() { self.scan.items(self.selected) } else { &self.children };
-        if !self.junk_only {
-            return list.to_vec();
+        let search = searched && self.find.narrows();
+        list.iter()
+            .filter(|i| !self.junk_only || matches!(self.label(i).verdict, Verdict::Junk | Verdict::Unused))
+            .filter(|i| !search || self.find.keeps(i, &self.display_name(&i.path)))
+            .cloned()
+            .collect()
+    }
+
+    /// Every entry of the list on screen, including those past the limit, in
+    /// the order asked for.
+    fn all_entries(&self) -> Vec<Item> {
+        let mut list = self.found(true);
+        if self.find.sort != find::Sort::Size {
+            find::sort(&mut list, self.find.sort, &self.usage, |i| self.display_name(&i.path));
         }
-        list.iter().filter(|i| matches!(self.label(i).verdict, Verdict::Junk | Verdict::Unused)).cloned().collect()
+        list
+    }
+
+    /// Narrows the list on screen to names holding `query` and items of these
+    /// kinds, and puts it in this order. Sent whole on every change.
+    pub fn set_find(&mut self, query: &str, sort: &str, kinds: &[String]) -> Result<(), String> {
+        let find = Find::parse(query, sort, kinds).or_else(|why| self.refuse(why))?;
+        if find != self.find {
+            self.find = find;
+            self.dirty = true;
+        }
+        Ok(())
     }
 
     /// What the detail panel shows, and so the only items the window may act on.
@@ -837,7 +1004,7 @@ impl Engine {
 
     /// The entry on screen for a path from the window, or a refusal.
     fn listed(&mut self, path: &str) -> Result<Item, String> {
-        self.entry(path).or_else(|why| self.refuse(why))
+        self.entry(path).or_else(|why| self.refuse(i18n::text(why)))
     }
 
     /// The open item: the one asked for, else the first on screen.
@@ -881,7 +1048,7 @@ impl Engine {
     pub fn open(&mut self, path: &str) -> Result<(), String> {
         let item = self.listed(path)?;
         if !item.dir {
-            return self.refuse("Only folders can be opened here; use Show in Explorer for files.");
+            return self.refuse(t!("refuse.only_folders"));
         }
         self.note = None;
         self.open_item(&item, None);
@@ -894,6 +1061,7 @@ impl Engine {
         self.drop_culprit_work();
         self.stack.push(Level { path: item.path.clone(), size: item.size });
         self.focus = highlight;
+        self.find.reset();
         if self.demo {
             self.children = demo::demo_children(self.selected, &item.path, item.size, self.stack.len());
             self.listing = false;
@@ -928,7 +1096,7 @@ impl Engine {
                 Ok(())
             }
             Some(level) if level < self.stack.len() => Ok(()),
-            Some(_) => self.refuse("That folder is not in the breadcrumb."),
+            Some(_) => self.refuse(t!("refuse.not_in_crumb")),
         }
     }
 
@@ -936,10 +1104,10 @@ impl Engine {
     pub fn go_to_culprit(&mut self, path: &str) -> Result<(), String> {
         let item = self.listed(path)?;
         let Some(CulpritState::Done(culprit)) = self.culprits.get(&item.path).cloned() else {
-            return self.refuse("Still finding what is taking the space.");
+            return self.refuse(t!("refuse.culprit_pending"));
         };
         if culprit.chain.is_empty() {
-            return self.refuse("The space in this folder is spread out.");
+            return self.refuse(t!("refuse.spread_out"));
         }
         let mut path = vec![item];
         path.extend(culprit.chain);
@@ -962,12 +1130,12 @@ impl Engine {
 
     /// Why an item listed in a category cannot be removed, or None.
     fn blocked_in(&self, item: &Item, category: CategoryId) -> Option<String> {
-        let Some(layout) = &self.layout else { return Some("Still working out this drive.".into()) };
+        let Some(layout) = &self.layout else { return Some(t!("note.still_working").into()) };
         if let Some(why) = &layout.look_only {
             return Some(capitalize(why) + ".");
         }
         if category == CategoryId::System {
-            return Some("Windows manages System data · the label says how to shrink it.".into());
+            return Some(t!("refuse.system_data").into());
         }
         if self.demo {
             // The made-up PC's folders are not on this one; go by the label instead.
@@ -991,7 +1159,7 @@ impl Engine {
     /// What answers a refusal that sends the person to Settings › Apps: the
     /// app's own uninstaller when the item is one app, else Settings › Apps.
     fn fix_for(&self, item: &Item, why_not: &str) -> Option<Fix> {
-        if !why_not.to_lowercase().contains("settings › apps") {
+        if !why_not.to_lowercase().contains(&t!("uninstall.settings").to_lowercase()) {
             return None;
         }
         match self.uninstaller(item) {
@@ -1011,24 +1179,24 @@ impl Engine {
     pub fn reveal(&mut self, path: &str) -> Result<(), String> {
         let item = self.listed(path)?;
         if self.demo {
-            self.say(format!("Demo: would show {} in Explorer.", self.short(&item.path)));
+            self.say(t!("note.demo_reveal", path = self.short(&item.path)));
             return Ok(());
         }
         match browse::reveal(&item.path) {
             Ok(()) => {
-                self.say(format!("Showing {} in Explorer.", self.display_name(&item.path)));
+                self.say(t!("note.revealed", name = self.display_name(&item.path)));
                 Ok(())
             }
-            Err(_) => self.refuse(format!("Could not show {} in Explorer.", self.short(&item.path))),
+            Err(_) => self.refuse(t!("note.reveal_failed", path = self.short(&item.path))),
         }
     }
 
     /// Why nothing may start right now, or None.
     fn not_now(&self) -> Option<&'static str> {
         if self.busy() {
-            Some("Wait for the current removal to finish.")
-        } else if self.scan.phase != Phase::Done {
-            Some("Wait for the scan to finish.")
+            Some(t!("refuse.wait_removal"))
+        } else if !self.fresh() {
+            Some(t!("refuse.wait_scan"))
         } else {
             None
         }
@@ -1045,9 +1213,9 @@ impl Engine {
     /// The line a confirmation adds when nothing will really go.
     fn notice(&self) -> Option<String> {
         let line = if self.demo {
-            "This is the demo: nothing on this PC is touched."
+            t!("confirm.demo_notice")
         } else if self.dry_run {
-            "Dry run is on: nothing is deleted, spacehound only shows what would happen."
+            t!("confirm.dry_notice")
         } else {
             return None;
         };
@@ -1058,9 +1226,9 @@ impl Engine {
     /// "Delete for good (dry run)".
     fn marked(&self, label: &str) -> String {
         if self.demo {
-            format!("{label} (demo)")
+            format!("{label} {}", t!("mode.demo_marker"))
         } else if self.dry_run {
-            format!("{label} (dry run)")
+            format!("{label} {}", t!("mode.dry_marker"))
         } else {
             label.to_string()
         }
@@ -1080,22 +1248,14 @@ impl Engine {
         let name = self.display_name(&item.path);
         let target = Target::path(self.short(&item.path), size(self.whole_size(&item)));
         let (title, body, button) = if for_good {
-            (
-                format!("Delete {name} for good?"),
-                "It is deleted for good. It does not go to the Recycle Bin and cannot be restored.",
-                "Delete for good",
-            )
+            (t!("confirm.delete_title", name = name), t!("confirm.delete_body"), t!("button.delete_for_good"))
         } else {
-            (
-                format!("Move {name} to the Recycle Bin?"),
-                "It goes to the Recycle Bin. You can restore it from there; the space comes back once the Recycle Bin is emptied.",
-                "Move to Recycle Bin",
-            )
+            (t!("confirm.bin_title", name = name), t!("confirm.bin_body"), t!("button.to_bin"))
         };
         // A leftover app folder takes its old caches along: say so, as Caches lists them too.
         let body = match self.held_caches(&item) {
             0 => body.to_string(),
-            _ => format!("{body} The caches inside it go with it."),
+            _ => format!("{body} {}", t!("confirm.caches_go_too")),
         };
         let (notice, button) = (self.notice(), self.marked(button));
         let token = self.hand_out(Ask::Remove { item, shown });
@@ -1105,42 +1265,47 @@ impl Engine {
     /// Hands out a confirmation for uninstalling the app a listed item is.
     pub fn ask_uninstall(&mut self, path: &str) -> Result<Confirmation, String> {
         if self.busy() {
-            return self.refuse("Wait for the current removal to finish.");
+            return self.refuse(t!("refuse.wait_removal"));
         }
         let item = self.listed(path)?;
         let Some(Fix::Uninstall(app)) = self.blocked(&item).and_then(|why| self.fix_for(&item, &why)) else {
-            return self.refuse("spacehound knows no one app to uninstall here.");
+            return self.refuse(t!("refuse.no_one_app"));
         };
         let target = Target::path(self.short(&item.path), size(item.size));
         let name = app.name.clone();
         let (body, button) = if let Some(command) = &app.command {
             // Squirrel's uninstaller (Discord, Slack) asks nothing: this dialog is the only question.
             let what = if spacehound_core::apps::removes_at_once(command) {
-                format!("{name}'s own uninstaller removes it right away, without asking again.")
+                t!("confirm.uninstall_at_once", name = name)
             } else {
-                format!("spacehound opens {name}'s own uninstaller. Some ask again first, others remove the app right away.")
+                t!("confirm.uninstall_asks", name = name)
             };
-            (format!("{what} Rescan once it is done to see the space you got back."), "Uninstall")
+            (format!("{what} {}", t!("confirm.uninstall_rescan")), t!("button.uninstall"))
         } else {
-            (
-                format!("{name} lists no uninstaller with Windows, so Settings › Apps opens and you uninstall it there."),
-                "Open Settings › Apps",
-            )
+            (t!("confirm.uninstall_settings", name = name), t!("tool.open_apps"))
         };
         let (notice, button) = (self.notice(), self.marked(button));
         let token = self.hand_out(Ask::Uninstall { item, shown: self.selected, app });
-        Ok(Confirmation { token, title: format!("Uninstall {name}?"), targets: vec![target], body, notice, button, for_good: false })
+        Ok(Confirmation {
+            token,
+            title: t!("confirm.uninstall_title", name = name),
+            targets: vec![target],
+            body,
+            notice,
+            button,
+            for_good: false,
+        })
     }
 
     /// Opens a Windows tool a card points to. Opening deletes nothing, so a
     /// dry run opens it too; the demo only says what it would open.
     pub fn open_tool(&mut self, tool: Tool) -> Result<(), String> {
         if self.demo {
-            self.say(format!("Demo: would open {}.", tool.name()));
+            self.say(t!("note.would_open", mode = t!("mode.demo"), what = tool.name()));
             return Ok(());
         }
         let launch = tool.launch(&self.drive_id());
-        self.launch(launch, String::new(), format!("Could not open {}", tool.name()));
+        self.launch(launch, String::new(), t!("note.could_not_open", what = tool.name()));
         Ok(())
     }
 
@@ -1159,13 +1324,13 @@ impl Engine {
     /// is nothing to restart (the demo says what it would do).
     pub fn may_restart(&mut self) -> Result<bool, String> {
         if self.busy() {
-            return self.refuse("Wait for the current removal to finish.");
+            return self.refuse(t!("refuse.wait_removal"));
         }
         if self.elevated {
-            return self.refuse("spacehound already runs as administrator.");
+            return self.refuse(t!("refuse.already_admin"));
         }
         if self.demo {
-            self.say("Demo: would restart spacehound as administrator.");
+            self.say(t!("note.demo_admin"));
             return Ok(false);
         }
         Ok(true)
@@ -1173,7 +1338,7 @@ impl Engine {
 
     /// Says why restarting as administrator did not happen.
     pub fn restart_failed(&mut self, why: &str) -> String {
-        let text = format!("Still running without administrator rights: {why}.");
+        let text = t!("note.still_not_admin", why = why);
         self.note = Some(Note { text: text.clone(), error: true });
         text
     }
@@ -1184,19 +1349,19 @@ impl Engine {
             return self.refuse(why);
         }
         if ids.is_empty() {
-            return self.refuse("Nothing to clear.");
+            return self.refuse(t!("refuse.nothing_to_clear"));
         }
         let mut wanted = Vec::new();
         for id in CLEARABLE {
             if ids.contains(&id) {
                 if !self.can_clear(id) {
-                    return self.refuse(format!("{} cannot be cleared right now.", id.name()));
+                    return self.refuse(t!("refuse.cannot_clear_now", name = id.name()));
                 }
                 wanted.push(id);
             }
         }
         if wanted.len() != ids.len() {
-            return self.refuse("Only caches and the Recycle Bin are cleared as a whole.");
+            return self.refuse(t!("refuse.only_clearable"));
         }
         let total: u64 = wanted.iter().map(|id| self.scan.size(*id)).sum();
         let targets = wanted
@@ -1206,22 +1371,23 @@ impl Engine {
                 size: gb(self.scan.size(*id)),
                 path: false,
                 fate: None,
+                went: "",
                 failed: false,
             })
             .collect();
-        let title = format!("Delete {} for good?", gb(total));
-        let body = "This is deleted for good. Apps rebuild caches when they need them, and things in the Recycle Bin were already deleted. Nothing goes to the Recycle Bin and it cannot be undone. Things in use are left alone.";
-        let (notice, button) = (self.notice(), self.marked("Delete for good"));
+        let title = t!("confirm.delete_title", name = gb(total));
+        let body = t!("confirm.clear_body");
+        let (notice, button) = (self.notice(), self.marked(t!("button.delete_for_good")));
         let token = self.hand_out(Ask::Clear(wanted));
         Ok(Confirmation { token, title, targets, body: body.into(), notice, button, for_good: true })
     }
 
     /// Carries out a confirmation handed out earlier, after checking everything again.
     pub fn confirm(&mut self, token: u64) -> Result<(), String> {
-        let Some(pending) = self.pending.take() else { return self.refuse("Nothing is waiting for an answer.") };
+        let Some(pending) = self.pending.take() else { return self.refuse(t!("refuse.nothing_waiting")) };
         let drive = self.drives.get(self.drive).map(|d| d.id.clone()).unwrap_or_default();
         if pending.token != token || pending.drive != drive || pending.at.elapsed() > CONFIRM_FOR {
-            return self.refuse("That confirmation is out of date. Nothing was removed.");
+            return self.refuse(t!("refuse.out_of_date"));
         }
         // Opening an uninstaller removes nothing itself, so it need not wait for the scan.
         let removal = matches!(pending.ask, Ask::Remove { .. } | Ask::Clear(_) | Ask::Basket(_));
@@ -1233,7 +1399,7 @@ impl Engine {
             Ask::Remove { item, shown } => {
                 let still_listed = shown == self.selected && self.entries().contains(&item);
                 if !still_listed {
-                    return self.refuse(NOT_LISTED);
+                    return self.refuse(i18n::text(NOT_LISTED));
                 }
                 if let Some(why) = self.blocked(&item) {
                     return self.refuse(why);
@@ -1242,7 +1408,7 @@ impl Engine {
             }
             Ask::Clear(ids) => {
                 if let Some(id) = ids.iter().find(|id| !self.can_clear(**id)) {
-                    return self.refuse(format!("{} cannot be cleared right now.", id.name()));
+                    return self.refuse(t!("refuse.cannot_clear_now", name = id.name()));
                 }
                 self.start_clear(ids);
             }
@@ -1254,25 +1420,25 @@ impl Engine {
     /// Opens an app's uninstaller, after checking the item is still that app on screen.
     fn uninstall(&mut self, item: Item, shown: CategoryId, app: Uninstaller) -> Result<(), String> {
         if self.busy() {
-            return self.refuse("Wait for the current removal to finish.");
+            return self.refuse(t!("refuse.wait_removal"));
         }
         let still = shown == self.selected
             && self.entries().contains(&item)
             && self.blocked(&item).and_then(|why| self.fix_for(&item, &why)).is_some_and(|f| matches!(f, Fix::Uninstall(a) if a == app));
         if !still {
-            return self.refuse(NOT_LISTED);
+            return self.refuse(i18n::text(NOT_LISTED));
         }
         let name = app.name;
         let (launch, opens) = match app.command {
-            Some(command) => (Launch::Command(command), format!("{name}'s uninstaller")),
+            Some(command) => (Launch::Command(command), t!("uninstall.uninstaller_of", name = name)),
             None => (Tool::Apps.launch(&self.drive_id()), Tool::Apps.name().to_string()),
         };
         if self.pretend() {
-            let why = if self.demo { "Demo" } else { "Dry run" };
-            self.say(format!("{why}: would open {opens}. Nothing was uninstalled."));
+            let why = if self.demo { t!("mode.demo") } else { t!("mode.dry") };
+            self.say(t!("note.would_open_uninstall", mode = why, what = opens));
             return Ok(());
         }
-        self.launch(launch, format!("Opened {opens} · rescan once {name} is uninstalled."), format!("Could not open {opens}"));
+        self.launch(launch, t!("note.opened_rescan", what = opens, name = name), t!("note.could_not_open", what = opens));
         Ok(())
     }
 
@@ -1307,8 +1473,12 @@ impl Engine {
         self.removing = None;
         let name = self.display_name(&item.path);
         if self.dry_run && !self.demo {
-            let verb = if for_good { "delete" } else { "move to the Recycle Bin" };
-            self.say(format!("Dry run: would {verb} {name} ({}). Nothing was deleted.", size(item.size)));
+            let size = size(item.size);
+            self.say(if for_good {
+                t!("note.dry_delete_nothing", name = name, size = size)
+            } else {
+                t!("note.dry_bin_nothing", name = name, size = size)
+            });
             return;
         }
         let old_unmeasured = self.scan.unmeasured();
@@ -1318,19 +1488,15 @@ impl Engine {
         // What the drive itself says now, when it said anything.
         let change = free.map(|f| format!(" {}", f.words(false))).unwrap_or_default();
         let text = match fate {
-            Fate::Lost => format!("Deleted {name} ({amount}): Windows did not keep it in the Recycle Bin.{change}"),
-            Fate::Unsure => {
-                format!("Removed {name} ({amount}): it went to the Recycle Bin, or Windows deleted it for good if it was too big for it.")
-            }
+            Fate::Lost => t!("note.lost", name = name, size = amount) + &change,
+            Fate::Unsure => t!("note.unsure", name = name, size = amount),
             // A running app holds a file or two of its cache open.
-            Fate::Partly { freed, left } => format!("Deleted {} of {name} · {left}.{change}", size(freed)),
-            _ if self.demo => {
-                let verb = if for_good { "deleted" } else { "moved to the Recycle Bin" };
-                format!("Demo, nothing changed. Would have {verb} {name} ({amount}).")
-            }
-            Fate::Gone => format!("Deleted {name} ({amount}).{change}"),
+            Fate::Partly { freed, left } => t!("note.partly", size = size(freed), name = name, left = left) + &change,
+            _ if self.demo && for_good => t!("note.demo_deleted", name = name, size = amount),
+            _ if self.demo => t!("note.demo_binned", name = name, size = amount),
+            Fate::Gone => t!("note.deleted", name = name, size = amount) + &change,
             // The banner about the Recycle Bin says the rest.
-            Fate::InBin => format!("Moved to the Recycle Bin: {name} ({amount})."),
+            Fate::InBin => t!("note.binned_short", name = name, size = amount),
         };
         self.say(text);
     }
@@ -1490,7 +1656,7 @@ impl Engine {
 
     /// The clearable categories worth clearing now, in the order they are suggested.
     fn safe_ids(&self) -> Vec<CategoryId> {
-        if self.scan.phase != Phase::Done {
+        if !self.fresh() {
             return Vec::new();
         }
         CLEARABLE.into_iter().filter(|id| self.can_clear(*id)).collect()
@@ -1589,15 +1755,18 @@ impl Engine {
                 self.binned = false;
             }
         }
-        let outcome = if dry_run { "would be cleared" } else { "cleared (estimated)" };
-        let mut sentence = format!("{}: {} {outcome}.", id.name(), size(freed));
+        let mut sentence = if dry_run {
+            t!("note.would_clear", name = id.name(), size = size(freed))
+        } else {
+            t!("note.cleared", name = id.name(), size = size(freed))
+        };
         if !skipped.is_empty() {
             let count = skipped.len();
             let mut whys = skipped;
             whys.sort_unstable();
             whys.dedup();
-            let items = if count == 1 { "item was" } else { "items were" };
-            sentence += &format!(" {count} {items} left alone ({}).", whys.join(", "));
+            sentence += " ";
+            sentence += &tn!("note.left_alone", count, whys = whys.join(", "));
         }
         clearing.done.push(sentence);
         clearing.left.retain(|c| *c != id);
@@ -1613,11 +1782,11 @@ impl Engine {
             self.scans.insert(drive.id.clone(), self.scan.clone());
         }
         let prefix = if dry_run {
-            "Dry run, nothing was deleted. "
+            format!("{} ", t!("note.dry_nothing_deleted"))
         } else if self.demo {
-            "Demo, nothing changed. "
+            format!("{} ", t!("note.demo_nothing_changed"))
         } else {
-            ""
+            String::new()
         };
         self.say(format!("{prefix}{}", clearing.done.join(" ")));
         self.dirty = true;
@@ -1627,16 +1796,63 @@ impl Engine {
     /// never off when spacehound was started with `--dry-run`.
     pub fn set_dry_run(&mut self, on: bool) -> Result<(), String> {
         if self.busy() {
-            return self.refuse("Wait for the current removal to finish.");
+            return self.refuse(t!("refuse.wait_removal"));
         }
         if !on && self.dry_run_forced {
-            return self
-                .refuse("spacehound was started with --dry-run, so dry run stays on. Start it without --dry-run to delete for real.");
+            return self.refuse(t!("refuse.dry_run_forced"));
         }
         self.dry_run = on;
         self.pending = None;
-        self.say(if on { "Dry run on: removing only shows what would happen." } else { "Dry run off: removing deletes for real." });
+        self.say(if on { t!("note.dry_on") } else { t!("note.dry_off") });
         Ok(())
+    }
+
+    // ---- settings ------------------------------------------------------------------
+
+    /// Reads the settings kept in `file`, and keeps every change there. Without
+    /// a file they last until spacehound closes.
+    pub fn with_settings(mut self, file: Option<PathBuf>) -> Engine {
+        if let Some(file) = &file {
+            self.settings = Settings::load_from(file);
+        }
+        self.settings_file = file;
+        self
+    }
+
+    pub fn theme(&self) -> Theme {
+        self.settings.theme
+    }
+
+    pub fn set_theme(&mut self, theme: Theme) -> Result<(), String> {
+        self.settings.theme = theme;
+        self.keep_settings()
+    }
+
+    pub fn set_language(&mut self, id: &str) -> Result<(), String> {
+        let id = settings::parse_language(id).or_else(|why| self.refuse(why))?;
+        self.settings.language = id.to_string();
+        self.keep_settings()
+    }
+
+    /// The language the window speaks: the one chosen in the settings, else
+    /// the one Windows uses.
+    pub fn language(&self) -> Lang {
+        self.settings.lang()
+    }
+
+    /// The first-run tour was closed: it is not shown again on its own.
+    pub fn tour_seen(&mut self) -> Result<(), String> {
+        if self.settings.toured {
+            return Ok(());
+        }
+        self.settings.toured = true;
+        self.keep_settings()
+    }
+
+    /// Saves the settings. The change holds for this session even when it cannot be saved.
+    fn keep_settings(&mut self) -> Result<(), String> {
+        let Some(file) = self.settings_file.clone() else { return Ok(()) };
+        self.settings.save_to(&file).or_else(|why| self.refuse(t!("refuse.settings_not_saved", why = why)))
     }
 }
 
@@ -1675,8 +1891,8 @@ fn capitalize(text: &str) -> String {
 /// "all caches", "everything in the Recycle Bin".
 fn what_it_clears(id: CategoryId) -> &'static str {
     match id {
-        CategoryId::Trash => "everything in the Recycle Bin",
-        _ => "all caches",
+        CategoryId::Trash => t!("confirm.all_bin"),
+        _ => t!("confirm.all_caches"),
     }
 }
 
@@ -1685,7 +1901,7 @@ pub fn parse_category(text: &str) -> Result<CategoryId, String> {
     CategoryId::ALL
         .into_iter()
         .find(|id| serde_json::to_value(id).ok().and_then(|v| v.as_str().map(|s| s == text)).unwrap_or(false))
-        .ok_or_else(|| format!("Unknown category {text}."))
+        .ok_or_else(|| t!("refuse.unknown_category", category = text))
 }
 
 #[cfg(test)]
@@ -1920,6 +2136,239 @@ mod tests {
         assert_eq!(sent[0], sent[1]);
         assert_eq!(engine.entry(&sent[0]).unwrap_err(), UNCLEAR);
         assert!(engine.ask_remove(&sent[0]).is_err());
+    }
+
+    #[test]
+    fn a_kept_scan_shows_at_once_and_nothing_goes_until_the_fresh_one_is_whole() {
+        let base = temp_base("kept");
+        let cache = base.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join("fresh.bin"), vec![0u8; 4096]).unwrap();
+        let drive = Drive::new('C', "Windows", "NTFS", DriveKind::Data);
+        let layout = Layout::new(LayoutParts {
+            drive: drive.clone(),
+            home: base.join("home"),
+            roots: vec![Root::new(cache.clone(), CategoryId::Caches)],
+            look_only: None,
+            skip: vec![],
+            protected: vec![],
+            managed: vec![],
+        });
+        // What an earlier run kept: a file gone since, and where the space was in a folder.
+        let gone = cache.join("gone.bin");
+        let mut then = ScanSnapshot { phase: Phase::Done, ..ScanSnapshot::default() };
+        then.sizes[CategoryId::Caches.index()] = 900_000_000;
+        then.items[CategoryId::Caches.index()] = vec![Item { path: gone.clone(), size: 900_000_000, dir: false }];
+        let mut kept = SavedScan::new(&then, 'C', saved::now_ms() - 2 * 3_600_000);
+        let culprit = Culprit { chain: vec![Item { path: cache.join("old"), size: 800_000_000, dir: true }], top: vec![] };
+        kept.culprits.push((cache.clone(), culprit));
+
+        let mut engine = Engine::idle(Options { demo: false, dry_run: false, elevated: false });
+        engine.drives = vec![drive];
+        engine.layout = Some(layout.clone());
+        engine.selected = CategoryId::Caches;
+        engine.show_kept(kept);
+        // At once, before the fresh scan says anything.
+        let view = engine.view();
+        assert_eq!(view.kept.as_deref(), Some("Results from 2 hours ago · refreshing"));
+        assert!(view.progress.starts_with("Results from 2 hours ago · refreshing · measuring · "), "{}", view.progress);
+        assert!(view.scanning && !view.can_act && !view.can_pick && view.safe.is_none() && view.detail.clear.is_none());
+        assert_eq!(view.detail.items[0].name, "gone.bin");
+        assert!(matches!(engine.culprits.get(&cache), Some(CulpritState::Done(_))), "the culprits found after it too");
+        // It may be out of date: nothing is removed, cleared or picked from it.
+        let path = gone.to_string_lossy().into_owned();
+        assert_eq!(engine.ask_remove(&path).unwrap_err(), "Wait for the scan to finish.");
+        assert_eq!(engine.pick(&path, true).unwrap_err(), "Wait for the scan to finish.");
+        assert!(engine.ask_clear(&[CategoryId::Caches]).is_err());
+
+        // The fresh scan takes its place once it is whole.
+        engine.scan_handle = Some(scan::start_scan(&layout));
+        wait(&mut engine, |e| e.scan_handle.is_none());
+        let view = engine.view();
+        assert!(view.kept.is_none() && !view.scanning && view.can_act && view.can_pick);
+        let names: Vec<String> = engine.entries().iter().map(|i| name(&i.path)).collect();
+        assert_eq!(names, ["fresh.bin"]);
+        assert!(!engine.culprits.contains_key(&cache), "found after the old scan, so it goes with it");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Sets a folder's own modified time.
+    #[cfg(windows)]
+    fn date_folder(path: &Path, at: std::time::SystemTime) {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_WRITE_ATTRIBUTES, and FILE_FLAG_BACKUP_SEMANTICS to open a folder.
+        let dir = fs::OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000).open(path).unwrap();
+        dir.set_modified(at).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dates_read_while_a_kept_scan_shows_are_read_again_once_the_drive_is_measured() {
+        use spacehound_core::classify::UsageKind;
+        let base = temp_base("kept-dates");
+        let docs = base.join("docs");
+        // More folders than culprits are looked for, which would date the first few.
+        let old = std::time::SystemTime::now() - Duration::from_secs(800 * 86_400);
+        let folders: Vec<PathBuf> = (0..12)
+            .map(|i| {
+                let folder = docs.join(format!("project{i:02}"));
+                fs::create_dir_all(&folder).unwrap();
+                fs::write(folder.join("new.bin"), vec![0u8; 100]).unwrap();
+                // Made in 2024, holding a file written today.
+                date_folder(&folder, old);
+                folder
+            })
+            .collect();
+        let drive = Drive::new('C', "Windows", "NTFS", DriveKind::Data);
+        let layout = Layout::new(LayoutParts {
+            drive: drive.clone(),
+            home: base.join("home"),
+            roots: vec![Root::new(docs.clone(), CategoryId::Documents)],
+            look_only: None,
+            skip: vec![],
+            protected: vec![],
+            managed: vec![],
+        });
+        let mut then = ScanSnapshot { phase: Phase::Done, ..ScanSnapshot::default() };
+        then.sizes[CategoryId::Documents.index()] = 1200;
+        then.items[CategoryId::Documents.index()] = folders.iter().map(|p| Item { path: p.clone(), size: 100, dir: true }).collect();
+        let kept = SavedScan::new(&then, 'C', saved::now_ms() - 2 * 3_600_000);
+
+        let mut engine = Engine::idle(Options { demo: false, dry_run: false, elevated: false });
+        engine.drives = vec![drive];
+        engine.layout = Some(layout.clone());
+        engine.selected = CategoryId::Documents;
+        engine.show_kept(kept);
+        // Only the folders' own dates are known while the kept scan shows.
+        wait(&mut engine, |e| folders.iter().all(|p| e.usage.contains_key(p)));
+        let last = folders.last().unwrap();
+        assert_eq!(engine.usage[last].kind, UsageKind::FolderOnly);
+
+        engine.scan_handle = Some(scan::start_scan(&layout));
+        wait(&mut engine, |e| e.scan_handle.is_none() && folders.iter().all(|p| e.usage.contains_key(p)));
+        let today = saved::now_ms() - 86_400_000;
+        for folder in &folders {
+            let used = engine.usage[folder];
+            assert!(used.kind == UsageKind::Changed && used.at > today, "{}: {used:?}", folder.display());
+        }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn dates_asked_before_they_were_forgotten_are_dropped_and_asked_again() {
+        use spacehound_core::classify::UsageKind;
+        let mut engine = Engine::idle(Options { demo: true, dry_run: false, elevated: false });
+        let on_the_way = PathBuf::from(r"C:\Users\you\AppData\Local\CapCut");
+        engine.usage_asked.insert(on_the_way.clone());
+        let round = engine.usage_round;
+        engine.forget_folder_dates();
+        assert!(!engine.usage_asked.contains(&on_the_way), "asked again, as its answer will be dropped");
+        // Read before the folder was measured: only its own date.
+        let stale = Usage { at: 1, kind: UsageKind::FolderOnly };
+        engine.finish(Job::Usage { round, found: vec![(on_the_way.clone(), stale)] });
+        assert!(!engine.usage.contains_key(&on_the_way));
+        let fresh = Usage { at: 2, kind: UsageKind::Changed };
+        engine.finish(Job::Usage { round: engine.usage_round, found: vec![(on_the_way.clone(), fresh)] });
+        assert_eq!(engine.usage.get(&on_the_way), Some(&fresh));
+    }
+
+    #[test]
+    fn a_rescan_reads_every_date_again() {
+        let mut engine = demo();
+        let known = PathBuf::from(r"C:\Users\you\Documents\thesis");
+        engine.usage.insert(known.clone(), Usage { at: 1, kind: spacehound_core::classify::UsageKind::Changed });
+        engine.usage_asked.insert(known.clone());
+        engine.rescan().unwrap();
+        assert!(!engine.usage.contains_key(&known) && !engine.usage_asked.contains(&known));
+    }
+
+    #[test]
+    fn the_list_is_searched_and_ordered_on_this_side() {
+        let mut engine = demo();
+        engine.select(CategoryId::Documents);
+        let all = engine.entries();
+        engine.set_find("a", "size", &[]).unwrap();
+        let found = engine.entries();
+        assert!(!found.is_empty() && found.len() < all.len());
+        assert!(found.iter().all(|i| engine.display_name(&i.path).to_lowercase().contains('a')));
+        let detail = engine.view().detail;
+        assert_eq!(detail.count, format!("{} of {} items", found.len(), all.len()));
+        assert!(detail.find.narrows);
+        // What the search left out is not on screen, so it cannot be acted on.
+        let left_out = all.iter().find(|i| !found.contains(i)).unwrap();
+        assert_eq!(engine.ask_remove(&left_out.path.to_string_lossy()).unwrap_err(), i18n::text(NOT_LISTED));
+        engine.set_find("no such name", "size", &[]).unwrap();
+        assert_eq!(engine.view().detail.empty.as_deref(), Some("Nothing here matches."));
+
+        engine.set_find("", "name", &[]).unwrap();
+        let names: Vec<String> = engine.entries().iter().map(|i| engine.display_name(&i.path).to_lowercase()).collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted);
+        engine.set_find("", "size", &["folders".into()]).unwrap();
+        assert!(!engine.entries().is_empty() && engine.entries().iter().all(|i| i.dir));
+        assert!(engine.set_find("", "biggest", &[]).is_err());
+
+        // Developer quick wins are not searched, so they stand aside while a search is on.
+        engine.select(CategoryId::Developer);
+        engine.tick();
+        assert!(engine.view().detail.quick.is_some());
+        engine.set_find("node", "name", &[]).unwrap();
+        assert!(engine.view().detail.quick.is_none());
+        // A new list starts whole, in the same order.
+        engine.select(CategoryId::Apps);
+        assert_eq!(engine.find, Find { sort: find::Sort::Name, ..Find::default() });
+    }
+
+    #[test]
+    fn settings_are_kept_and_the_tour_is_due_until_it_is_closed() {
+        let base = temp_base("settings");
+        let file = base.join("spacehound").join("settings.json");
+        let fresh = || Engine::idle(Options { demo: true, dry_run: false, elevated: false }).with_settings(Some(file.clone()));
+        let mut engine = fresh();
+        let settings = engine.view().settings;
+        assert!(settings.tour);
+        assert_eq!((settings.theme, settings.language.as_str()), (Theme::System, "en"));
+        let languages: Vec<_> = settings.languages.iter().map(|l| (l.id.as_str(), l.label)).collect();
+        assert_eq!(languages, [("en", "English"), ("fr", "Français")]);
+        assert_eq!(engine.language(), spacehound_core::i18n::Lang::system(), "Windows' own until one is chosen");
+        engine.set_theme(Theme::Light).unwrap();
+        engine.tour_seen().unwrap();
+        assert!(engine.set_language("xx").is_err());
+        engine.set_language("fr").unwrap();
+        // The next start.
+        let settings = fresh().view().settings;
+        assert!(!settings.tour);
+        assert_eq!(settings.theme, Theme::Light);
+        assert_eq!(fresh().theme(), Theme::Light);
+        assert_eq!(fresh().language(), spacehound_core::i18n::Lang::Fr);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_window_speaks_french() {
+        use spacehound_core::i18n::{Lang, scoped};
+        let mut engine = demo();
+        engine.select(CategoryId::Caches);
+        let path = first_path(&engine);
+        scoped(Lang::Fr, || {
+            let view = engine.view();
+            assert!(view.title.contains("est plein à") && view.title.contains(" %"), "{}", view.title);
+            assert!(view.subtitle.contains(" Go") && view.subtitle.contains("libres"), "{}", view.subtitle);
+            assert!(!view.subtitle.contains(" GB"), "{}", view.subtitle);
+            assert_eq!(view.settings.language, "fr");
+            let names: Vec<_> = view.categories.iter().map(|c| c.name).collect();
+            assert!(names.contains(&"Système") && names.contains(&"Corbeille"), "{names:?}");
+            assert_eq!(view.detail.tier, "Sans risque");
+            let item = &view.detail.items[0];
+            assert!(item.size.ends_with("o"), "{}", item.size);
+            let ask = engine.ask_remove(&path).unwrap();
+            assert!(ask.title.starts_with("Supprimer ") && ask.title.ends_with(" définitivement ?"), "{}", ask.title);
+            assert_eq!(ask.button, "Supprimer définitivement (démo)");
+            assert_eq!(engine.ask_remove(r"C:\Windows").unwrap_err(), "Cet élément n'est plus dans la liste à l'écran.");
+        });
+        // The rest of the process still speaks English.
+        assert_eq!(engine.view().detail.tier, "Safe to clear");
     }
 
     /// An engine looking at one cache folder inside the temp folder.
@@ -2168,7 +2617,7 @@ mod tests {
             "Discord's own uninstaller removes it right away, without asking again. Rescan once it is done to see the space you got back."
         );
         engine.confirm(ask.token).unwrap();
-        assert_eq!(engine.note.as_ref().unwrap().text, "Demo: would open Discord's uninstaller. Nothing was uninstalled.");
+        assert_eq!(engine.note.as_ref().unwrap().text, "Demo: would open the uninstaller of Discord. Nothing was uninstalled.");
 
         // On a real PC, the app's own uninstaller is opened, as Windows lists it.
         engine.demo = false;
@@ -2176,13 +2625,13 @@ mod tests {
         engine.set_dry_run(true).unwrap();
         let ask = engine.ask_uninstall(&discord).unwrap();
         engine.confirm(ask.token).unwrap();
-        assert!(engine.note.as_ref().unwrap().text.starts_with("Dry run: would open Discord's uninstaller."));
+        assert!(engine.note.as_ref().unwrap().text.starts_with("Dry run: would open the uninstaller of Discord."));
         engine.set_dry_run(false).unwrap();
         let ask = engine.ask_uninstall(&discord).unwrap();
         assert_eq!(ask.button, "Uninstall");
         engine.confirm(ask.token).unwrap();
         wait(&mut engine, |e| e.note.as_ref().is_some_and(|n| n.text.starts_with("Opened")));
-        assert_eq!(engine.note.as_ref().unwrap().text, "Opened Discord's uninstaller · rescan once Discord is uninstalled.");
+        assert_eq!(engine.note.as_ref().unwrap().text, "Opened the uninstaller of Discord · rescan once Discord is uninstalled.");
         let command = format!("\"{discord}\\Update.exe\" --uninstall");
         assert_eq!(*LAUNCHED.lock().unwrap(), [Launch::Command(command)]);
     }

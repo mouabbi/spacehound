@@ -38,11 +38,217 @@ pub fn is_link_path(path: &std::path::Path) -> bool {
 
 /// Bytes a file takes on this disk. Online-only cloud files take none.
 pub fn file_bytes(md: &Metadata) -> u64 {
-    let a = attributes(md);
-    if a & (ATTR_OFFLINE | ATTR_RECALL_ON_OPEN | ATTR_RECALL_ON_DATA_ACCESS) != 0 {
+    bytes_of(attributes(md), md.len())
+}
+
+/// [`file_bytes`] from a file's attributes and length.
+fn bytes_of(attributes: u32, len: u64) -> u64 {
+    if attributes & (ATTR_OFFLINE | ATTR_RECALL_ON_OPEN | ATTR_RECALL_ON_DATA_ACCESS) != 0 {
         return 0;
     }
-    md.len()
+    len
+}
+
+// ---- listing a folder -----------------------------------------------------------
+
+const ATTR_DIRECTORY: u32 = 0x10;
+/// 100 ns steps from 1601, where Windows counts time from, to 1970.
+const FILETIME_1970: u64 = 116_444_736_000_000_000;
+
+/// One thing in a folder, as the folder's listing describes it: name,
+/// attributes, size and last write time all come with the listing, so no
+/// file is opened. Gives the same answers as [`is_link`], [`file_bytes`]
+/// and `scan::modified_ms` on the entry's `fs::Metadata`.
+pub struct Entry<'a> {
+    /// The name as Windows stores it, which may not be valid Unicode.
+    pub name: &'a [u16],
+    pub attributes: u32,
+    /// Length in bytes.
+    pub len: u64,
+    /// Last write time: 100 ns steps since 1601.
+    pub written: u64,
+}
+
+impl Entry<'_> {
+    pub fn is_dir(&self) -> bool {
+        self.attributes & ATTR_DIRECTORY != 0
+    }
+
+    /// True for junctions, links and every other reparse point: never followed.
+    pub fn is_link(&self) -> bool {
+        self.attributes & ATTR_REPARSE_POINT != 0
+    }
+
+    /// Bytes it takes on this disk, as [`file_bytes`] counts them.
+    pub fn bytes(&self) -> u64 {
+        bytes_of(self.attributes, self.len)
+    }
+
+    /// When it was last modified, in milliseconds since 1970. None before 1970.
+    pub fn modified_ms(&self) -> Option<i64> {
+        i64::try_from(self.written.checked_sub(FILETIME_1970)? / 10_000).ok()
+    }
+
+    /// Its path inside `folder`.
+    pub fn path_in(&self, folder: &std::path::Path) -> std::path::PathBuf {
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            folder.join(std::ffi::OsString::from_wide(self.name))
+        }
+        #[cfg(not(windows))]
+        {
+            folder.join(String::from_utf16_lossy(self.name))
+        }
+    }
+}
+
+#[cfg(windows)]
+mod find {
+    /// WIN32_FIND_DATAW.
+    #[repr(C)]
+    pub struct FindData {
+        pub attributes: u32,
+        pub created: [u32; 2],
+        pub accessed: [u32; 2],
+        pub written: [u32; 2],
+        pub size_high: u32,
+        pub size_low: u32,
+        pub reserved0: u32,
+        pub reserved1: u32,
+        pub name: [u16; 260],
+        pub short_name: [u16; 14],
+    }
+
+    const _: () = assert!(std::mem::size_of::<FindData>() == 592);
+
+    /// FindExInfoBasic: no short 8.3 name, which Windows then need not look up.
+    pub const INFO_BASIC: u32 = 1;
+    /// FindExSearchNameMatch.
+    pub const SEARCH_NAME_MATCH: u32 = 0;
+    /// FIND_FIRST_EX_LARGE_FETCH: a bigger buffer per trip to the file system.
+    pub const LARGE_FETCH: u32 = 2;
+    pub const INVALID_HANDLE: isize = -1;
+    pub const ERROR_FILE_NOT_FOUND: i32 = 2;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn FindFirstFileExW(
+            name: *const u16,
+            info_level: u32,
+            data: *mut FindData,
+            search_op: u32,
+            filter: *mut std::ffi::c_void,
+            flags: u32,
+        ) -> isize;
+        pub fn FindNextFileW(handle: isize, data: *mut FindData) -> i32;
+        pub fn FindClose(handle: isize) -> i32;
+    }
+
+    /// Closes a search when dropped, even when the caller panics.
+    pub struct Search(pub isize);
+
+    impl Drop for Search {
+        fn drop(&mut self) {
+            // SAFETY: the handle came from FindFirstFileExW and is closed once.
+            unsafe { FindClose(self.0) };
+        }
+    }
+}
+
+/// The UTF-16 pattern that lists everything in a folder: `folder\*`, in the
+/// `\\?\` form when the path is too long for the plain one, as Rust's own
+/// `fs::read_dir` does.
+#[cfg(windows)]
+fn search_pattern(folder: &std::path::Path) -> std::io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut wide: Vec<u16> = folder.as_os_str().encode_wide().collect();
+    let verbatim = |w: &[u16]| w.starts_with(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]);
+    // Room for `\*` and the nul within MAX_PATH, as Windows counts it for folders.
+    if wide.len() > 247 && !verbatim(&wide) {
+        let full = std::path::absolute(folder)?;
+        let full: Vec<u16> = full.as_os_str().encode_wide().collect();
+        let unc = full.starts_with(&[b'\\' as u16, b'\\' as u16]);
+        let prefix: &str = if verbatim(&full) {
+            ""
+        } else if unc {
+            r"\\?\UNC"
+        } else {
+            r"\\?\"
+        };
+        let rest = if unc && !verbatim(&full) { &full[1..] } else { &full[..] };
+        wide = prefix.encode_utf16().chain(rest.iter().copied()).collect();
+    }
+    if wide.last().is_some_and(|&c| c != b'\\' as u16 && c != b'/' as u16) {
+        wide.push(b'\\' as u16);
+    }
+    wide.extend([b'*' as u16, 0]);
+    Ok(wide)
+}
+
+/// Lists a folder, calling `each` for everything in it but `.` and `..`.
+/// Uses FindFirstFileExW with the basic information and the large buffer,
+/// which is quicker than `fs::read_dir` and copies nothing it does not need:
+/// a scan lists millions of entries and only makes paths for folders.
+/// Errors only when the folder cannot be opened; PermissionDenied when this
+/// account may not read it.
+pub fn list_dir(folder: &std::path::Path, mut each: impl FnMut(&Entry)) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let pattern = search_pattern(folder)?;
+        // SAFETY: zeroed is a valid FindData (plain integers and arrays).
+        let mut data: find::FindData = unsafe { std::mem::zeroed() };
+        // SAFETY: `pattern` is nul-terminated; `data` is a valid FindData; the filter must be null.
+        let handle = unsafe {
+            find::FindFirstFileExW(
+                pattern.as_ptr(),
+                find::INFO_BASIC,
+                &mut data,
+                find::SEARCH_NAME_MATCH,
+                std::ptr::null_mut(),
+                find::LARGE_FETCH,
+            )
+        };
+        if handle == find::INVALID_HANDLE {
+            let error = std::io::Error::last_os_error();
+            // A drive root with nothing in it has no `.` to find.
+            return if error.raw_os_error() == Some(find::ERROR_FILE_NOT_FOUND) { Ok(()) } else { Err(error) };
+        }
+        let search = find::Search(handle);
+        loop {
+            let len = data.name.iter().position(|&c| c == 0).unwrap_or(data.name.len());
+            let name = &data.name[..len];
+            let dots = name == [b'.' as u16] || name == [b'.' as u16, b'.' as u16];
+            if !dots {
+                each(&Entry {
+                    name,
+                    attributes: data.attributes,
+                    len: (u64::from(data.size_high) << 32) | u64::from(data.size_low),
+                    written: (u64::from(data.written[1]) << 32) | u64::from(data.written[0]),
+                });
+            }
+            // SAFETY: the search is open; `data` is a valid FindData.
+            if unsafe { find::FindNextFileW(search.0, &mut data) } == 0 {
+                // ERROR_NO_MORE_FILES at the end; any other error ends the listing too.
+                return Ok(());
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        for entry in std::fs::read_dir(folder)?.flatten() {
+            let Ok(md) = std::fs::symlink_metadata(entry.path()) else { continue };
+            let name: Vec<u16> = entry.file_name().to_string_lossy().encode_utf16().collect();
+            let written = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| FILETIME_1970 + (d.as_nanos() / 100) as u64);
+            let attributes = if md.is_dir() { ATTR_DIRECTORY } else { 0 } | if md.is_symlink() { ATTR_REPARSE_POINT } else { 0 };
+            each(&Entry { name: &name, attributes, len: md.len(), written });
+        }
+        Ok(())
+    }
 }
 
 #[cfg(windows)]
@@ -62,6 +268,7 @@ mod ffi {
             fs_name_len: u32,
         ) -> i32;
         pub fn GetDiskFreeSpaceExW(directory: *const u16, free_to_caller: *mut u64, total: *mut u64, total_free: *mut u64) -> i32;
+        pub fn GetUserDefaultUILanguage() -> u16;
     }
 }
 
@@ -125,18 +332,18 @@ pub fn recycle(path: &std::path::Path) -> Result<(), String> {
         // SAFETY: `from` is double-nul terminated and outlives the call; other pointers are null as allowed.
         let code = unsafe { shell::SHFileOperationW(&mut op) };
         if code != 0 {
-            return Err(format!("Windows refused (code {code:#x}); the file may be in use"));
+            return Err(crate::t!("error.recycle_refused", code = format!("{code:#x}")));
         }
         let aborted = op.aborted;
         if aborted != 0 {
-            return Err("cancelled".into());
+            return Err(crate::t!("error.cancelled").into());
         }
         Ok(())
     }
     #[cfg(not(windows))]
     {
         let _ = path;
-        Err("the Recycle Bin is only on Windows".into())
+        Err(crate::t!("error.no_recycle_bin").into())
     }
 }
 
@@ -162,6 +369,20 @@ pub fn logical_drives() -> Vec<char> {
     #[cfg(not(windows))]
     {
         Vec::new()
+    }
+}
+
+/// The language Windows shows its own menus in, as a LANGID (0x040C is
+/// French in France), or None off Windows.
+pub fn ui_language() -> Option<u16> {
+    #[cfg(windows)]
+    {
+        // SAFETY: no arguments; returns a number.
+        Some(unsafe { ffi::GetUserDefaultUILanguage() })
+    }
+    #[cfg(not(windows))]
+    {
+        None
     }
 }
 
@@ -222,6 +443,26 @@ pub fn volume_info(root: &str) -> Option<VolumeInfo> {
             return None;
         }
         Some(VolumeInfo { label: from_wide(&name), fstype: from_wide(&fs), read_only: flags & FILE_READ_ONLY_VOLUME != 0 })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = root;
+        None
+    }
+}
+
+/// The serial number Windows gave the volume at `root` ("C:\") when it was
+/// formatted: it stays with the drive when its letter changes. None when
+/// the volume cannot be read.
+pub fn volume_serial(root: &str) -> Option<u32> {
+    #[cfg(windows)]
+    {
+        let root = wide(root);
+        let mut serial = 0u32;
+        let null = std::ptr::null_mut();
+        // SAFETY: root is nul-terminated; `serial` is a valid u32; the other outputs are null with zero lengths.
+        let ok = unsafe { ffi::GetVolumeInformationW(root.as_ptr(), null, 0, &mut serial, null as _, null as _, null, 0) };
+        (ok != 0).then_some(serial)
     }
     #[cfg(not(windows))]
     {
@@ -594,6 +835,97 @@ mod tests {
         assert!(parse_guid("6D809377-6AF0-444B-8957-A3773F02200E").is_none());
         assert!(parse_guid("{6D809377-6AF0-444B-8957-A3773F02200G}").is_none());
         assert!(parse_guid("{ééé}").is_none());
+    }
+
+    /// Everything `list_dir` says about a folder, by name.
+    fn listed(folder: &std::path::Path) -> std::collections::BTreeMap<std::ffi::OsString, (bool, bool, u64, Option<i64>)> {
+        let mut all = std::collections::BTreeMap::new();
+        list_dir(folder, |e| {
+            let name = e.path_in(folder).file_name().unwrap().to_os_string();
+            all.insert(name, (e.is_dir(), e.is_link(), e.bytes(), e.modified_ms()));
+        })
+        .unwrap();
+        all
+    }
+
+    #[test]
+    fn lists_a_folder_as_fs_metadata_sees_it() {
+        use crate::test_util::{junction, set_age, temp_folder};
+        let base = temp_folder("list-dir");
+        let dir = base.join("dir");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.bin"), vec![0u8; 1234]).unwrap();
+        std::fs::write(dir.join("empty.txt"), b"").unwrap();
+        set_age(&dir.join("a.bin"), 400);
+        set_age(&dir.join("sub"), 3);
+        let linked = junction(&dir.join("link"), &dir.join("sub"));
+        let all = listed(&dir);
+        let mut names: Vec<_> = all.keys().map(|n| n.to_string_lossy().into_owned()).collect();
+        names.sort();
+        let mut expected = vec!["a.bin", "empty.txt", "sub"];
+        if linked {
+            expected.insert(2, "link");
+        }
+        assert_eq!(names, expected, "no . or ..");
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let md = entry.metadata().unwrap();
+            let modified = md.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+            let (dir, link, bytes, when) = all[&entry.file_name()];
+            // std calls a junction a link, not a folder; either way it is skipped before anything else.
+            let dir = dir && !link;
+            assert_eq!((dir, link, bytes, when), (md.is_dir(), is_link(&md), file_bytes(&md), Some(modified)), "{:?}", entry.file_name());
+        }
+        assert_eq!(all[std::ffi::OsStr::new("a.bin")].2, 1234);
+        if linked {
+            assert!(all[std::ffi::OsStr::new("link")].1, "a junction is a link");
+        }
+        // A folder with nothing in it, and one that is not there.
+        assert!(listed(&dir.join("sub")).is_empty());
+        let missing = list_dir(&base.join("missing"), |_| {}).unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lists_long_paths_and_names_that_are_not_unicode() {
+        use std::os::windows::ffi::OsStringExt;
+        let base = crate::test_util::temp_folder("list-dir-odd");
+        // Deeper than the 260 characters plain Windows paths allow.
+        let mut deep = base.clone();
+        while deep.as_os_str().len() < 300 {
+            deep.push("a-folder-name-of-some-length");
+        }
+        std::fs::create_dir_all(crate::test_util::verbatim(&deep)).unwrap();
+        std::fs::write(crate::test_util::verbatim(&deep.join("deep.bin")), vec![0u8; 77]).unwrap();
+        let all = listed(&deep);
+        assert_eq!(all[std::ffi::OsStr::new("deep.bin")].2, 77);
+        // A lone surrogate: allowed in a Windows name, not valid Unicode.
+        let odd = std::ffi::OsString::from_wide(&[b'x' as u16, 0xD800, b'y' as u16]);
+        std::fs::write(base.join(&odd), vec![0u8; 5]).unwrap();
+        let mut seen = None;
+        list_dir(&base, |e| {
+            if e.name.contains(&0xD800) {
+                seen = Some((e.path_in(&base), e.bytes()));
+            }
+        })
+        .unwrap();
+        let (path, bytes) = seen.unwrap();
+        assert_eq!((path.file_name().unwrap(), bytes), (odd.as_os_str(), 5));
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 5, "the path leads back to it");
+        std::fs::remove_dir_all(crate::test_util::verbatim(&base)).unwrap();
+    }
+
+    #[test]
+    fn dates_from_the_listing_match_the_system_time() {
+        let at = |ms: u64| Entry { name: &[], attributes: 0, len: 0, written: FILETIME_1970 + ms * 10_000 }.modified_ms();
+        assert_eq!(at(0), Some(0));
+        assert_eq!(at(1_700_000_000_123), Some(1_700_000_000_123));
+        // Before 1970, or no time at all.
+        assert_eq!(Entry { name: &[], attributes: 0, len: 0, written: 5 }.modified_ms(), None);
+        // Online-only cloud files take no room here.
+        let cloud = Entry { name: &[], attributes: ATTR_RECALL_ON_DATA_ACCESS, len: 9_000, written: 0 };
+        assert_eq!(cloud.bytes(), 0);
     }
 
     #[cfg(windows)]

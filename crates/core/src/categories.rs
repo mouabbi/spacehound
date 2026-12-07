@@ -1,5 +1,7 @@
 use serde::Serialize;
 
+use crate::t;
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CategoryId {
@@ -39,8 +41,9 @@ impl CategoryId {
         &CATEGORIES[self as usize]
     }
 
+    /// "Apps", "System data", in the current language.
     pub fn name(self) -> &'static str {
-        self.info().name
+        self.info().name()
     }
 
     /// Caches and the Recycle Bin: the only categories cleared as a whole.
@@ -63,73 +66,61 @@ pub enum Tier {
 impl Tier {
     pub fn label(self) -> &'static str {
         match self {
-            Tier::Safe => "Safe to clear",
-            Tier::Review => "Review first",
-            Tier::Keep => "Keep",
+            Tier::Safe => t!("tier.safe"),
+            Tier::Review => t!("tier.review"),
+            Tier::Keep => t!("tier.keep"),
         }
     }
 }
 
 pub struct Category {
     pub id: CategoryId,
-    pub name: &'static str,
     pub color: (u8, u8, u8),
     pub tier: Tier,
-    pub blurb: &'static str,
+}
+
+impl Category {
+    /// "Apps", "System data", in the current language.
+    pub fn name(&self) -> &'static str {
+        match self.id {
+            CategoryId::Apps => t!("cat.apps"),
+            CategoryId::Developer => t!("cat.developer"),
+            CategoryId::Photos => t!("cat.photos"),
+            CategoryId::Videos => t!("cat.videos"),
+            CategoryId::Documents => t!("cat.documents"),
+            CategoryId::Music => t!("cat.music"),
+            CategoryId::System => t!("cat.system"),
+            CategoryId::Caches => t!("cat.caches"),
+            CategoryId::Trash => t!("cat.trash"),
+        }
+    }
+
+    /// One sentence on what the category holds.
+    pub fn blurb(&self) -> &'static str {
+        match self.id {
+            CategoryId::Apps => t!("cat.apps.blurb"),
+            CategoryId::Developer => t!("cat.developer.blurb"),
+            CategoryId::Photos => t!("cat.photos.blurb"),
+            CategoryId::Videos => t!("cat.videos.blurb"),
+            CategoryId::Documents => t!("cat.documents.blurb"),
+            CategoryId::Music => t!("cat.music.blurb"),
+            CategoryId::System => t!("cat.system.blurb"),
+            CategoryId::Caches => t!("cat.caches.blurb"),
+            CategoryId::Trash => t!("cat.trash.blurb"),
+        }
+    }
 }
 
 pub static CATEGORIES: [Category; 9] = [
-    Category {
-        id: CategoryId::Apps,
-        name: "Apps",
-        color: (59, 130, 246),
-        tier: Tier::Review,
-        blurb: "Programs and the data they keep: Program Files, AppData, ProgramData.",
-    },
-    Category {
-        id: CategoryId::Developer,
-        name: "Developer",
-        color: (34, 197, 94),
-        tier: Tier::Review,
-        blurb: "Toolchains, SDKs, package stores, containers and tool folders.",
-    },
-    Category { id: CategoryId::Photos, name: "Photos", color: (236, 72, 153), tier: Tier::Keep, blurb: "Your pictures and screenshots." },
-    Category {
-        id: CategoryId::Videos,
-        name: "Videos",
-        color: (139, 92, 246),
-        tier: Tier::Keep,
-        blurb: "Your videos, game clips and screen recordings.",
-    },
-    Category {
-        id: CategoryId::Documents,
-        name: "Documents",
-        color: (34, 211, 238),
-        tier: Tier::Review,
-        blurb: "Documents, Desktop, Downloads, OneDrive and other folders in your home.",
-    },
-    Category { id: CategoryId::Music, name: "Music", color: (234, 179, 8), tier: Tier::Keep, blurb: "Your music and audio projects." },
-    Category {
-        id: CategoryId::System,
-        name: "System data",
-        color: (156, 163, 175),
-        tier: Tier::Keep,
-        blurb: "Windows itself, the page file, restore points and anything this scan cannot read. Windows manages these.",
-    },
-    Category {
-        id: CategoryId::Caches,
-        name: "Caches",
-        color: (249, 115, 22),
-        tier: Tier::Safe,
-        blurb: "Temporary files and caches. Apps and tools rebuild them when they need them.",
-    },
-    Category {
-        id: CategoryId::Trash,
-        name: "Recycle Bin",
-        color: (239, 68, 68),
-        tier: Tier::Safe,
-        blurb: "Things you have already deleted.",
-    },
+    Category { id: CategoryId::Apps, color: (59, 130, 246), tier: Tier::Review },
+    Category { id: CategoryId::Developer, color: (34, 197, 94), tier: Tier::Review },
+    Category { id: CategoryId::Photos, color: (236, 72, 153), tier: Tier::Keep },
+    Category { id: CategoryId::Videos, color: (139, 92, 246), tier: Tier::Keep },
+    Category { id: CategoryId::Documents, color: (34, 211, 238), tier: Tier::Review },
+    Category { id: CategoryId::Music, color: (234, 179, 8), tier: Tier::Keep },
+    Category { id: CategoryId::System, color: (156, 163, 175), tier: Tier::Keep },
+    Category { id: CategoryId::Caches, color: (249, 115, 22), tier: Tier::Safe },
+    Category { id: CategoryId::Trash, color: (239, 68, 68), tier: Tier::Safe },
 ];
 
 /// The categories spacehound is willing to clear, in the order it suggests them.

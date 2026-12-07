@@ -13,6 +13,7 @@ use crate::categories::CategoryId;
 use crate::layout::Layout;
 use crate::paths::key;
 use crate::scan::{Phase, ScanSnapshot, dir_size};
+use crate::t;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -76,54 +77,25 @@ fn update_cache(root: &Path) -> Option<u64> {
     (!measure.denied).then_some(measure.bytes)
 }
 
-const PAGE_FILE: (&str, &str, Option<&str>) = (
-    "Page file",
-    "Memory Windows moves to the disk when RAM runs short.",
-    Some("Windows sizes it itself · change it only if you must, in Advanced system settings › Performance › Virtual memory."),
-);
-const HIBERNATION: (&str, &str, Option<&str>) = (
-    "Hibernation file",
-    "A copy of memory, so the PC can hibernate and start fast.",
-    Some("If you never hibernate, turn it off with powercfg /h off in an administrator terminal."),
-);
-const SWAP_FILE: (&str, &str, Option<&str>) = ("Swap file", "Lets Windows pause Store apps to save memory. Windows keeps it small.", None);
-const WINDOWS_OLD: (&str, &str, Option<&str>) = (
-    "Previous Windows",
-    "Windows.old: the Windows you had before the last upgrade, kept so you can go back.",
-    Some("Storage Sense or Disk Cleanup › Previous Windows installation(s) removes it."),
-);
-const UPGRADE: (&str, &str, Option<&str>) = (
-    "Upgrade leftovers",
-    "Files left behind by a Windows upgrade.",
-    Some("Storage Sense or Disk Cleanup › Temporary Windows installation files removes them."),
-);
-const UPDATE_CACHE: (&str, &str, Option<&str>) = (
-    "Windows Update cache",
-    "Updates Windows downloaded, most of them already installed.",
-    Some("Storage Sense or Disk Cleanup removes them."),
-);
-const UPDATE_CACHE_LOCKED: &str = "Updates Windows downloaded. This account may not read the folder, so its size is not known.";
-const RESTORE_POINTS: (&str, &str, Option<&str>) = (
-    "Restore points",
-    "Snapshots System Restore can go back to. Their size needs administrator rights to read.",
-    Some("See, limit or delete them in System Protection settings (sysdm.cpl › System Protection › Configure)."),
-);
-const COMPONENT_STORE: (&str, &str, Option<&str>) = (
-    "Component store",
-    "WinSxS: Windows' own components. Hard links make it look bigger than it is, so it is not added up.",
-    Some("Disk Cleanup › Clean up system files › Windows Update Cleanup."),
-);
-const OTHER_ACCOUNTS: (&str, &str, Option<&str>) = (
-    "Other accounts",
-    "Files of the other accounts on this PC.",
-    Some("Sign in as them to clean up, or remove an account you no longer use in Settings › Accounts."),
-);
-const OTHER_FILES: (&str, &str, Option<&str>) =
-    ("Other system files", "Smaller files Windows keeps: crash logs, account settings, Store app folders.", None);
-const NOT_MEASURED: (&str, &str, Option<&str>) =
-    ("Not measured", "Windows itself, restore points and folders this account may not read: the drive counts them as used.", None);
+/// What a part is called, what it is, and the official way to shrink it.
+fn words(kind: PartKind) -> (&'static str, &'static str, Option<&'static str>) {
+    match kind {
+        PartKind::PageFile => (t!("sys.page_file"), t!("sys.page_file.about"), Some(t!("sys.page_file.shrink"))),
+        PartKind::Hibernation => (t!("sys.hibernation"), t!("sys.hibernation.about"), Some(t!("sys.hibernation.shrink"))),
+        PartKind::SwapFile => (t!("sys.swap_file"), t!("sys.swap_file.about"), None),
+        PartKind::WindowsOld => (t!("sys.windows_old"), t!("sys.windows_old.about"), Some(t!("sys.windows_old.shrink"))),
+        PartKind::UpgradeFiles => (t!("sys.upgrade"), t!("sys.upgrade.about"), Some(t!("sys.upgrade.shrink"))),
+        PartKind::UpdateCache => (t!("sys.update_cache"), t!("sys.update_cache.about"), Some(t!("sys.update_cache.shrink"))),
+        PartKind::RestorePoints => (t!("sys.restore_points"), t!("sys.restore_points.about"), Some(t!("sys.restore_points.shrink"))),
+        PartKind::ComponentStore => (t!("sys.component_store"), t!("sys.component_store.about"), Some(t!("sys.component_store.shrink"))),
+        PartKind::OtherAccounts => (t!("sys.other_accounts"), t!("sys.other_accounts.about"), Some(t!("sys.other_accounts.shrink"))),
+        PartKind::OtherFiles => (t!("sys.other_files"), t!("sys.other_files.about"), None),
+        PartKind::NotMeasured => (t!("sys.not_measured"), t!("sys.not_measured.about"), None),
+    }
+}
 
-fn part(kind: PartKind, (name, about, shrink): (&'static str, &'static str, Option<&'static str>), size: Option<u64>) -> SystemPart {
+fn part(kind: PartKind, size: Option<u64>) -> SystemPart {
+    let (name, about, shrink) = words(kind);
     SystemPart { kind, name, size, about, shrink, path: None }
 }
 
@@ -153,23 +125,23 @@ pub fn breakdown(scan: &ScanSnapshot, drive_root: &Path, facts: &SystemFacts) ->
         return Vec::new();
     }
     let kinds = [
-        (PartKind::PageFile, PAGE_FILE),
-        (PartKind::Hibernation, HIBERNATION),
-        (PartKind::SwapFile, SWAP_FILE),
-        (PartKind::WindowsOld, WINDOWS_OLD),
-        (PartKind::UpgradeFiles, UPGRADE),
-        (PartKind::OtherAccounts, OTHER_ACCOUNTS),
-        (PartKind::OtherFiles, OTHER_FILES),
+        PartKind::PageFile,
+        PartKind::Hibernation,
+        PartKind::SwapFile,
+        PartKind::WindowsOld,
+        PartKind::UpgradeFiles,
+        PartKind::OtherAccounts,
+        PartKind::OtherFiles,
     ];
     let mut parts = Vec::new();
-    for (kind, words) in kinds {
+    for kind in kinds {
         let items: Vec<_> = scan.items(CategoryId::System).iter().filter(|i| kind_of(&i.path, drive_root) == kind).collect();
         let size: u64 = items.iter().map(|i| i.size).sum();
         let unreadable_old = kind == PartKind::WindowsOld && facts.windows_old && size == 0;
         if size == 0 && !unreadable_old {
             continue;
         }
-        let mut p = part(kind, words, (!unreadable_old).then_some(size));
+        let mut p = part(kind, (!unreadable_old).then_some(size));
         p.path = match items.as_slice() {
             [one] => Some(one.path.clone()),
             _ if unreadable_old => Some(drive_root.join("Windows.old")),
@@ -181,22 +153,19 @@ pub fn breakdown(scan: &ScanSnapshot, drive_root: &Path, facts: &SystemFacts) ->
     if facts.system_drive {
         let windows = drive_root.join("Windows");
         let mut update = match facts.update_cache {
-            Some(bytes) => part(PartKind::UpdateCache, UPDATE_CACHE, Some(bytes.min(unmeasured))),
-            None => SystemPart { about: UPDATE_CACHE_LOCKED, ..part(PartKind::UpdateCache, UPDATE_CACHE, None) },
+            Some(bytes) => part(PartKind::UpdateCache, Some(bytes.min(unmeasured))),
+            None => SystemPart { about: t!("sys.update_cache.locked"), ..part(PartKind::UpdateCache, None) },
         };
         update.path = Some(windows.join("SoftwareDistribution\\Download"));
         unmeasured -= update.size.unwrap_or(0);
         if update.size != Some(0) {
             parts.push(update);
         }
-        parts.push(SystemPart {
-            path: Some(drive_root.join("System Volume Information")),
-            ..part(PartKind::RestorePoints, RESTORE_POINTS, None)
-        });
-        parts.push(SystemPart { path: Some(windows.join("WinSxS")), ..part(PartKind::ComponentStore, COMPONENT_STORE, None) });
+        parts.push(SystemPart { path: Some(drive_root.join("System Volume Information")), ..part(PartKind::RestorePoints, None) });
+        parts.push(SystemPart { path: Some(windows.join("WinSxS")), ..part(PartKind::ComponentStore, None) });
     }
     if unmeasured > 0 {
-        parts.push(part(PartKind::NotMeasured, NOT_MEASURED, Some(unmeasured)));
+        parts.push(part(PartKind::NotMeasured, Some(unmeasured)));
     }
     parts.sort_by_key(|p| (p.size.is_none(), std::cmp::Reverse(p.size)));
     parts

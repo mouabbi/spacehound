@@ -5,19 +5,23 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde::Serialize;
-use spacehound_core::apps::INSTALLED_TAG;
+use spacehound_core::apps::installed_tag;
 use spacehound_core::categories::{CategoryId, Tier};
-use spacehound_core::classify::{Label, Usage, UsageKind, Verdict, after_tag, age, classify, now_ms};
+use spacehound_core::classify::{Label, Usage, UsageKind, Verdict, after_tag, classify, now_ms};
 use spacehound_core::developer::DiskKind;
 use spacehound_core::drives::{Drive, DriveKind, Space};
 use spacehound_core::format::{capacity, gb, pct, size};
 use spacehound_core::history::{Estimate, progress_words};
 use spacehound_core::paths::{name, relative};
 use spacehound_core::recycle;
+use spacehound_core::saved;
 use spacehound_core::scan::{Item, Phase};
 use spacehound_core::system_data::{PartKind, SystemPart, breakdown};
+use spacehound_core::{i18n, t, tn};
 
+use super::find::{Kind, Sort, id_of};
 use super::{CulpritState, Engine, Fix, MAX_ROWS, Note, Target, Tool, capitalize};
+use crate::settings::{Theme, languages};
 
 #[derive(Serialize)]
 pub struct View {
@@ -36,8 +40,12 @@ pub struct View {
     /// "431.0 GB used of 512 GB · 81.0 GB free · NTFS · system drive".
     pub subtitle: String,
     pub scanning: bool,
-    /// "Measuring · 38 GB of about 214 GB · 12s · about 40s left".
+    /// "Measuring · 38 GB of about 214 GB · 12s · about 40s left", after
+    /// "Results from 2 hours ago · refreshing" while a kept scan is shown.
     pub progress: String,
+    /// The scan on screen was kept from an earlier run: "Results from 2 hours
+    /// ago · refreshing". Nothing can be removed or picked until it is fresh.
+    pub kept: Option<String>,
     /// Path being measured right now.
     pub current: String,
     /// Folders this account may not read.
@@ -57,6 +65,8 @@ pub struct View {
     pub busy_path: String,
     /// True when removing and clearing may start.
     pub can_act: bool,
+    /// True when items may go in the basket.
+    pub can_pick: bool,
     pub note: Option<Note>,
     /// "~3.2 GB cleared this session".
     pub freed: Option<String>,
@@ -69,6 +79,41 @@ pub struct View {
     /// What the last basket did.
     pub result: Option<ResultView>,
     pub detail: Detail,
+    pub settings: SettingsView,
+}
+
+#[derive(Serialize)]
+pub struct SettingsView {
+    pub theme: Theme,
+    pub language: String,
+    pub languages: Vec<Choice>,
+    /// The first-run tour is due: it was never closed.
+    pub tour: bool,
+}
+
+/// One choice in a menu: what the window sends back, and what it shows.
+#[derive(Serialize)]
+pub struct Choice {
+    pub id: String,
+    pub label: &'static str,
+}
+
+/// The search, order and kinds above the item list.
+#[derive(Serialize)]
+pub struct FindView {
+    pub query: String,
+    pub sort: Sort,
+    pub sorts: Vec<Choice>,
+    pub kinds: Vec<KindView>,
+    /// Some items may be left out.
+    pub narrows: bool,
+}
+
+#[derive(Serialize)]
+pub struct KindView {
+    pub id: Kind,
+    pub label: &'static str,
+    pub on: bool,
 }
 
 #[derive(Serialize)]
@@ -164,11 +209,14 @@ pub struct Detail {
     pub items: Vec<ItemView>,
     /// "… and 12 smaller".
     pub more: Option<String>,
+    /// The same for the map's note: "not shown: 12 smaller".
+    pub not_shown: Option<String>,
     pub empty: Option<String>,
     /// Path of the item shown open.
     pub focus: Option<String>,
-    /// The All / Junk & unused filter applies to this list.
+    /// The All / Junk & unused filter, the search and the order apply to this list.
     pub filters: bool,
+    pub find: FindView,
     /// What System data is made of, shown instead of its items.
     pub system: Option<Vec<PartView>>,
     /// Developer quick wins, above the developer tools.
@@ -260,6 +308,8 @@ pub struct ItemView {
     /// The folder it is in, shortened; empty when obvious.
     pub place: String,
     pub size: String,
+    /// The size in bytes, for the map.
+    pub bytes: u64,
     /// Share of what is on screen.
     pub pct: String,
     pub dir: bool,
@@ -328,9 +378,9 @@ fn tag(verdict: Verdict) -> &'static str {
 /// What a tier means, for the tooltip on its tag.
 fn tier_about(tier: Tier) -> &'static str {
     match tier {
-        Tier::Safe => "Rebuilds itself or was already deleted · clearing it loses nothing",
-        Tier::Review => "Some of it can go, some you still need · look before you remove anything here",
-        Tier::Keep => "Usually worth keeping · remove something only when you are sure",
+        Tier::Safe => t!("tier.safe.about"),
+        Tier::Review => t!("tier.review.about"),
+        Tier::Keep => t!("tier.keep.about"),
     }
 }
 
@@ -349,7 +399,7 @@ fn reason_beside(label: Label, bare: Label, usage: Option<&Usage>, now: i64) -> 
         return bare.reason;
     }
     let since = now - u.at;
-    let dated = [u.text(now), format!("{} in {}", u.kind.not_verb(), age(since))];
+    let dated = [u.text(now), u.kind.not_since(since)];
     // Only the date decided; anything else (a screen capture) still says something.
     if dated.contains(&label.reason) { String::new() } else { label.reason }
 }
@@ -378,7 +428,7 @@ struct Words {
 fn words(label: Label, bare: Label, usage: Option<&Usage>, why_not: Option<&str>, now: i64) -> Words {
     // An installed app is not "system": it is yours, and it goes with its uninstaller.
     let tag_text = label.tag();
-    let tag = if tag_text == INSTALLED_TAG { "app" } else { tag(label.verdict) };
+    let tag = if tag_text == installed_tag() { "app" } else { tag(label.verdict) };
     // Only the folder's own date is known until it is measured: say nothing rather than something wrong.
     let usage = usage.filter(|u| u.kind.telling());
     let reason = unless_said(reason_beside(label, bare, usage, now), why_not);
@@ -393,17 +443,17 @@ fn words(label: Label, bare: Label, usage: Option<&Usage>, why_not: Option<&str>
 
 /// "1 item", "3 items".
 fn items(count: usize) -> String {
-    if count == 1 { "1 item".into() } else { format!("{count} items") }
+    tn!("basket.items", count)
 }
 
 /// The Windows tools a part's shrink line names, as buttons.
 fn tools_for(shrink: Option<&str>) -> Vec<ToolView> {
     let shrink = shrink.unwrap_or_default();
     let mut tools = Vec::new();
-    if shrink.contains("Storage Sense") {
+    if shrink.contains(Tool::StorageSense.name()) {
         tools.push(Tool::StorageSense.into());
     }
-    if shrink.contains("Disk Cleanup") {
+    if shrink.contains(Tool::DiskCleanup.name()) {
         tools.push(Tool::DiskCleanup.into());
     }
     tools
@@ -413,8 +463,8 @@ fn part_view(part: SystemPart, whole: u64) -> PartView {
     let (size_text, known) = match part.size {
         Some(bytes) => (size(bytes), true),
         // Hard links make the component store look bigger than it is: it has a size, it is just not added up.
-        None if part.kind == PartKind::ComponentStore => ("not added up".to_string(), false),
-        None => ("size needs administrator".to_string(), false),
+        None if part.kind == PartKind::ComponentStore => (t!("desk.not_added_up").to_string(), false),
+        None => (t!("desk.size_needs_admin").to_string(), false),
     };
     PartView {
         name: part.name,
@@ -429,9 +479,9 @@ fn part_view(part: SystemPart, whole: u64) -> PartView {
 
 fn safe_label(ids: &[CategoryId]) -> &'static str {
     match ids {
-        [CategoryId::Trash] => "Empty the Recycle Bin",
-        [CategoryId::Caches] => "Clear caches",
-        _ => "Clear caches & Recycle Bin",
+        [CategoryId::Trash] => t!("desk.empty_bin"),
+        [CategoryId::Caches] => t!("desk.clear_caches"),
+        _ => t!("desk.clear_both"),
     }
 }
 
@@ -441,11 +491,11 @@ fn drive_title(drive: &Drive) -> String {
 
 fn drive_tag(drive: &Drive) -> String {
     let kind = match drive.kind {
-        DriveKind::System => "system",
+        DriveKind::System => t!("tag.system"),
         DriveKind::Data => "",
-        DriveKind::Removable => "removable",
+        DriveKind::Removable => t!("drive.removable"),
     };
-    if drive.read_only { format!("{kind} read-only").trim().to_string() } else { kind.to_string() }
+    if drive.read_only { format!("{kind} {}", t!("drive.read_only")).trim().to_string() } else { kind.to_string() }
 }
 
 impl Engine {
@@ -453,7 +503,8 @@ impl Engine {
     pub fn view(&self) -> View {
         let current = self.drives.get(self.drive);
         let space = self.space_now();
-        let scanning = self.scan.phase != Phase::Done && current.is_some();
+        let scanning = !self.fresh() && current.is_some();
+        let kept = self.refresh.as_ref().map(|r| capitalize(&r.kept.refreshing_words(saved::now_ms())));
         let whole = if space.total > 0 { space.total } else { self.scan.sizes.iter().sum() };
         let look_only = self.layout.as_ref().and_then(|l| l.look_only.clone()).map(|why| super::capitalize(&why) + ".");
         let safe_ids = if self.busy() { Vec::new() } else { self.safe_ids() };
@@ -463,27 +514,24 @@ impl Engine {
             dry_run: self.dry_run,
             dry_run_forced: self.dry_run_forced,
             dry_run_text: (self.dry_run && !self.demo).then(|| {
-                let off = if self.dry_run_forced {
-                    "It stays on until spacehound is restarted without --dry-run."
-                } else {
-                    "Turn it off in the sidebar to clean for real."
-                };
-                format!("Dry run · nothing is deleted or moved. {off}")
+                let off = if self.dry_run_forced { t!("desk.dry_stays_on") } else { t!("desk.dry_turn_off") };
+                format!("{} {off}", t!("desk.dry_banner"))
             }),
             version: env!("CARGO_PKG_VERSION"),
             drives: self.drives.iter().enumerate().map(|(i, d)| self.drive_view(d, i == self.drive)).collect(),
             drive: current.map(|d| d.id.clone()),
             title: match current {
-                Some(d) if space.total > 0 => format!("{} is {} full", d.name, pct(space.used, space.total)),
-                Some(d) => format!("Looking at {}…", d.name),
-                None => "No drives found".into(),
+                Some(d) if space.total > 0 => t!("desk.drive_full", drive = d.name, pct = pct(space.used, space.total)),
+                Some(d) => t!("desk.looking_at", drive = d.name),
+                None => t!("desk.no_drives").into(),
             },
             subtitle: match current {
                 Some(d) if space.total > 0 => {
                     let bin = self.scan.size(CategoryId::Trash);
                     // Space that only comes back once the bin is emptied, beside the free space it is not part of.
-                    let bin = if bin >= 1_000_000 { format!(" · {} in the Recycle Bin", size(bin)) } else { String::new() };
-                    format!("{} used of {} · {} free{bin} · {}", gb(space.used), capacity(space.total), gb(space.available), d.detail())
+                    let bin = if bin >= 1_000_000 { format!(" · {}", t!("desk.in_bin", size = size(bin))) } else { String::new() };
+                    let used = t!("desk.used_of", used = gb(space.used), total = capacity(space.total), free = gb(space.available));
+                    format!("{used}{bin} · {}", d.detail())
                 }
                 Some(d) => d.detail(),
                 None => String::new(),
@@ -491,18 +539,26 @@ impl Engine {
             scanning,
             progress: if scanning {
                 let time = self.scan_started.elapsed();
-                progress(self.scan.measured, space.used, time, self.scan.estimate(time))
+                // While a kept scan is shown, the fresh one's progress follows what it says.
+                let live = self.refresh.as_ref().map_or(&self.scan, |r| &r.live);
+                match &kept {
+                    Some(kept) => {
+                        format!("{kept} · {}", progress_words(live.measured, space.used, time, live.estimate(time).as_ref()).line())
+                    }
+                    None => progress(live.measured, space.used, time, live.estimate(time)),
+                }
             } else {
                 String::new()
             },
-            current: if scanning { self.short(Path::new(&self.scan.current)) } else { String::new() },
+            current: match &self.refresh {
+                Some(r) => self.short(Path::new(&r.live.current)),
+                None if scanning => self.short(Path::new(&self.scan.current)),
+                None => String::new(),
+            },
+            kept,
             unreadable: (!scanning && !self.scan.blocked.is_empty()).then(|| {
                 let count = self.scan.blocked.len();
-                if self.elevated {
-                    format!("{count} folders unreadable, even as administrator · Windows keeps them to itself")
-                } else {
-                    format!("{count} folders unreadable · run as administrator to include them")
-                }
+                if self.elevated { tn!("desk.unreadable_admin", count) } else { capitalize(&tn!("ui.unreadable_admin", count)) }
             }),
             look_only: look_only.clone(),
             categories: CategoryId::ALL
@@ -511,7 +567,7 @@ impl Engine {
                     let info = id.info();
                     CategoryView {
                         id,
-                        name: info.name,
+                        name: info.name(),
                         color: hex(info.color),
                         size: gb(self.scan.size(id)),
                         share: share(self.scan.size(id), whole),
@@ -521,7 +577,7 @@ impl Engine {
                 })
                 .collect(),
             free_share: share(space.available, whole),
-            free_text: format!("Free {}", gb(space.available)),
+            free_text: t!("desk.free", size = gb(space.available)),
             safe: (!safe_ids.is_empty()).then(|| SafeView {
                 total: gb(safe_ids.iter().map(|id| self.scan.size(*id)).sum()),
                 label: safe_label(&safe_ids),
@@ -530,9 +586,9 @@ impl Engine {
             safe_text: if look_only.is_some() || !safe_ids.is_empty() || self.busy() {
                 None
             } else if scanning {
-                Some("Looking for space you can get back…".into())
+                Some(capitalize(t!("ui.looking_for_space")))
             } else {
-                Some("Nothing left that is safe to clear".into())
+                Some(capitalize(t!("ui.nothing_safe")))
             },
             busy: self.busy_text(),
             busy_path: match (&self.clearing, &self.batch) {
@@ -541,8 +597,9 @@ impl Engine {
                 _ => String::new(),
             },
             can_act: !scanning && !self.busy(),
+            can_pick: !self.busy() && self.refresh.is_none(),
             note: self.note.clone(),
-            freed: (self.freed > 0).then(|| format!("~{} cleared this session", gb(self.freed))),
+            freed: (self.freed > 0).then(|| t!("ui.cleared_session", size = gb(self.freed))),
             can_elevate: !self.elevated && !self.demo,
             bin: self.bin_view(),
             basket: (!self.basket.is_empty()).then(|| BasketView {
@@ -559,16 +616,23 @@ impl Engine {
                 notice: r.notice.clone(),
             }),
             detail: self.detail(),
+            settings: SettingsView {
+                theme: self.settings.theme,
+                // The language spoken now, which is Windows' own until one is chosen.
+                language: i18n::current().id().to_string(),
+                languages: languages().map(|(id, name)| Choice { id: id.to_string(), label: name }).collect(),
+                tour: !self.settings.toured,
+            },
         }
     }
 
     /// "13.3 GB is in the Recycle Bin · empty it to get the space back".
     fn bin_words(&self) -> String {
-        format!("{} is in the Recycle Bin · empty it to get the space back", size(self.scan.size(CategoryId::Trash)))
+        t!("desk.bin_words", size = size(self.scan.size(CategoryId::Trash)))
     }
 
     fn can_empty_bin(&self) -> bool {
-        !self.busy() && self.scan.phase == Phase::Done && self.can_clear(CategoryId::Trash)
+        !self.busy() && self.fresh() && self.can_clear(CategoryId::Trash)
     }
 
     /// Said once something went to the Recycle Bin and until it is emptied:
@@ -578,12 +642,15 @@ impl Engine {
             .then(|| BinView { text: self.bin_words(), can_empty: self.can_empty_bin() })
     }
 
-    /// The drive's space as the scan last saw it, else as the drive list read it.
+    /// The drive's space as the scan last saw it, else as the drive list read
+    /// it. A scan kept from an earlier run saw it as it was then: the drive
+    /// list's is newer.
     pub(super) fn space_now(&self) -> Space {
-        if self.scan.space.total > 0 {
+        let listed = self.drives.get(self.drive).and_then(|d| self.spaces.get(&d.id)).copied().filter(|s| s.total > 0);
+        if self.scan.space.total > 0 && !(self.refresh.is_some() && listed.is_some()) {
             return self.scan.space;
         }
-        self.drives.get(self.drive).and_then(|d| self.spaces.get(&d.id)).copied().unwrap_or_default()
+        listed.unwrap_or(self.scan.space)
     }
 
     fn drive_view(&self, drive: &Drive, current: bool) -> DriveView {
@@ -593,9 +660,9 @@ impl Engine {
             title: drive_title(drive),
             tag: drive_tag(drive),
             usage: if space.total > 0 {
-                format!("{} of {} · {} free", whole_gb(space.used), capacity(space.total), capacity(space.available))
+                t!("desk.drive_usage", used = whole_gb(space.used), total = capacity(space.total), free = capacity(space.available))
             } else {
-                "size unknown".into()
+                t!("desk.size_unknown").into()
             },
             share: share(space.used, space.total),
             current,
@@ -603,19 +670,20 @@ impl Engine {
     }
 
     fn busy_text(&self) -> Option<String> {
-        let pretend = if self.dry_run && !self.demo { " (dry run)" } else { "" };
+        let pretend = if self.dry_run && !self.demo { format!(" {}", t!("mode.dry_marker")) } else { String::new() };
         if let Some(path) = &self.removing {
-            let verb = if self.removing_for_good { "Deleting" } else { "Moving to the Recycle Bin:" };
-            return Some(format!("{verb} {}…{pretend}", self.display_name(path)));
+            let name = self.display_name(path);
+            let doing = if self.removing_for_good { t!("desk.deleting", name = name) } else { t!("desk.moving_to_bin", name = name) };
+            return Some(format!("{doing}{pretend}"));
         }
         if let Some(batch) = &self.batch {
             let at = (batch.done + 1).min(batch.total);
-            return Some(format!("Removing {at} of {} · {}…{pretend}", batch.total, name(&batch.current)));
+            return Some(t!("desk.removing_n", at = at, total = batch.total, name = name(&batch.current)) + &pretend);
         }
         let clearing = self.clearing.as_ref()?;
         let doing = match clearing.left.first() {
-            Some(CategoryId::Trash) => "Emptying the Recycle Bin…",
-            _ => "Clearing caches…",
+            Some(CategoryId::Trash) => t!("desk.emptying_bin"),
+            _ => t!("desk.clearing_caches"),
         };
         Some(format!("{doing}{pretend}"))
     }
@@ -638,39 +706,60 @@ impl Engine {
         let (junk, unused) = self.reclaimable();
         let total = self.space_now().total;
         let count = all.len();
+        let narrows = self.find.narrows();
         Detail {
             category: id,
-            name: info.name,
+            name: info.name(),
             color: hex(info.color),
             tier: info.tier.label(),
             tier_kind: info.tier,
             tier_about: tier_about(info.tier),
             crumbs: self.stack.iter().enumerate().map(|(i, l)| self.crumb_name(i, &l.path)).collect(),
-            about: self.stack.last().map(|l| self.short(&l.path)).unwrap_or_else(|| info.blurb.to_string()),
+            about: self.stack.last().map(|l| self.short(&l.path)).unwrap_or_else(|| info.blurb().to_string()),
             size: gb(scope),
-            share: if total > 0 { format!("about {} of the disk", pct(scope, total)) } else { "size of the disk unknown".into() },
+            share: if total > 0 { t!("ui.share", pct = pct(scope, total)) } else { capitalize(t!("ui.share_unknown")) },
             junk: (junk >= 1_000_000).then(|| size(junk)),
             unused: (unused >= 1_000_000).then(|| size(unused)),
             junk_only: self.junk_only,
             listing: self.listing,
-            clear: (self.stack.is_empty() && self.scan.phase == Phase::Done && self.can_clear(id) && !self.busy())
-                .then_some(safe_label(&[id])),
+            clear: (self.stack.is_empty() && self.fresh() && self.can_clear(id) && !self.busy()).then_some(safe_label(&[id])),
             count: match &system {
-                Some(parts) => format!("{} parts", parts.len()),
-                None => format!(
-                    "{count} {}{}{}",
-                    if count == 1 { "item" } else { "items" },
-                    if self.junk_only { " labelled junk or unused" } else { "" },
-                    if self.listing { " · measuring" } else { "" }
-                ),
+                Some(parts) => t!("desk.parts", n = parts.len()),
+                None => {
+                    // "3 of 42 items": what the search left of the list.
+                    let whole = if narrows { self.found(false).len() } else { count };
+                    let items = match (narrows, self.junk_only) {
+                        (true, true) => tn!("desk.shown_of_junk", whole, shown = count),
+                        (true, false) => tn!("ui.shown_of", whole, shown = count),
+                        (false, true) => tn!("ui.items_junk", whole),
+                        (false, false) => tn!("ui.items", whole),
+                    };
+                    if self.listing { format!("{items} · {}", t!("scan.measuring")) } else { items }
+                }
             },
-            more: (count > MAX_ROWS).then(|| format!("… and {} smaller", count - MAX_ROWS)),
+            // Past the limit come the smallest, unless the list is in another order.
+            more: (count > MAX_ROWS).then(|| {
+                let more = count - MAX_ROWS;
+                if self.find.sort == Sort::Size { tn!("desk.and_smaller", more) } else { tn!("desk.and_more", more) }
+            }),
+            not_shown: (count > MAX_ROWS).then(|| {
+                let more = count - MAX_ROWS;
+                if self.find.sort == Sort::Size { tn!("desk.not_shown_smaller", more) } else { tn!("desk.not_shown_more", more) }
+            }),
             empty: (entries.is_empty() && system.is_none()).then(|| self.empty_text()),
             focus: self.focus_path(&entries).map(|p| p.to_string_lossy().into_owned()),
             items: entries.iter().map(|item| self.item_view(item, scope)).collect(),
             filters: system.is_none(),
+            find: FindView {
+                query: self.find.query.clone(),
+                sort: self.find.sort,
+                sorts: Sort::ALL.into_iter().map(|s| Choice { id: id_of(&s), label: s.label() }).collect(),
+                kinds: Kind::ALL.into_iter().map(|k| KindView { id: k, label: k.label(), on: self.find.kinds.contains(&k) }).collect(),
+                narrows,
+            },
             system,
-            quick: self.quick_view(),
+            // Quick wins are not found by a search: they would be left out of it.
+            quick: if narrows { None } else { self.quick_view() },
         }
     }
 
@@ -716,8 +805,7 @@ impl Engine {
             .collect();
         let total: u64 = extras.wins.iter().map(|w| w.size).sum();
         let disk_bytes: u64 = extras.disks.iter().map(|d| d.size).sum();
-        let disks_title =
-            (!extras.disks.is_empty()).then(|| format!("WSL and Docker disks · they only shrink by hand · {}", gb(disk_bytes)));
+        let disks_title = (!extras.disks.is_empty()).then(|| t!("desk.disks_title", size = gb(disk_bytes)));
         let disks = extras
             .disks
             .iter()
@@ -726,13 +814,13 @@ impl Engine {
                 path: self.short(&d.path),
                 size: size(d.size),
                 kind: match d.kind {
-                    DiskKind::Wsl => "WSL disk",
-                    DiskKind::Docker => "Docker disk",
+                    DiskKind::Wsl => t!("desk.wsl_disk"),
+                    DiskKind::Docker => t!("desk.docker_disk"),
                 },
                 steps: d.steps.clone(),
             })
             .collect();
-        let title = if folders.is_empty() { String::new() } else { format!("Project folders that rebuild · {}", gb(total)) };
+        let title = if folders.is_empty() { String::new() } else { t!("desk.quick_title", size = gb(total)) };
         Some(QuickView { title, folders, disks_title, disks })
     }
 
@@ -746,7 +834,7 @@ impl Engine {
         let words = words(label, bare, used, why_not.as_deref(), now);
         let for_good = self.deletes_for_good(&item.path, self.selected);
         let fix = why_not.as_deref().and_then(|why| self.fix_for(item, why)).map(|fix| match fix {
-            Fix::Uninstall(_) => FixView { label: "Uninstall", uninstall: true, tool: None },
+            Fix::Uninstall(_) => FixView { label: t!("button.uninstall"), uninstall: true, tool: None },
             Fix::Open(tool) => FixView { label: tool.label(), uninstall: false, tool: Some(tool) },
         });
         let culprit = self.culprit_view(item);
@@ -760,6 +848,7 @@ impl Engine {
             name: self.display_name(&item.path),
             place,
             size: size(item.size),
+            bytes: item.size,
             pct: pct(item.size, scope),
             dir: item.dir,
             verdict,
@@ -774,7 +863,7 @@ impl Engine {
             pickable: why_not.is_none(),
             picked: self.in_basket(&item.path),
             why_not,
-            remove_label: if for_good { "Delete for good" } else { "Move to Recycle Bin" },
+            remove_label: if for_good { t!("button.delete_for_good") } else { t!("button.to_bin") },
             for_good,
             removing: self.removing.as_ref() == Some(&item.path),
             fix,
@@ -818,30 +907,32 @@ impl Engine {
 
     fn empty_text(&self) -> String {
         let text = if self.listing {
-            "Measuring what is inside…"
+            t!("ui.measuring_inside")
         } else if self.layout.is_none() {
-            "Looking at this drive…"
+            t!("ui.looking_at_drive")
+        } else if self.find.narrows() {
+            t!("desk.nothing_matches")
         } else if self.junk_only {
-            "Nothing here looks like junk."
+            t!("desk.nothing_junk")
         } else if self.scan.phase == Phase::Scanning && self.stack.is_empty() {
-            "Still measuring…"
+            t!("ui.still_measuring")
         } else if self.selected == CategoryId::System {
-            "Windows itself, restore points and anything this scan could not read. Windows manages it."
+            t!("desk.system_empty")
         } else if !self.stack.is_empty() {
-            "Empty, or could not be read."
+            t!("desk.empty_folder")
         } else if self.scan.size(self.selected) < 1_000_000 {
-            "Nothing here."
+            t!("desk.nothing_here")
         } else {
-            "Nothing large enough to list."
+            t!("desk.nothing_large")
         };
-        text.into()
+        capitalize(text)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spacehound_core::apps::{INSTALLED_REASON, INSTALLED_REFUSAL, InstalledApp, InstalledApps};
+    use spacehound_core::apps::{InstalledApp, InstalledApps, installed_reason, installed_refusal};
     use spacehound_core::classify::{UsageKind, classify_with};
     use spacehound_core::history::{self, PastScan};
     use std::path::PathBuf;
@@ -930,13 +1021,13 @@ mod tests {
         let folder = r"C:\Users\mo\AppData\Local\CapCut";
         let apps = InstalledApps::new(vec![InstalledApp { name: "CapCut".into(), folder: PathBuf::from(folder), uninstall: None }]);
         let old = Some(Usage { at: now - 800 * DAY, kind: UsageKind::Changed });
-        let w = card_words(folder, old, &apps, Some(INSTALLED_REFUSAL));
+        let w = card_words(folder, old, &apps, Some(installed_refusal()));
         assert_eq!((w.tag, w.tag_text), ("app", "installed app"));
         assert_eq!(w.reason, "", "the Can't remove line says it");
         assert_eq!(w.used.as_deref(), Some("changed 2 years ago"));
         // Without the refusal under it, the reason says it, after the tag.
         let w = card_words(folder, old, &apps, None);
-        assert_eq!(format!("{} · {}", w.tag_text, w.reason), INSTALLED_REASON);
+        assert_eq!(format!("{} · {}", w.tag_text, w.reason), installed_reason());
         // Its cache inside is labelled as usual.
         let w = card_words(&format!(r"{folder}\User Data\Cache"), old, &apps, None);
         assert_ne!(w.tag_text, "installed app");

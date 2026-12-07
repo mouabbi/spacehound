@@ -5,11 +5,12 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::apps::{INSTALLED_REASON, INSTALLED_TAG, INSTALLER_CACHE_REASON, InstalledApps, is_installer_cache};
+use crate::apps::{InstalledApps, installed_reason, installed_tag, installer_cache_reason, is_installer_cache};
 use crate::categories::CategoryId;
 use crate::layout::DRIVE_MANAGED;
 use crate::paths::{key, name};
 use crate::scan::Item;
+use crate::{t, tn};
 
 /// junk:   rebuilds by itself or is a leftover; removing it loses nothing.
 /// unused: probably not needed any more; your call.
@@ -43,21 +44,23 @@ pub enum UsageKind {
 }
 
 impl UsageKind {
-    /// "opened", "app opened", "changed": for "opened 3 days ago".
-    pub fn verb(self) -> &'static str {
+    /// "opened 3 days ago", "app opened today", "changed 2 years ago": when
+    /// it was last used, `ms` ago.
+    pub fn since(self, ms: i64) -> String {
         match self {
-            UsageKind::Opened => "opened",
-            UsageKind::AppOpened => "app opened",
-            UsageKind::Changed | UsageKind::FolderOnly => "changed",
+            UsageKind::Opened => t!("usage.opened", ago = ago(ms)),
+            UsageKind::AppOpened => t!("usage.app_opened", ago = ago(ms)),
+            UsageKind::Changed | UsageKind::FolderOnly => t!("usage.changed", ago = ago(ms)),
         }
     }
 
-    /// "not opened", "app not opened", "not touched": for "not touched in 2 years".
-    pub fn not_verb(self) -> &'static str {
+    /// "not opened in 1 year", "not touched in 2 years": how long it has
+    /// gone unused, `ms` long.
+    pub fn not_since(self, ms: i64) -> String {
         match self {
-            UsageKind::Opened => "not opened",
-            UsageKind::AppOpened => "app not opened",
-            UsageKind::Changed | UsageKind::FolderOnly => "not touched",
+            UsageKind::Opened => t!("usage.not_opened", age = age(ms)),
+            UsageKind::AppOpened => t!("usage.app_not_opened", age = age(ms)),
+            UsageKind::Changed | UsageKind::FolderOnly => t!("usage.not_touched", age = age(ms)),
         }
     }
 
@@ -77,7 +80,7 @@ pub struct Usage {
 impl Usage {
     /// "app opened 3 days ago", "changed today".
     pub fn text(&self, now: i64) -> String {
-        format!("{} {}", self.kind.verb(), ago(now - self.at))
+        self.kind.since(now - self.at)
     }
 }
 
@@ -94,10 +97,10 @@ impl Label {
     /// installed in AppData is not Windows': it is yours to uninstall.
     pub fn tag(&self) -> &'static str {
         match self.verdict {
-            Verdict::System if self.reason == INSTALLED_REASON => INSTALLED_TAG,
-            Verdict::Junk => "junk",
-            Verdict::Unused => "unused",
-            Verdict::System => "system",
+            Verdict::System if self.reason == installed_reason() => installed_tag(),
+            Verdict::Junk => t!("tag.junk"),
+            Verdict::Unused => t!("tag.unused"),
+            Verdict::System => t!("tag.system"),
             Verdict::Yours => "",
         }
     }
@@ -119,40 +122,38 @@ pub fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
-/// "3 days", "7 months", "2 years".
+/// "3 days", "7 months", "2 years"; "today" under a day.
 pub fn age(ms: i64) -> String {
     let days = ms.max(0) / DAY;
     if days < 1 {
-        return "today".into();
+        return t!("time.today").into();
     }
-    let plural = |n: i64, unit: &str| format!("{n} {unit}{}", if n == 1 { "" } else { "s" });
     if days < 30 {
-        return plural(days, "day");
+        return tn!("time.days", days);
     }
     let months = (days as f64 / 30.4) as i64;
     if months < 12 {
-        return plural(months, "month");
+        return tn!("time.months", months);
     }
-    plural(days / 365, "year")
+    tn!("time.years", days / 365)
 }
 
 /// "today", "3 days ago".
 pub fn ago(ms: i64) -> String {
-    let text = age(ms);
-    if text == "today" { text } else { format!("{text} ago") }
+    if ms.max(0) < DAY { t!("time.today").into() } else { t!("time.ago", age = age(ms)) }
 }
 
 /// Compact age for a column: "3d", "7mo", "2y".
 pub fn short_age(ms: i64) -> String {
     let days = ms.max(0) / DAY;
     if days < 1 {
-        "today".into()
+        t!("time.short.today").into()
     } else if days < 30 {
-        format!("{days}d")
+        t!("time.short.days", n = days)
     } else if days < 365 {
-        format!("{}mo", (days as f64 / 30.4) as i64)
+        t!("time.short.months", n = (days as f64 / 30.4) as i64)
     } else {
-        format!("{}y", days / 365)
+        tn!("time.short.years", days / 365)
     }
 }
 
@@ -196,24 +197,29 @@ fn is_screen_capture(lower_name: &str) -> bool {
 fn system_reason(p: &str) -> &'static str {
     let ends = |s: &str| p.ends_with(s);
     if ends("\\hiberfil.sys") {
-        "hibernation file · powercfg /h off (as administrator) removes it"
+        t!("reason.hiberfil")
     } else if ends("\\pagefile.sys") {
-        "page file · windows sizes it itself"
+        t!("reason.pagefile")
     } else if ends("\\swapfile.sys") {
-        "swap file for store apps · windows manages it"
+        t!("reason.swapfile")
     } else if ends("\\windows.old") {
-        "previous windows install · settings › system › storage › temporary files removes it"
+        t!("reason.windows_old")
     } else if ends("\\$windows.~bt") || ends("\\$windows.~ws") || ends("\\$getcurrent") {
-        "leftovers from a windows upgrade · disk cleanup removes them"
+        t!("reason.upgrade_leftovers")
     } else if p.contains("\\dumpstack.log") {
-        "crash log · windows manages it"
+        t!("reason.crash_log")
     } else if p.contains("\\users\\") {
-        "another account on this pc · sign in as them to clean it up"
+        t!("reason.other_account")
     } else if p.contains("\\ntuser") {
-        "your account's settings · windows needs it"
+        t!("reason.account_settings")
     } else {
-        "managed by windows"
+        t!("reason.managed_by_windows")
     }
+}
+
+/// The label's reason for a program in Program Files or AppData\Local\Programs.
+pub fn program_reason() -> &'static str {
+    t!("reason.installed_program")
 }
 
 /// Program Files and Store app folders at the top of any drive, and
@@ -223,11 +229,7 @@ fn drive_managed(p: &str) -> Option<&'static str> {
     let top = rest.split('\\').next()?;
     // The first two are Program Files and Program Files (x86).
     let i = DRIVE_MANAGED.iter().position(|d| d.eq_ignore_ascii_case(top))?;
-    Some(if i < 2 {
-        "installed program · uninstall it in settings › apps"
-    } else {
-        "store apps · windows manages them; move or uninstall them in settings › apps"
-    })
+    Some(if i < 2 { program_reason() } else { t!("reason.store_apps") })
 }
 
 /// Decides what an item probably is, knowing the apps installed on this PC.
@@ -243,25 +245,24 @@ pub fn classify_with(item: &Item, category: CategoryId, usage: Option<&Usage>, n
     // A folder's own date alone says nothing about what is inside.
     let usage = usage.filter(|u| u.kind.telling());
     let since = usage.map(|u| now - u.at);
-    let verb = |u: &Usage| u.kind.not_verb();
     let untouched = match (usage, since) {
-        (Some(u), Some(s)) if s > 30 * DAY => format!(" · {} in {}", verb(u), age(s)),
+        (Some(u), Some(s)) if s > 30 * DAY => format!(" · {}", u.kind.not_since(s)),
         _ => String::new(),
     };
 
     match category {
         CategoryId::System => return label(Verdict::System, drive_managed(&p).unwrap_or_else(|| system_reason(&p))),
-        CategoryId::Trash => return label(Verdict::Junk, "already in the recycle bin"),
+        CategoryId::Trash => return label(Verdict::Junk, t!("reason.in_trash")),
         CategoryId::Caches if p.contains("\\temp\\") || p.ends_with("\\temp") => {
-            return label(Verdict::Junk, "temporary file · safe to delete when no app is using it");
+            return label(Verdict::Junk, t!("reason.temp"));
         }
         CategoryId::Caches if lower == "logs" || lower == "log" => {
-            return label(Verdict::Junk, "logs · apps write new ones as they run");
+            return label(Verdict::Junk, t!("reason.logs"));
         }
         CategoryId::Caches if lower == "crashdumps" || lower == "reports" || ext == "dmp" => {
-            return label(Verdict::Junk, "crash reports · only useful to the app's makers");
+            return label(Verdict::Junk, t!("reason.crash_reports"));
         }
-        CategoryId::Caches => return label(Verdict::Junk, "cache · apps rebuild it when they need it"),
+        CategoryId::Caches => return label(Verdict::Junk, t!("reason.cache")),
         _ => {}
     }
     if let Some(reason) = drive_managed(&p) {
@@ -270,101 +271,101 @@ pub fn classify_with(item: &Item, category: CategoryId, usage: Option<&Usage>, n
     // Before the installed apps, whose words would repeat the refusal these
     // folders get as a whole: everything in them is an installed program.
     if p.contains("\\program files\\") || p.contains("\\program files (x86)\\") || p.contains("\\appdata\\local\\programs\\") {
-        return label(Verdict::System, "installed program · uninstall it in settings › apps");
+        return label(Verdict::System, program_reason());
     }
     // Installers run their own copy there again to repair or uninstall.
     if is_installer_cache(&p) {
-        return label(Verdict::System, INSTALLER_CACHE_REASON);
+        return label(Verdict::System, installer_cache_reason());
     }
     // An app installed in AppData (CapCut, Discord) goes with its uninstaller;
     // what is inside it, like its cache, is labelled as usual. A folder that
     // only holds apps is not one: its refusal says why it stays.
     if item.dir && apps.app_at(&p).is_some() {
-        return label(Verdict::System, INSTALLED_REASON);
+        return label(Verdict::System, installed_reason());
     }
 
     // Things that rebuild themselves.
     if lower == "node_modules" {
-        return label(Verdict::Junk, format!("rebuilds with npm install{untouched}"));
+        return label(Verdict::Junk, format!("{}{untouched}", t!("reason.node_modules")));
     }
     if BUILD_CACHES.contains(&lower.as_str()) && item.dir {
-        return label(Verdict::Junk, format!("build cache · rebuilds itself{untouched}"));
+        return label(Verdict::Junk, format!("{}{untouched}", t!("reason.build_cache")));
     }
     if p.contains("\\.cargo\\registry\\") || p.ends_with("\\.cargo\\registry") {
-        return label(Verdict::Junk, "cargo's download cache · fetched again when needed");
+        return label(Verdict::Junk, t!("reason.cargo_registry"));
     }
     // Projects hard-link their packages from it: deleting it frees little
     // while they still use it, and pnpm knows which ones no project uses.
     if p.ends_with("\\pnpm\\store") || p.contains("\\pnpm\\store\\") || lower == ".pnpm-store" || p.contains("\\.pnpm-store\\") {
-        return label(Verdict::System, "pnpm's package store · pnpm store prune removes what no project uses");
+        return label(Verdict::System, t!("reason.pnpm_store"));
     }
     if p.contains("\\.nuget\\packages") {
-        return label(Verdict::Junk, "nuget package cache · restored on the next build");
+        return label(Verdict::Junk, t!("reason.nuget"));
     }
     if p.contains("\\steamapps\\shadercache") {
-        return label(Verdict::Junk, "shader cache · steam rebuilds it");
+        return label(Verdict::Junk, t!("reason.shader_cache"));
     }
 
     // Installers and leftovers.
     if !item.dir && INSTALLERS.contains(&ext) {
-        return label(Verdict::Junk, format!("installer · not needed once installed{untouched}"));
+        return label(Verdict::Junk, format!("{}{untouched}", t!("reason.installer")));
     }
     if !item.dir && ext == "exe" && p.contains("\\downloads\\") && (lower.contains("setup") || lower.contains("install")) {
-        return label(Verdict::Junk, format!("installer · not needed once installed{untouched}"));
+        return label(Verdict::Junk, format!("{}{untouched}", t!("reason.installer")));
     }
 
     // Things a tool owns; deleting them by hand breaks the tool.
     if p.contains("\\docker\\wsl") || lower == "docker_data.vhdx" {
-        return label(Verdict::System, "docker's disk · shrink it with docker system prune");
+        return label(Verdict::System, t!("reason.docker"));
     }
     if ext == "vhdx" && p.contains("\\packages\\") {
-        return label(Verdict::System, "a wsl linux disk · wsl --unregister removes the distro, or clean inside linux");
+        return label(Verdict::System, t!("reason.wsl_disk"));
     }
     if matches!(ext, "vhdx" | "vhd" | "vmdk" | "qcow2") && !item.dir {
-        return label(Verdict::System, "virtual machine disk · remove it from the app that made it");
+        return label(Verdict::System, t!("reason.vm_disk"));
     }
     if p.contains("\\.ollama\\models") {
-        return label(Verdict::System, "local ai models · remove with ollama rm");
+        return label(Verdict::System, t!("reason.ollama"));
     }
     if p.contains("\\scoop\\apps") || p.contains("\\scoop\\cache") {
-        return label(Verdict::System, "scoop manages this · scoop cleanup * removes old versions");
+        return label(Verdict::System, t!("reason.scoop"));
     }
     if p.contains("\\.rustup\\toolchains") {
-        return label(Verdict::System, "rustup manages this · rustup toolchain uninstall removes one");
+        return label(Verdict::System, t!("reason.rustup"));
     }
     if p.contains("\\appdata\\local\\packages\\") {
-        return label(Verdict::System, "store app data · reset or uninstall the app in settings › apps");
+        return label(Verdict::System, t!("reason.store_app_data"));
     }
 
     // Probably not needed, but yours to decide.
     if matches!(lower.as_str(), "target" | "dist" | "build" | "out" | "obj") && item.dir && p.matches('\\').count() > 3 {
-        return label(Verdict::Unused, format!("build output · rebuilds from source{untouched}"));
+        return label(Verdict::Unused, format!("{}{untouched}", t!("reason.build_output")));
     }
     if matches!(lower.as_str(), ".venv" | "venv" | "env") && item.dir {
-        return label(Verdict::Unused, format!("python environment · recreate with pip install{untouched}"));
+        return label(Verdict::Unused, format!("{}{untouched}", t!("reason.python_env")));
     }
     if p.contains("\\apple\\mobilesync\\backup") {
-        return label(Verdict::Unused, format!("iphone or ipad backup{untouched}"));
+        return label(Verdict::Unused, format!("{}{untouched}", t!("reason.iphone_backup")));
     }
     if !item.dir && ARCHIVES.contains(&ext) && p.contains("\\downloads\\") {
-        return label(Verdict::Unused, format!("downloaded archive{untouched}"));
+        return label(Verdict::Unused, format!("{}{untouched}", t!("reason.archive")));
     }
     if let Some(s) = since
         && is_screen_capture(&lower)
         && s > 14 * DAY
     {
-        return label(Verdict::Unused, format!("screen capture from {}", ago(s)));
+        return label(Verdict::Unused, t!("reason.screen_capture", ago = ago(s)));
     }
 
     // Nothing about the name says junk; fall back to how long it has sat there.
     if let (Some(u), Some(s)) = (usage, since) {
         if s > 365 * DAY {
-            return label(Verdict::Unused, format!("{} in {}", verb(u), age(s)));
+            return label(Verdict::Unused, u.kind.not_since(s));
         }
         if s > 180 * DAY && (category == CategoryId::Videos || p.contains("\\downloads\\")) {
-            return label(Verdict::Unused, format!("{} in {}", verb(u), age(s)));
+            return label(Verdict::Unused, u.kind.not_since(s));
         }
-        return label(Verdict::Yours, format!("{} {}", u.kind.verb(), ago(s)));
+        return label(Verdict::Yours, u.kind.since(s));
     }
     label(Verdict::Yours, "")
 }
@@ -403,7 +404,7 @@ mod tests {
     fn says_what_a_cache_holds() {
         use CategoryId::*;
         let reason = |path: &str, dir: bool| classify(&item(path, dir), Caches, None, now_ms()).reason;
-        assert_eq!(reason(r"C:\Users\mo\AppData\Roaming\Code\logs", true), "logs · apps write new ones as they run");
+        assert_eq!(reason(r"C:\Users\mo\AppData\Roaming\Code\logs", true), t!("reason.logs"));
         assert_eq!(
             reason(r"C:\Users\mo\AppData\Roaming\discord\Crashpad\reports", true),
             "crash reports · only useful to the app's makers"
@@ -473,7 +474,7 @@ mod tests {
         ]);
         let old = Usage { at: now_ms() - 800 * DAY, kind: UsageKind::Changed };
         let label = |path: &str, dir: bool| classify_with(&item(path, dir), CategoryId::Apps, Some(&old), now_ms(), &apps);
-        assert_eq!(label(&format!(r"{local}\CapCut"), true), Label { verdict: Verdict::System, reason: INSTALLED_REASON.into() });
+        assert_eq!(label(&format!(r"{local}\CapCut"), true), Label { verdict: Verdict::System, reason: installed_reason().into() });
         assert_eq!(label(&format!(r"{local}\CapCut"), true).tag(), "installed app");
         assert_eq!(label(&format!(r"{local}\CapCut\Apps"), true).verdict, Verdict::System);
         // The folder above, which holds it and more, is not the app.
@@ -491,10 +492,10 @@ mod tests {
         assert_eq!(tag(Verdict::Junk, "cache"), "junk");
         assert_eq!(tag(Verdict::Unused, ""), "unused");
         assert_eq!(tag(Verdict::System, "managed by windows"), "system");
-        assert_eq!(tag(Verdict::System, INSTALLED_REASON), "installed app");
+        assert_eq!(tag(Verdict::System, installed_reason()), "installed app");
         assert_eq!(tag(Verdict::Yours, "changed today"), "");
         // What the tag says is not said again beside it.
-        assert_eq!(after_tag(INSTALLED_REASON, "installed app"), "uninstall it in settings › apps or with its own uninstaller");
+        assert_eq!(after_tag(installed_reason(), "installed app"), "uninstall it in settings › apps or with its own uninstaller");
         assert_eq!(after_tag("cache · apps rebuild it", "junk"), "cache · apps rebuild it");
         assert_eq!(after_tag("installed app", "installed app"), "installed app");
         assert_eq!(after_tag(" · x", ""), " · x");
@@ -506,5 +507,36 @@ mod tests {
         assert_eq!(age(3 * DAY), "3 days");
         assert_eq!(age(220 * DAY), "7 months");
         assert_eq!(short_age(800 * DAY), "2y");
+        assert_eq!(ago(3 * DAY), "3 days ago");
+        assert_eq!(ago(0), "today");
+    }
+
+    #[test]
+    fn french_ages_and_reasons() {
+        crate::i18n::scoped(crate::i18n::Lang::Fr, || {
+            assert_eq!(age(0), "aujourd'hui");
+            assert_eq!(age(DAY), "1 jour");
+            assert_eq!(age(3 * DAY), "3 jours");
+            assert_eq!(age(220 * DAY), "7 mois");
+            assert_eq!(age(400 * DAY), "1 an");
+            assert_eq!(age(800 * DAY), "2 ans");
+            assert_eq!(ago(3 * DAY), "il y a 3 jours");
+            assert_eq!(ago(0), "aujourd'hui");
+            assert_eq!(short_age(3 * DAY), "3 j");
+            assert_eq!(short_age(800 * DAY), "2 ans");
+            assert_eq!(short_age(400 * DAY), "1 an");
+            assert_eq!(short_age(330 * DAY), "10 mois");
+            assert_eq!(short_age(0), "auj.");
+            let doc = item(r"C:\Users\mo\Documents\thesis", true);
+            let fresh = Usage { at: now_ms() - 2 * DAY, kind: UsageKind::Opened };
+            assert_eq!(classify(&doc, CategoryId::Documents, Some(&fresh), now_ms()).reason, "ouvert il y a 2 jours");
+            let old = Usage { at: now_ms() - 800 * DAY, kind: UsageKind::Changed };
+            let label = classify(&doc, CategoryId::Documents, Some(&old), now_ms());
+            assert_eq!((label.reason.as_str(), label.tag()), ("pas touché depuis 2 ans", "oublié"));
+            let modules = item(r"C:\Users\mo\code\app\node_modules", true);
+            let label = classify(&modules, CategoryId::Developer, Some(&old), now_ms());
+            assert_eq!(label.reason, "se recrée avec npm install · pas touché depuis 2 ans");
+            assert_eq!(label.tag(), "jetable");
+        });
     }
 }

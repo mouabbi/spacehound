@@ -21,6 +21,7 @@ use crate::categories::CategoryId;
 use crate::layout::{Env, Layout, Root};
 use crate::paths::{key, name, relative};
 use crate::sys::is_link;
+use crate::t;
 
 /// How far below an app's folder caches are looked for: deep enough for
 /// `Zoom\data\WebviewCacheX64\<id>\EBWebView\GPUCache`.
@@ -195,6 +196,26 @@ pub fn cache_kind(lower: &str, parent: &str, depth: usize, chromium: bool) -> Op
         "logs" | "log" if depth <= 2 && chromium => "logs",
         _ => return None,
     })
+}
+
+/// "CapCut GPU cache" ("Cache GPU de CapCut"): what a cache of `kind` (from
+/// [`cache_kind`]) is called in the lists.
+pub fn cache_name(app: &str, kind: &str) -> String {
+    let kind = match kind {
+        "code cache" => t!("appcache.code"),
+        "GPU cache" => t!("appcache.gpu"),
+        "Dawn cache" => t!("appcache.dawn"),
+        "Dawn graphite cache" => t!("appcache.dawn_graphite"),
+        "WebGPU cache" => t!("appcache.webgpu"),
+        "graphite cache" => t!("appcache.graphite"),
+        "graphics shader cache" => t!("appcache.graphics_shader"),
+        "shader cache" => t!("appcache.shader"),
+        "crash dumps" => t!("appcache.crash_dumps"),
+        "crash reports" => t!("appcache.crash_reports"),
+        "logs" => t!("appcache.logs"),
+        _ => t!("appcache.cache"),
+    };
+    title(&t!("appcache.name", app = app, kind = kind))
 }
 
 /// The name an app goes by, from the folder it keeps its files in (`top`,
@@ -385,7 +406,7 @@ fn caches_in(layout: &Layout, programs: &HashSet<String>, top: &Path) -> Vec<Fou
                 let below = below.filter(|b| *b != path);
                 let within = path.parent().filter(|_| depth > 1).map(|parent| relative(top, parent));
                 let base = top.parent().map(name).unwrap_or_default();
-                found.push(Found { name: format!("{} {kind}", app_name(layout, top, below.as_deref(), &path)), path, within, base });
+                found.push(Found { name: cache_name(&app_name(layout, top, below.as_deref(), &path), kind), path, within, base });
                 continue;
             }
             if depth < MAX_DEPTH {
@@ -472,6 +493,18 @@ mod tests {
         let mut out: Vec<(String, String)> = roots.iter().map(|r| (relative(local, &r.path), r.name.clone().unwrap_or_default())).collect();
         out.sort();
         out
+    }
+
+    #[test]
+    fn cache_names_read_well_in_both_languages() {
+        assert_eq!(cache_name("CapCut", "cache"), "CapCut cache");
+        assert_eq!(cache_name("VS Code", "GPU cache"), "VS Code GPU cache");
+        crate::i18n::scoped(crate::i18n::Lang::Fr, || {
+            assert_eq!(cache_name("CapCut", "cache"), "Cache de CapCut");
+            assert_eq!(cache_name("VS Code", "GPU cache"), "Cache GPU de VS Code");
+            assert_eq!(cache_name("Opera", "logs"), "Journaux d'Opera");
+            assert_eq!(cache_name("Edge", "crash reports"), "Rapports de plantage d'Edge");
+        });
     }
 
     #[test]
@@ -584,7 +617,7 @@ mod tests {
         // Installed, the app's folder stays: its uninstaller removes it.
         let app = InstalledApp { name: "Discord".into(), folder: local.join("discord"), uninstall: None };
         let installed = l.clone().with_apps(Arc::new(InstalledApps::new(vec![app])));
-        assert_eq!(cannot_remove(&local.join("discord"), &installed).as_deref(), Some(crate::apps::INSTALLED_REFUSAL));
+        assert_eq!(cannot_remove(&local.join("discord"), &installed).as_deref(), Some(crate::apps::installed_refusal()));
         assert_eq!(cannot_remove(&cache, &installed), None);
 
         // Deleting the item empties the folder, which the app needs to find.

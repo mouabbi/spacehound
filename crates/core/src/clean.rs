@@ -11,6 +11,7 @@ use crate::layout::Layout;
 use crate::paths::{key, name};
 use crate::scan::{Item, dir_size};
 use crate::sys::{file_bytes, is_link};
+use crate::t;
 
 /// Everything directly inside the category's folders: what clearing would
 /// remove. Sizes come from the scan where it measured them.
@@ -70,11 +71,25 @@ fn remaining(path: &Path) -> u64 {
     }
 }
 
-/// Why an item was left alone.
-pub const IN_USE: &str = "in use";
-pub const PROTECTED: &str = "protected";
-pub const ODD_NAME: &str = "name ends in a dot or a space";
-pub const LINKED: &str = "reached through a junction or link";
+/// Why an item was left alone: a program holds it open.
+pub fn in_use() -> &'static str {
+    t!("skip.in_use")
+}
+
+/// Why an item was left alone: Windows or the account needs it.
+pub fn protected() -> &'static str {
+    t!("skip.protected")
+}
+
+/// Why an item was left alone: Windows would read its name as another.
+pub fn odd_name() -> &'static str {
+    t!("skip.odd_name")
+}
+
+/// Why an item was left alone: removing it would follow a link elsewhere.
+pub fn linked() -> &'static str {
+    t!("skip.linked")
+}
 
 #[derive(Debug)]
 pub struct Skipped {
@@ -93,16 +108,16 @@ pub struct CleanResult {
 /// Why an item must be left alone, checked right before it is deleted.
 fn refusal(category: CategoryId, item: &Item, layout: &Layout) -> Option<&'static str> {
     if layout.look_only.is_some() || !category.clearable() || !layout.inside_category(category, &item.path) {
-        return Some(PROTECTED);
+        return Some(protected());
     }
     if has_odd_name(&item.path) {
-        return Some(ODD_NAME);
+        return Some(odd_name());
     }
     if risky(&item.path, layout).is_some() {
-        return Some(PROTECTED);
+        return Some(protected());
     }
     if via_link(&item.path) {
-        return Some(LINKED);
+        return Some(linked());
     }
     None
 }
@@ -127,7 +142,7 @@ pub fn clean(category: CategoryId, items: &[Item], layout: &Layout, dry_run: boo
                 item.size
             } else {
                 // Some of it is in use (a temp file an app holds open): count what went.
-                result.skipped.push(Skipped { path: item.path.clone(), why: IN_USE });
+                result.skipped.push(Skipped { path: item.path.clone(), why: in_use() });
                 item.size.saturating_sub(remaining(&item.path))
             }
         };
@@ -165,7 +180,7 @@ mod tests {
 
         let result = run(&[item(cache.join("backup "))], &l);
         assert_eq!(result.removed, 0);
-        assert_eq!(result.skipped[0].why, ODD_NAME);
+        assert_eq!(result.skipped[0].why, odd_name());
         assert!(cache.join("backup").exists(), "the look-alike must stay");
         fs::remove_file(verbatim(&cache.join("backup "))).unwrap();
         fs::remove_dir_all(&base).unwrap();
@@ -180,7 +195,7 @@ mod tests {
         let l = layout(&base, vec![Root::new(cache.clone(), CategoryId::Caches)], vec![cache.join("app").join("profile")]);
 
         let result = run(&[Item { path: cache.join("app"), size: 4, dir: true }], &l);
-        assert_eq!(result.skipped[0].why, PROTECTED);
+        assert_eq!(result.skipped[0].why, protected());
         assert!(cache.join("app").join("profile").join("login.db").exists());
         fs::remove_dir_all(&base).unwrap();
     }
@@ -214,7 +229,7 @@ mod tests {
         let l = layout(&base, vec![Root::new(cache.clone(), CategoryId::Caches)], vec![]).seal(vec![keys.clone()]);
 
         let result = run(&[item(keys.join("id_rsa"))], &l);
-        assert_eq!(result.skipped[0].why, PROTECTED);
+        assert_eq!(result.skipped[0].why, protected());
         assert!(keys.join("id_rsa").exists());
         fs::remove_dir_all(&base).unwrap();
     }
@@ -256,13 +271,13 @@ mod tests {
         let result = run(&[item(cache.join("link")), item(cache.join("old.tmp"))], &l);
         assert_eq!(result.removed, 1);
         assert_eq!(result.skipped.len(), 1);
-        assert_eq!(result.skipped[0].why, LINKED);
+        assert_eq!(result.skipped[0].why, linked());
         assert!(!cache.join("old.tmp").exists());
 
         // A cache folder that became a junction after the scan.
         let l = layout(&base, vec![Root::new(linked_root.clone(), CategoryId::Caches)], vec![]);
         let result = run(&[item(linked_root.join("keep.txt"))], &l);
-        assert_eq!(result.skipped[0].why, LINKED);
+        assert_eq!(result.skipped[0].why, linked());
         assert!(outside.join("keep.txt").exists());
 
         fs::remove_dir(cache.join("link")).unwrap();

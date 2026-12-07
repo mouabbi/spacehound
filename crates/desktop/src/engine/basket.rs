@@ -17,6 +17,7 @@ use spacehound_core::format::{gb, pct, size};
 use spacehound_core::paths::{inside, key, name};
 use spacehound_core::recycle;
 use spacehound_core::scan::Item;
+use spacehound_core::{i18n, t, tn};
 
 use super::{Ask, Confirmation, Engine, Fate, Job, Landed, NOT_LISTED, Target, UNCLEAR, first_line, remove_now};
 
@@ -92,13 +93,17 @@ impl Engine {
     /// Puts a listed item in the basket, or takes it out.
     pub fn pick(&mut self, path: &str, on: bool) -> Result<(), String> {
         if self.busy() {
-            return self.refuse("Wait for the current removal to finish.");
+            return self.refuse(t!("refuse.wait_removal"));
         }
         if !on {
             self.basket.retain(|p| p.item.path.to_string_lossy() != path);
             return Ok(());
         }
-        let picked = self.pickable(path).or_else(|why| self.refuse(why))?;
+        // A scan kept from an earlier run may list what is gone now.
+        if self.refresh.is_some() {
+            return self.refuse(t!("refuse.wait_scan"));
+        }
+        let picked = self.pickable(path).or_else(|why| self.refuse(i18n::text(why)))?;
         if let Some(why) = self.blocked_in(&picked.item, picked.shown) {
             return self.refuse(why);
         }
@@ -107,7 +112,7 @@ impl Engine {
         }
         let wanted = key(&picked.item.path);
         if self.basket.iter().any(|p| inside(&wanted, &key(&p.item.path))) {
-            return self.refuse("Its folder is already in the basket.");
+            return self.refuse(t!("refuse.folder_in_basket"));
         }
         // What it holds goes with it.
         self.basket.retain(|p| !inside(&key(&p.item.path), &wanted));
@@ -119,7 +124,7 @@ impl Engine {
     /// Empties the basket; nothing is removed.
     pub fn clear_basket(&mut self) -> Result<(), String> {
         if self.busy() {
-            return self.refuse("Wait for the current removal to finish.");
+            return self.refuse(t!("refuse.wait_removal"));
         }
         self.basket.clear();
         Ok(())
@@ -141,14 +146,14 @@ impl Engine {
     }
 
     /// One line of a basket's confirmation or result.
-    fn basket_target(&self, picked: &Picked, fate: String, failed: bool) -> Target {
+    fn basket_target(&self, picked: &Picked, fate: String, went: &'static str, failed: bool) -> Target {
         // A Recycle Bin item's own path ($R0A1B2C) means nothing: its original name does.
         let (text, path) = if picked.shown == CategoryId::Trash {
-            (format!("Recycle Bin › {}", self.name_in(&picked.item.path, picked.shown)), false)
+            (format!("{} › {}", t!("cat.trash"), self.name_in(&picked.item.path, picked.shown)), false)
         } else {
             (self.short(&picked.item.path), true)
         };
-        Target { text, size: size(self.whole_size(&picked.item)), path, fate: Some(fate), failed }
+        Target { text, size: size(self.whole_size(&picked.item)), path, fate: Some(fate), went, failed }
     }
 
     /// Checks everything in the basket can still go and hands out one
@@ -158,30 +163,22 @@ impl Engine {
             return self.refuse(why);
         }
         if self.basket.is_empty() {
-            return self.refuse("The basket is empty.");
+            return self.refuse(t!("refuse.basket_empty"));
         }
         self.check_basket(&self.basket.clone())?;
         let picked = self.basket.clone();
         let (gone, binned): (Vec<&Picked>, Vec<&Picked>) = picked.iter().partition(|p| self.deletes_for_good(&p.item.path, p.shown));
         // What goes to the Recycle Bin first: it can be restored.
-        let mut targets: Vec<Target> = binned.iter().map(|p| self.basket_target(p, "Recycle Bin".into(), false)).collect();
-        targets.extend(gone.iter().map(|p| self.basket_target(p, "deleted for good".into(), false)));
+        let mut targets: Vec<Target> = binned.iter().map(|p| self.basket_target(p, t!("cat.trash").into(), "bin", false)).collect();
+        targets.extend(gone.iter().map(|p| self.basket_target(p, t!("fate.for_good").into(), "gone", false)));
         let count = picked.len();
-        let items = |n: usize| if n == 1 { "1 item".to_string() } else { format!("{n} items") };
         let body = match (binned.len(), gone.len()) {
-            (_, 0) => "They go to the Recycle Bin. You can restore them from there; the space comes back once the Recycle Bin is emptied.".into(),
-            (0, _) => "They are deleted for good: caches rebuild themselves, and things in the Recycle Bin were already deleted. They cannot be restored. Things in use are left alone.".into(),
-            (b, g) => format!(
-                "{} {} to the Recycle Bin, where you can restore {}; the space comes back once it is emptied. {} {} deleted for good and cannot be restored.",
-                items(b),
-                if b == 1 { "goes" } else { "go" },
-                if b == 1 { "it" } else { "them" },
-                items(g),
-                if g == 1 { "is" } else { "are" }
-            ),
+            (_, 0) => t!("basket.all_to_bin").into(),
+            (0, _) => t!("basket.all_for_good").into(),
+            (b, g) => format!("{} {}", tn!("basket.some_to_bin", b), tn!("basket.some_for_good", g)),
         };
-        let title = format!("Remove {} · {}?", items(count), gb(self.basket_total()));
-        let (notice, button) = (self.notice(), self.marked(&format!("Remove {}", items(count))));
+        let title = t!("basket.title", items = tn!("basket.items", count), size = gb(self.basket_total()));
+        let (notice, button) = (self.notice(), self.marked(&t!("basket.button", items = tn!("basket.items", count))));
         let for_good = !gone.is_empty();
         let token = self.hand_out(Ask::Basket(picked));
         Ok(Confirmation { token, title, targets, body, notice, button, for_good })
@@ -192,7 +189,7 @@ impl Engine {
         for p in picked {
             if let Some(why) = self.blocked_in(&p.item, p.shown) {
                 let name = self.name_in(&p.item.path, p.shown);
-                return self.refuse(format!("{name}: {why}"));
+                return self.refuse(t!("note.left", name = name, left = why));
             }
         }
         Ok(())
@@ -201,7 +198,7 @@ impl Engine {
     /// Carries out a basket confirmation, if the basket is still what was confirmed.
     pub(super) fn confirm_basket(&mut self, picked: Vec<Picked>) -> Result<(), String> {
         if picked != self.basket {
-            return self.refuse("The basket changed since you were asked. Nothing was removed.");
+            return self.refuse(t!("refuse.basket_changed"));
         }
         self.check_basket(&picked)?;
         self.start_batch(picked);
@@ -258,26 +255,27 @@ impl Engine {
         let picked = Picked { item, shown };
         // Read before the lists forget the caches that went with it.
         let whole = size(self.whole_size(&picked.item));
-        let (fate, failed) = match result {
-            Err(error) => (format!("could not remove · {}", first_line(&error)), true),
-            Ok(_) if dry_run => ((if for_good { "would be deleted for good" } else { "would go to the Recycle Bin" }).to_string(), false),
+        let (fate, went, failed) = match result {
+            Err(error) => (t!("fate.failed", why = first_line(&error)), "", true),
+            Ok(_) if dry_run && for_good => (t!("fate.would_delete").to_string(), "gone", false),
+            Ok(_) if dry_run => (t!("fate.would_bin").to_string(), "bin", false),
             Ok(landed) => {
                 let (fate, _) = self.account(&picked.item, shown, for_good, landed);
-                let text = match &fate {
-                    Fate::Gone => "deleted for good".to_string(),
-                    Fate::InBin => "Recycle Bin".to_string(),
-                    Fate::Lost => "deleted for good · too big for the Recycle Bin".to_string(),
-                    Fate::Unsure => "removed".to_string(),
+                let (text, went) = match &fate {
+                    Fate::Gone => (t!("fate.for_good").to_string(), "gone"),
+                    Fate::InBin => (t!("cat.trash").to_string(), "bin"),
+                    Fate::Lost => (t!("fate.too_big").to_string(), "gone"),
+                    Fate::Unsure => (t!("fate.removed").to_string(), ""),
                     // Emptied but for what the running app holds open: done, not failed.
-                    Fate::Partly { freed, left } => format!("deleted {} for good · {left}", size(*freed)),
+                    Fate::Partly { freed, left } => (t!("fate.partly", size = size(*freed), left = left), "gone"),
                 };
                 if let Some(batch) = &mut self.batch {
                     batch.in_bin |= fate == Fate::InBin;
                 }
-                (text, false)
+                (text, went, false)
             }
         };
-        let target = Target { size: whole, ..self.basket_target(&picked, fate, failed) };
+        let target = Target { size: whole, ..self.basket_target(&picked, fate, went, failed) };
         if let Some(batch) = &mut self.batch {
             batch.done += 1;
             batch.outcomes.push(target);
@@ -300,28 +298,27 @@ impl Engine {
         };
         let failed = batch.outcomes.iter().filter(|t| t.failed).count();
         let title = if dry_run {
-            "Dry run · nothing was removed".to_string()
+            t!("result.dry").to_string()
         } else if gained >= NOISE as i64 {
-            format!("You freed {}", size(gained as u64))
+            t!("result.freed", size = size(gained as u64))
         } else if batch.in_bin {
-            "Free space did not change yet".to_string()
+            t!("result.same_yet").to_string()
         } else {
-            "Free space did not change".to_string()
+            t!("result.same").to_string()
         };
         let full = if now.total > 0 {
-            format!("{drive} is now {} full · {} free", pct(now.used, now.total), gb(now.available))
+            t!("result.full", drive = drive, pct = pct(now.used, now.total), free = gb(now.available))
         } else {
             String::new()
         };
         let line = match failed {
             0 => full,
-            1 => format!("{full} · 1 item could not be removed"),
-            n => format!("{full} · {n} items could not be removed"),
+            n => format!("{full} · {}", tn!("result.failed", n)),
         };
         let notice = if self.demo {
-            Some("This is the demo: nothing on this PC was touched.".to_string())
+            Some(t!("result.demo_notice").to_string())
         } else if dry_run {
-            Some("Dry run is on: nothing was deleted or moved.".to_string())
+            Some(t!("result.dry_notice").to_string())
         } else {
             None
         };

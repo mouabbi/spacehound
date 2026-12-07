@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::sys::{self, DriveType};
+use crate::t;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -62,21 +63,21 @@ impl Drive {
         }
         parts.push(
             match self.kind {
-                DriveKind::System => "system drive",
-                DriveKind::Data => "data drive",
-                DriveKind::Removable => "removable",
+                DriveKind::System => t!("drive.system"),
+                DriveKind::Data => t!("drive.data"),
+                DriveKind::Removable => t!("drive.removable"),
             }
             .into(),
         );
         if self.read_only {
-            parts.push("read-only".into());
+            parts.push(t!("drive.read_only").into());
         }
         parts.retain(|p| !p.is_empty());
         parts.join(" · ")
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Space {
     /// Capacity in bytes.
     pub total: u64,
@@ -181,19 +182,12 @@ impl FreeChange {
         let now = crate::format::gb(self.after);
         let gained = self.gained();
         if gained.unsigned_abs() < NOISE {
-            return if in_bin {
-                format!("Free space did not change · it is in the Recycle Bin until you empty it · {now} free.")
-            } else {
-                format!("Free space did not change · {now} free.")
-            };
+            return if in_bin { t!("freed.same_in_bin", now = now) } else { t!("freed.same", now = now) };
         }
         if gained > 0 {
-            format!("{} more free space · {now} free now.", crate::format::size(gained.unsigned_abs()))
+            t!("freed.more", size = crate::format::size(gained.unsigned_abs()), now = now)
         } else {
-            format!(
-                "{} less free space · other apps wrote to the drive meanwhile · {now} free now.",
-                crate::format::size(gained.unsigned_abs())
-            )
+            t!("freed.less", size = crate::format::size(gained.unsigned_abs()), now = now)
         }
     }
 }

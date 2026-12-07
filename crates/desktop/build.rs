@@ -12,6 +12,7 @@ const COMMANDS: &[&str] = &[
     "culprit",
     "focus",
     "filter",
+    "find",
     "reveal",
     "ask_remove",
     "ask_clear",
@@ -22,6 +23,10 @@ const COMMANDS: &[&str] = &[
     "ask_basket",
     "ask_uninstall",
     "open_tool",
+    "set_theme",
+    "set_language",
+    "strings",
+    "tour_seen",
     "restart_as_admin",
 ];
 

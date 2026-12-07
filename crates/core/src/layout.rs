@@ -12,12 +12,16 @@ use crate::drives::Drive;
 use crate::paths::{at_or_inside, inside, key};
 use crate::recycle;
 use crate::sys::is_link_path;
+use crate::t;
 
 /// Folders at the top of any drive that installers and the Store own. The
 /// first two hold installed programs, the rest Store apps.
 pub const DRIVE_MANAGED: [&str; 5] = ["Program Files", "Program Files (x86)", "WindowsApps", "ModifiableWindowsApps", "WpSystem"];
-const PROGRAM: &str = "Installed program · uninstall it in Settings › Apps.";
-const STORE: &str = "Store apps · Windows manages them; move or uninstall them in Settings › Apps.";
+// Managed folders keep the id of why they are left alone, not its words:
+// [`Layout::managed_by`] says it in the language shown at the time.
+const PROGRAM: &str = "refuse.program";
+const STORE: &str = "refuse.store";
+const WINDOWS: &str = "refuse.windows";
 
 #[derive(Clone, Debug)]
 pub struct Root {
@@ -340,7 +344,7 @@ impl Layout {
 
     /// Why a folder, and everything inside it, must be left to the tool that owns it.
     pub fn managed_by(&self, path_key: &str) -> Option<&'static str> {
-        self.managed.iter().find(|(dir, _)| at_or_inside(path_key, dir)).map(|(_, why)| *why)
+        self.managed.iter().find(|(dir, _)| at_or_inside(path_key, dir)).map(|(_, why)| crate::i18n::text(why))
     }
 
     /// True for a path inside one of the folders the scan looks at.
@@ -368,9 +372,9 @@ pub fn layout_for(drive: &Drive) -> Layout {
     }
     keep_real_roots(&mut parts.roots);
     parts.look_only = if drive.read_only {
-        Some("read-only drive · nothing on it can be removed".to_string())
+        Some(t!("layout.read_only").to_string())
     } else if !drive.is_system() && drive.root.join("Windows\\System32").exists() {
-        Some("another windows install · clean it up from that windows".to_string())
+        Some(t!("layout.other_windows").to_string())
     } else {
         None
     };
@@ -446,32 +450,32 @@ pub(crate) fn parts_for(drive: &Drive, env: &Env) -> (LayoutParts, Vec<PathBuf>)
             r(h(".cache"), Caches),
         ]);
         // Caches listed as one item each, under the name of what they belong to.
-        let n = |path: PathBuf, name: &str| Root::named(path, Caches, name);
+        let n = |path: PathBuf, name: String| Root::named(path, Caches, name);
         roots.extend([
-            n(l("npm-cache"), "npm cache"),
-            n(l("pip\\Cache"), "pip cache"),
-            n(l("Yarn\\Cache"), "Yarn cache"),
-            n(l("Yarn\\Berry\\cache"), "Yarn Berry cache"),
+            n(l("npm-cache"), t!("cache.of", app = "npm")),
+            n(l("pip\\Cache"), t!("cache.of", app = "pip")),
+            n(l("Yarn\\Cache"), t!("cache.of", app = "Yarn")),
+            n(l("Yarn\\Berry\\cache"), t!("cache.of", app = "Yarn Berry")),
             // pnpm's metadata cache. Its package store (AppData\Local\pnpm\store)
             // stays in Developer: projects hard-link their packages from it, so
             // deleting it frees little while they still use it, and `pnpm
             // store prune` already removes exactly what no project uses.
-            n(l("pnpm-cache"), "pnpm cache"),
-            n(l("NuGet\\v3-cache"), "NuGet http cache"),
-            n(l("go-build"), "Go build cache"),
-            n(l("CrashDumps"), "Crash dumps"),
-            n(l("D3DSCache"), "DirectX shader cache"),
-            n(l("NVIDIA\\DXCache"), "NVIDIA DirectX shader cache"),
-            n(l("NVIDIA\\GLCache"), "NVIDIA OpenGL shader cache"),
-            n(l("Google\\Chrome\\User Data\\Default\\Cache"), "Chrome cache"),
-            n(l("Google\\Chrome\\User Data\\Default\\Code Cache"), "Chrome code cache"),
-            n(l("Microsoft\\Edge\\User Data\\Default\\Cache"), "Edge cache"),
-            n(l("Microsoft\\Edge\\User Data\\Default\\Code Cache"), "Edge code cache"),
-            n(l("BraveSoftware\\Brave-Browser\\User Data\\Default\\Cache"), "Brave cache"),
-            n(a("Code\\Cache"), "VS Code cache"),
-            n(a("Code\\CachedData"), "VS Code cached data"),
-            n(h(".gradle\\caches"), "Gradle cache"),
-            n(h(".cargo\\registry\\cache"), "Cargo download cache"),
+            n(l("pnpm-cache"), t!("cache.of", app = "pnpm")),
+            n(l("NuGet\\v3-cache"), t!("cache.nuget_http").into()),
+            n(l("go-build"), t!("cache.go_build").into()),
+            n(l("CrashDumps"), t!("cache.crash_dumps").into()),
+            n(l("D3DSCache"), t!("cache.directx").into()),
+            n(l("NVIDIA\\DXCache"), t!("cache.nvidia_directx").into()),
+            n(l("NVIDIA\\GLCache"), t!("cache.nvidia_opengl").into()),
+            n(l("Google\\Chrome\\User Data\\Default\\Cache"), t!("cache.of", app = "Chrome")),
+            n(l("Google\\Chrome\\User Data\\Default\\Code Cache"), t!("cache.code_of", app = "Chrome")),
+            n(l("Microsoft\\Edge\\User Data\\Default\\Cache"), t!("cache.of", app = "Edge")),
+            n(l("Microsoft\\Edge\\User Data\\Default\\Code Cache"), t!("cache.code_of", app = "Edge")),
+            n(l("BraveSoftware\\Brave-Browser\\User Data\\Default\\Cache"), t!("cache.of", app = "Brave")),
+            n(a("Code\\Cache"), t!("cache.of", app = "VS Code")),
+            n(a("Code\\CachedData"), t!("cache.vscode_data").into()),
+            n(h(".gradle\\caches"), t!("cache.of", app = "Gradle")),
+            n(h(".cargo\\registry\\cache"), t!("cache.cargo").into()),
         ]);
 
         skip.extend([
@@ -514,16 +518,16 @@ pub(crate) fn parts_for(drive: &Drive, env: &Env) -> (LayoutParts, Vec<PathBuf>)
         ]);
 
         managed.extend([
-            (drive.root.join("Windows"), "Windows manages this."),
+            (drive.root.join("Windows"), WINDOWS),
             (env.program_files.clone(), PROGRAM),
             (env.program_files_x86.clone(), PROGRAM),
             (l("Programs"), PROGRAM),
-            (env.program_data.join("Microsoft"), "Windows manages this."),
-            (l("Microsoft\\WindowsApps"), "Windows manages this."),
-            (l("Packages"), "Store app data · reset or uninstall the app in Settings › Apps."),
-            (l("Docker\\wsl"), "Docker's disk · shrink it with docker system prune."),
-            (h("scoop\\apps"), "Scoop manages this · use scoop uninstall."),
-            (h(".rustup\\toolchains"), "rustup manages this · use rustup toolchain uninstall."),
+            (env.program_data.join("Microsoft"), WINDOWS),
+            (l("Microsoft\\WindowsApps"), WINDOWS),
+            (l("Packages"), "refuse.packages"),
+            (l("Docker\\wsl"), "refuse.docker"),
+            (h("scoop\\apps"), "refuse.scoop"),
+            (h(".rustup\\toolchains"), "refuse.rustup"),
         ]);
     } else {
         roots.push(Root::new(drive.root.clone(), Documents));
@@ -724,11 +728,18 @@ mod tests {
     fn program_and_store_folders_are_managed_on_every_drive() {
         // Only reads: a drive letter that is almost never in use.
         let l = layout_for(&Drive::new('Q', "Data", "NTFS", DriveKind::Data));
-        assert_eq!(l.managed_by("q:\\program files"), Some(PROGRAM));
-        assert_eq!(l.managed_by("q:\\program files (x86)\\game"), Some(PROGRAM));
-        assert_eq!(l.managed_by("q:\\windowsapps"), Some(STORE));
-        assert_eq!(l.managed_by("q:\\modifiablewindowsapps\\app"), Some(STORE));
-        assert_eq!(l.managed_by("q:\\wpsystem\\s-1-5-21"), Some(STORE));
+        let (program, store) = (crate::i18n::text(PROGRAM), crate::i18n::text(STORE));
+        assert_eq!(l.managed_by("q:\\program files"), Some(program));
+        assert_eq!(l.managed_by("q:\\program files (x86)\\game"), Some(program));
+        assert_eq!(l.managed_by("q:\\windowsapps"), Some(store));
+        assert_eq!(l.managed_by("q:\\modifiablewindowsapps\\app"), Some(store));
+        assert_eq!(l.managed_by("q:\\wpsystem\\s-1-5-21"), Some(store));
+        assert_eq!(program, "Installed program · uninstall it in Settings › Apps.");
+        let french = crate::i18n::scoped(crate::i18n::Lang::Fr, || l.managed_by("q:\\windowsapps"));
+        assert_eq!(
+            french,
+            Some("Applis du Store · Windows s'en occupe ; déplacez-les ou désinstallez-les dans Paramètres › Applications.")
+        );
         assert_eq!(l.managed_by("q:\\games"), None);
         assert!(l.holds_protected("q:\\"));
     }

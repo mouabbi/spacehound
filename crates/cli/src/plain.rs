@@ -14,6 +14,7 @@ use spacehound_core::format::{capacity, gb, size, tilde};
 use spacehound_core::layout::{self, Layout};
 use spacehound_core::recycle;
 use spacehound_core::scan::{self, Item, Phase, ScanSnapshot};
+use spacehound_core::t;
 
 use crate::app::Options;
 use crate::ui::progress_text;
@@ -21,7 +22,7 @@ use crate::ui::progress_text;
 pub fn run(opts: &Options, json: bool, list_drives: bool) -> Result<(), String> {
     let drives = if opts.demo { demo::demo_drives() } else { drives::list_drives() };
     if drives.is_empty() {
-        return Err("no drives found".into());
+        return Err(t!("cli.no_drives").into());
     }
     let space = |d: &Drive| if opts.demo { demo::demo_space(d) } else { drives::disk_space(d) };
 
@@ -33,7 +34,7 @@ pub fn run(opts: &Options, json: bool, list_drives: bool) -> Result<(), String> 
     }
 
     let drive = drives::pick_drive(opts.drive.as_deref(), &drives)
-        .ok_or_else(|| format!("no drive matches {}; spacehound --drives lists them", opts.drive.as_deref().unwrap_or("")))?;
+        .ok_or_else(|| t!("cli.no_drive_matches", drive = opts.drive.as_deref().unwrap_or("")))?;
     let layout = if opts.demo { demo::demo_layout(drive) } else { layout::layout_for(drive) };
     let handle = if opts.demo { demo::start_demo_scan(&layout) } else { scan::start_scan(&layout) };
 
@@ -64,26 +65,42 @@ pub fn run(opts: &Options, json: bool, list_drives: bool) -> Result<(), String> 
 
 fn drives_text(drives: &[Drive], spaces: &[Space]) -> String {
     let label_width = drives.iter().map(|d| d.label.chars().count()).max().unwrap_or(0);
+    let usage_width = t!("cli.used_of", used = " ".repeat(9), total = " ".repeat(8)).chars().count();
     let mut lines: Vec<String> = drives
         .iter()
         .zip(spaces)
         .enumerate()
         .map(|(i, (d, s))| {
-            let usage = if s.total > 0 { format!("{:>9} of {:<8}", gb(s.used), capacity(s.total)) } else { " ".repeat(21) };
-            let kind = match d.kind {
-                drives::DriveKind::System => "system drive",
-                drives::DriveKind::Data => "",
-                drives::DriveKind::Removable => "removable",
+            let usage = if s.total > 0 {
+                t!("cli.used_of", used = format!("{:>9}", gb(s.used)), total = format!("{:<8}", capacity(s.total)))
+            } else {
+                String::new()
             };
-            let ro = if d.read_only { "  read-only" } else { "" };
-            format!("{:>2}  {}  {:<lw$}  {}  {:<6}  {}{}", i + 1, d.name, d.label, usage, d.fstype, kind, ro, lw = label_width)
-                .trim_end()
-                .to_string()
+            let kind = match d.kind {
+                drives::DriveKind::System => t!("drive.system"),
+                drives::DriveKind::Data => "",
+                drives::DriveKind::Removable => t!("drive.removable"),
+            };
+            let ro = if d.read_only { format!("  {}", t!("drive.read_only")) } else { String::new() };
+            format!(
+                "{:>2}  {}  {:<lw$}  {:<uw$}  {:<6}  {}{}",
+                i + 1,
+                d.name,
+                d.label,
+                usage,
+                d.fstype,
+                kind,
+                ro,
+                lw = label_width,
+                uw = usage_width
+            )
+            .trim_end()
+            .to_string()
         })
         .collect();
     if drives.len() > 1 {
         lines.push(String::new());
-        lines.push("Scan one with spacehound --drive <number, letter or label>.".into());
+        lines.push(t!("cli.scan_one").into());
     }
     lines.join("\n") + "\n"
 }
@@ -101,7 +118,7 @@ fn item_json(item: &Item) -> Value {
 
 /// Pretty JSON and a newline, or why it could not be written.
 fn pretty(value: &Value) -> Result<String, String> {
-    serde_json::to_string_pretty(value).map(|text| text + "\n").map_err(|e| format!("could not write the JSON: {e}"))
+    serde_json::to_string_pretty(value).map(|text| text + "\n").map_err(|e| t!("cli.json_failed", error = e))
 }
 
 fn drives_json(drives: &[Drive], spaces: &[Space]) -> Result<String, String> {
@@ -124,7 +141,7 @@ pub fn to_json(scan: &ScanSnapshot, layout: &Layout) -> Result<String, String> {
         .iter()
         .map(|c| {
             json!({
-                "id": c.id, "name": c.name, "tier": c.tier, "bytes": scan.size(c.id),
+                "id": c.id, "name": c.name(), "tier": c.tier, "bytes": scan.size(c.id),
                 "largest": scan.items(c.id).iter().take(5).map(item_json).collect::<Vec<_>>(),
             })
         })
@@ -148,27 +165,23 @@ pub fn to_text(scan: &ScanSnapshot, layout: &Layout, drive_count: usize) -> Stri
     let d = &layout.drive;
     let mut lines = Vec::new();
     lines.push(format!("{} {}", d.name, d.detail()).trim().to_string());
-    lines.push(format!("{} of {} used, {} available", gb(scan.space.used), capacity(scan.space.total), gb(scan.space.available)));
+    lines.push(t!("cli.used_available", used = gb(scan.space.used), total = capacity(scan.space.total), free = gb(scan.space.available)));
     if scan.space.total > 0 && scan.measured > scan.space.used {
-        lines.push(format!(
-            "{} measured across files and folders ({} above drive usage)",
-            gb(scan.measured),
-            size(scan.measured - scan.space.used)
-        ));
+        lines.push(t!("cli.measured_above", measured = gb(scan.measured), above = size(scan.measured - scan.space.used)));
     }
     if let Some(why) = &layout.look_only {
         lines.push(why.clone());
     }
     lines.push(String::new());
 
-    let width = CATEGORIES.iter().map(|c| c.name.len()).max().unwrap_or(0);
+    let width = CATEGORIES.iter().map(|c| c.name().chars().count()).max().unwrap_or(0);
     for c in &CATEGORIES {
-        lines.push(format!("{:<width$}  {:>9}  {}", c.name, gb(scan.size(c.id)), c.tier.label()));
+        lines.push(format!("{:<width$}  {:>9}  {}", c.name(), gb(scan.size(c.id)), c.tier.label()));
     }
 
     for c in CATEGORIES.iter().filter(|c| c.tier == Tier::Safe && !scan.items(c.id).is_empty()) {
         lines.push(String::new());
-        lines.push(format!("{}: {}", c.name, c.blurb));
+        lines.push(t!("cli.category_blurb", name = c.name(), blurb = c.blurb()));
         for item in scan.items(c.id).iter().take(5) {
             let shown = if c.id == spacehound_core::CategoryId::Trash {
                 recycle::display_name(&item.path)
@@ -184,17 +197,17 @@ pub fn to_text(scan: &ScanSnapshot, layout: &Layout, drive_count: usize) -> Stri
 
     if !scan.blocked.is_empty() {
         lines.push(String::new());
-        lines.push("Could not read (run as administrator to include these; until then they count as System data):".into());
+        lines.push(t!("cli.blocked").into());
         for path in scan.blocked.iter().take(8) {
             lines.push(format!("  {}", tilde(path, &layout.home)));
         }
         if scan.blocked.len() > 8 {
-            lines.push(format!("  and {} more", scan.blocked.len() - 8));
+            lines.push(format!("  {}", t!("cli.and_more", n = scan.blocked.len() - 8)));
         }
     }
     if drive_count > 1 {
         lines.push(String::new());
-        lines.push(format!("{drive_count} drives · spacehound --drives lists them"));
+        lines.push(t!("cli.drives_count", n = drive_count));
     }
     lines.join("\n") + "\n"
 }
@@ -255,6 +268,30 @@ mod tests {
         let text = to_text(&scan, &layout, 1);
         assert!(text.contains(r"CapCut cache  ~\AppData\Local\CapCut\User Data\Cache"), "{text}");
         assert!(text.contains(r"  ~\AppData\Local\Temp\WinGet"), "{text}");
+    }
+
+    #[test]
+    fn the_summary_reads_in_french() {
+        use spacehound_core::i18n::{Lang, scoped};
+        let text = scoped(Lang::Fr, || {
+            let drive = demo::demo_drives().remove(0);
+            let layout = demo::demo_layout(&drive);
+            to_text(&demo::start_demo_scan(&layout).wait(), &layout, 2)
+        });
+        assert!(text.contains("utilisés sur 512 Go"), "{text}");
+        assert!(text.contains("Système         105,8 Go  À garder"), "{text}");
+        assert!(text.contains(r"Cache de CapCut  ~\AppData\Local\CapCut\User Data\Cache"), "{text}");
+        assert!(text.contains("2 lecteurs · spacehound --drives les liste"), "{text}");
+        let drives = demo::demo_drives();
+        let spaces: Vec<Space> = drives.iter().map(demo::demo_space).collect();
+        let listed = scoped(Lang::Fr, || drives_text(&drives, &spaces));
+        assert!(listed.contains("lecteur système") && listed.contains(" Go"), "{listed}");
+        let english = drives_text(&drives, &spaces);
+        // The file system column starts at the same place on every row.
+        let column = |text: &str| text.lines().filter_map(|l| l.find("NTFS")).collect::<Vec<_>>();
+        for text in [&listed, &english] {
+            assert!(column(text).len() == 2 && column(text).windows(2).all(|w| w[0] == w[1]), "{text}");
+        }
     }
 
     #[test]
