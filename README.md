@@ -6,34 +6,74 @@
 
 **See what is filling your Windows disk, find the culprit, and clear what is safe to clear.**
 
-A terminal app and a desktop app for Windows 10 and 11, written in Rust.
+A fast terminal app and a desktop app for Windows 10 and 11, written in Rust.
 
 [![CI](https://github.com/mouabbi/spacehound/actions/workflows/ci.yml/badge.svg)](https://github.com/mouabbi/spacehound/actions/workflows/ci.yml)
-[![Latest release](https://img.shields.io/github/v/release/mouabbi/spacehound?include_prereleases&label=release)](https://github.com/mouabbi/spacehound/releases/latest)
+[![Latest release](https://img.shields.io/github/v/release/mouabbi/spacehound?include_prereleases&label=release&color=4ade80)](https://github.com/mouabbi/spacehound/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/mouabbi/spacehound/total?color=4ade80)](https://github.com/mouabbi/spacehound/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Platform: Windows 10 | 11](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6)
-![Built with Rust](https://img.shields.io/badge/built%20with-Rust-orange?logo=rust)
 
-[Download](#install) ·
-[Features](#features) ·
+[Download](#download) ·
+[Terminal app](#terminal-app) ·
+[Desktop app](#desktop-app) ·
 [Safety](#safety) ·
-[Usage](#usage) ·
 [How it works](#how-it-works) ·
 [Contributing](#contributing)
 
-</div>
-
 <br>
 
-<p align="center">
-  <img src="docs/screenshots/desktop.png" alt="spacehound desktop app on the demo PC: C: is 84% full, 15.8 GB safe to clear, Documents open with a 41.2 GB unused folder" width="100%">
-</p>
+<img src="docs/screenshots/terminal.png" width="100%" alt="The spacehound terminal app on the demo PC: a dot-matrix disk meter, the categories with their sizes, and the Documents list with junk and unused labels, reasons and last-used dates.">
 
-<p align="center"><sub>The desktop app on the built-in demo PC (<code>--demo</code>). No real files are shown.</sub></p>
+</div>
+
+## Download
+
+<div align="center">
+
+[![Download the terminal app](https://img.shields.io/badge/Terminal%20app-.zip-0078D6?style=for-the-badge&logo=windowsterminal&logoColor=white)](https://github.com/mouabbi/spacehound/releases/latest)
+&nbsp;
+[![Download the desktop app](https://img.shields.io/badge/Desktop%20app-installer-22c55e?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/mouabbi/spacehound/releases/latest)
+
+</div>
+
+Every [release](https://github.com/mouabbi/spacehound/releases/latest) has these files:
+
+| File | What it is |
+| --- | --- |
+| `spacehound-<version>-windows-x64.zip` | **Terminal app.** One `spacehound.exe`: unzip it and run it, nothing to install. |
+| `spacehound-desktop_<version>_x64-setup.exe` | **Desktop app** installer. Most people want this one. |
+| `spacehound-desktop_<version>_x64.msi` | The same desktop app as an `.msi`, for managed PCs. |
+| `SHA256SUMS.txt` | Checksums, to check a download: `(Get-FileHash .\<file>).Hash.ToLower()` in PowerShell. |
+
+**Nothing else to install.** Both apps need only Windows 10 or 11, 64-bit. The desktop app draws its window with Microsoft's WebView2, which comes with Windows 11 and up-to-date Windows 10; if it is missing, the installer gets it from Microsoft.
+
+> [!NOTE]
+> The downloads are not code-signed yet, so Windows SmartScreen may say **"Windows protected your PC"** the first time.
+> Click **More info**, then **Run anyway**. You can check the file against `SHA256SUMS.txt` first.
+
+<details>
+<summary><b>Build it from source instead</b></summary>
+
+With [Rust](https://rustup.rs) 1.88 or newer and the Visual Studio C++ build tools (rustup offers to install them):
+
+```powershell
+# The terminal app, installed as the spacehound command in %USERPROFILE%\.cargo\bin
+cargo install --locked --git https://github.com/mouabbi/spacehound spacehound
+
+# Or clone the repository and run either app from it
+git clone https://github.com/mouabbi/spacehound.git
+cd spacehound
+cargo run --release -p spacehound -- --demo
+cargo run --release -p spacehound-desktop -- --demo
+```
+
+[CONTRIBUTING.md](CONTRIBUTING.md) has the full setup.
+</details>
 
 ## Why
 
-"C: is almost full" doesn't tell you what to do. spacehound measures your drive, sorts everything into categories, and then goes further. It shows you **which folder is really taking the space**, tells you **whether it is safe to remove and why**, and **clears it safely**, with the Recycle Bin as a safety net.
+"C: is almost full" does not tell you what to do. spacehound measures your drive, sorts everything into categories, then goes further: it shows **which folder is really taking the space**, says **whether it is safe to remove and why**, and **clears it safely**, with the Recycle Bin as a safety net.
 
 ## Features
 
@@ -57,60 +97,9 @@ A terminal app and a desktop app for Windows 10 and 11, written in Rust.
 | **Scriptable** | `--plain` prints a text summary and `--json` prints it as JSON, for scripts and reports. |
 | **Try it without risk** | `--demo` opens a made-up PC; `--dry-run` scans your real disk but only pretends to clear. |
 
-## Screenshots
+## Terminal app
 
-<p align="center">
-  <img src="docs/screenshots/terminal.png" width="100%" alt="The spacehound terminal app: a dot-matrix disk meter, the categories with dot bars, and the Documents list with junk and unused labels and a last used column.">
-</p>
-
-<p align="center"><sub><b>Terminal app.</b> Dot-matrix disk meter, categories, labels, last-used dates and key hints.</sub></p>
-
-<p align="center">
-  <img src="docs/screenshots/desktop-confirm.png" width="80%" alt="The spacehound desktop app asking: Move code to the Recycle Bin? with Cancel and Pretend buttons.">
-</p>
-
-<p align="center"><sub><b>Every removal asks first.</b> The dialog says what will happen and where it goes. In the demo and in dry-run mode the button says <i>Pretend</i>.</sub></p>
-
-## Install
-
-Every release has these files. Download them from the [latest release](https://github.com/mouabbi/spacehound/releases/latest).
-
-| File | What it is |
-| --- | --- |
-| `spacehound-desktop_<version>_x64-setup.exe` | **Desktop app** installer. Most people want this one. |
-| `spacehound-desktop_<version>_x64.msi` | The same desktop app as an `.msi`, handy for managed PCs. |
-| `spacehound-<version>-windows-x64.zip` | **Terminal app**: `spacehound.exe`, plus the README and license. |
-| `SHA256SUMS.txt` | Checksums. Compare with `(Get-FileHash .\<file>).Hash.ToLower()` in PowerShell. |
-
-### Desktop app
-
-Run the setup `.exe` and open **spacehound** from the Start menu.
-
-> [!NOTE]
-> The downloads are not code-signed yet, so Windows SmartScreen may say **"Windows protected your PC"** the first time.
-> Click **More info**, then **Run anyway**. You can check the file against `SHA256SUMS.txt` first.
-
-### Terminal app
-
-Unzip `spacehound-<version>-windows-x64.zip` from the [latest release](https://github.com/mouabbi/spacehound/releases/latest) and put `spacehound.exe` in a folder on your `PATH`.
-
-Or build it with [Rust](https://rustup.rs) 1.88 or newer:
-
-```powershell
-cargo install --locked --git https://github.com/mouabbi/spacehound spacehound
-```
-
-`spacehound.exe` lands in `%USERPROFILE%\.cargo\bin`. `--locked` uses the exact dependency versions that were tested.
-
-### Requirements
-
-- Windows 10 or 11, 64-bit.
-- For the terminal app, [Windows Terminal](https://aka.ms/terminal) gives the best look.
-- The desktop app uses the WebView2 runtime. It comes with Windows 11 and up-to-date Windows 10, and if it is missing the installer downloads it from Microsoft (this needs an internet connection).
-
-## Usage
-
-### Terminal app
+Unzip `spacehound-<version>-windows-x64.zip`, open a terminal in that folder and run `.\spacehound.exe`, or double-click it. To run it from anywhere as `spacehound`, put `spacehound.exe` in a folder on your `PATH`. It looks best in [Windows Terminal](https://aka.ms/terminal) and works in the classic console window too.
 
 ```powershell
 spacehound              # scan your system drive and open the interactive view
@@ -126,7 +115,7 @@ spacehound --help       # show the options
 spacehound --version    # show the version
 ```
 
-#### Keys
+### Keys
 
 | Key | In the category list | In the list |
 | --- | --- | --- |
@@ -161,9 +150,19 @@ At start and when you switch drives, the terminal app shows the drive's last sca
 
 On a light terminal background, start with `--light`. It is picked on its own when the terminal sets `COLORFGBG`; Windows Terminal does not, so there you need the flag.
 
-### Desktop app
+## Desktop app
 
-The desktop app shows the same scan in a window. If its usual size does not fit your screen, it opens maximized. Click a drive on the left, then a category or a block of the disk bar. Click an item to see its details and actions; double-click a folder, or press **Open**, to look inside. Each item has **Show in Explorer**, folders also have **Open**, and when an item may be removed there is **Move to Recycle Bin** (or **Delete for good** in Caches and the Recycle Bin). The **Junk & unused** filter hides everything else, and the green button at the top clears everything that is safe to clear.
+<p align="center">
+  <img src="docs/screenshots/desktop.png" width="100%" alt="The spacehound desktop app on the demo PC, in its dark theme: the drives on the left, the disk bar and categories at the top, and Documents open with its biggest items, their labels and last-used dates, three of them ticked into the basket (3 items, 50.5 GB) with a Review and remove button.">
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/desktop-light.png" width="49%" alt="The desktop app in its light theme, showing Developer as a map of boxes sized by what each folder holds: Docker, Android, .android, .rustup, .cargo, .nuget and .gradle.">
+  &nbsp;
+  <img src="docs/screenshots/desktop-confirm.png" width="49%" alt="The desktop app asking before it removes anything: Remove 3 items, 50.5 GB? The dialog lists each item, says each goes to the Recycle Bin, and offers Cancel or Remove.">
+</p>
+
+Run the setup `.exe` and open **spacehound** from the Start menu. It shows the same scan as the terminal app, in a window. If its usual size does not fit your screen, it opens maximized. Click a drive on the left, then a category or a block of the disk bar. Click an item to see its details and actions; double-click a folder, or press **Open**, to look inside. Each item has **Show in Explorer**, folders also have **Open**, and when an item may be removed there is **Move to Recycle Bin** (or **Delete for good** in Caches and the Recycle Bin). The **Junk & unused** filter hides everything else, and the green button at the top clears everything that is safe to clear.
 
 - Tick the box beside items, in any list, to put them in the basket under the list. **Review and remove** shows everything in it, where each item goes and the total, and after one confirmation removes them all and says how much free space the drive got back.
 - Installed apps have an **Uninstall** button, which opens the app's own uninstaller (or *Settings › Apps*) after you confirm. Rescan once it is done.
@@ -320,7 +319,7 @@ Yes. Every internal drive, USB stick and memory card gets its own scan. In the t
 <details>
 <summary><b>Why does Windows warn me when I install it?</b></summary>
 
-The installers are not code-signed yet, so SmartScreen does not recognize them. See [Install](#install) for what to click and how to check the checksum.
+The installers are not code-signed yet, so SmartScreen does not recognize them. See [Download](#download) for what to click and how to check the checksum.
 </details>
 
 <details>
@@ -329,9 +328,18 @@ The installers are not code-signed yet, so SmartScreen does not recognize them. 
 They show the same scan, categories, labels and culprits, and follow the same safety rules. The terminal app is a single `.exe` that runs in any terminal and adds `--plain`, `--json` and `--drives` for scripts. The desktop app has an installer, a window, a map view, a light theme that follows Windows, and confirmation dialogs instead of a second keypress.
 </details>
 
+## Uninstall
+
+- **Desktop app:** *Settings › Apps › Installed apps › spacehound › Uninstall*.
+- **Terminal app:** delete `spacehound.exe`.
+- Both keep a few small files in `%LOCALAPPDATA%\spacehound`: the last scan of each drive and the desktop app's settings. Delete that folder too to leave nothing behind.
+
 ## Roadmap
 
-- Code-signed builds (later).
+- **History and restore:** a list of everything spacehound removed, with *Put back* for what is still in the Recycle Bin.
+- **Watching in the background**, off unless you turn it on: a tray icon, an alert when a drive is 90% full, and a monthly reminder.
+- **One installer for both apps**, adding the `spacehound` command to your `PATH`.
+- **winget and Scoop** packages, and code-signed downloads.
 
 Ideas are welcome in the [issues](https://github.com/mouabbi/spacehound/issues/new/choose).
 

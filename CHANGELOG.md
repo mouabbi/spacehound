@@ -11,8 +11,53 @@ number and date. [docs/RELEASING.md](docs/RELEASING.md) explains the steps.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-07
+
+The first release.
+
 ### Added
 
+- **Terminal app** (`spacehound.exe`): scans a drive and opens an interactive
+  view in the terminal, with mouse support. Press `?` to see every key. It works in
+  Windows Terminal and in the classic console window, and when started with a
+  double-click it waits for Enter before its window closes.
+- **Categories**: Apps, Developer, Photos, Videos, Music, Documents, System data,
+  Caches and Recycle Bin, with sizes and a dot-matrix disk meter that uses the
+  drive's own usage figures.
+- **Culprits**: under every big folder, spacehound shows where the space really
+  is by following the biggest subfolder down. Press `g` to jump there.
+- **Labels**: every item is tagged `junk`, `unused`, `system` or `installed app`
+  (or left as yours), with a one-line reason. Press `f` to show only junk and
+  unused items.
+- **Installed apps outside Program Files**: apps that install into AppData (such
+  as CapCut or Discord) are found through Windows' list of installed programs and
+  labelled `installed app`, with how to uninstall them. Their folders are never
+  offered for the Recycle Bin, but the caches inside them still are.
+- **Last used**: each item shows when it was last opened or changed. A folder is
+  dated by the newest change anywhere inside it, never by its own date, so an app
+  folder made two years ago whose files changed this week is not called unused.
+  An app folder also counts when a program inside it was last started
+  (*app opened 3 days ago*). Files are only called opened when Windows records
+  when files are opened.
+- **Drives**: every internal and USB drive gets its own scan. Switch with `v` or `1`-`9`.
+- **Clearing**: clear all caches or empty this account's Recycle Bin with `c`, or
+  remove a single item with `Del`. Every removal needs a second keypress.
+- **Command-line options**: `--plain` (text summary), `--json` (summary as JSON;
+  a name that is not valid Unicode shows `�` in place of the odd characters),
+  `--drives` (list drives), `--drive` (start on a given drive), `--demo` (a made-up
+  PC that reads and deletes nothing) and `--dry-run` (clearing only pretends).
+- **Desktop app** (`spacehound-desktop`): the same scan, categories, labels and
+  safe clearing in a window, with a Windows installer (`.exe` setup and `.msi`).
+  The confirmation dialog lists exactly what goes and its size, a banner shows
+  while dry run is on, and the arrow keys move through the list. A compact header
+  leaves the item list most of the window, and when the window's usual size does
+  not fit the screen (a 1080p laptop at 150%, for example) it opens maximized.
+- **Progress**: while a drive is scanned, both apps show how much has been
+  measured out of about what the drive uses, and how long it has taken
+  (*measuring · 38 GB of about 214 GB · 12s · about 40s left*). From the second
+  scan of a drive on, they also say about how long is left, based on how long the
+  last scan took. There is no percent, because bytes measured say little about
+  time left.
 - **Caches inside apps**: Caches now lists the cache folders inside app folders
   (CapCut, Discord, Teams, Slack, VS Code and other Electron and Chromium apps),
   each named after its app (*CapCut cache*). Clearing one empties it and keeps
@@ -76,77 +121,6 @@ number and date. [docs/RELEASING.md](docs/RELEASING.md) explains the steps.
   the disk bar is one `Tab` stop moved with the arrow keys, dialogs keep the
   focus inside, `Esc` closes Settings and the tour, and `Ctrl+F` jumps to the
   search.
-
-### Changed
-
-- An app folder that holds caches is listed once in Apps, without its caches,
-  so nothing is counted twice. Its date still counts what changed inside its
-  caches.
-- A cache opened from another list, such as CapCut's cache opened from Apps, is
-  deleted for good as a cache instead of going to the Recycle Bin.
-- A leftover app folder that holds only caches can go to the Recycle Bin whole,
-  caches included; the confirmation shows the full size.
-- Scans list folders with fewer calls into Windows, and use more threads while
-  the disk is not cached yet, so they finish somewhat sooner.
-- The desktop app no longer always opens dark: by default it follows Windows.
-  Choose *Dark* in Settings for the old look.
-- Terminal: `s` now sorts the list. Inside System data's parts it still opens
-  Storage Sense.
-- `--json` names follow the language; category ids stay the same.
-
-### Fixed
-
-- Desktop: the `installed app` tag was drawn as tall as the window.
-
-### Removed
-
-## [0.1.0] - 2026-12-05
-
-The first release.
-
-### Added
-
-- **Terminal app** (`spacehound.exe`): scans a drive and opens an interactive
-  view in the terminal, with mouse support. Press `?` to see every key. It works in
-  Windows Terminal and in the classic console window, and when started with a
-  double-click it waits for Enter before its window closes.
-- **Categories**: Apps, Developer, Photos, Videos, Music, Documents, System data,
-  Caches and Recycle Bin, with sizes and a dot-matrix disk meter that uses the
-  drive's own usage figures.
-- **Culprits**: under every big folder, spacehound shows where the space really
-  is by following the biggest subfolder down. Press `g` to jump there.
-- **Labels**: every item is tagged `junk`, `unused`, `system` or `installed app`
-  (or left as yours), with a one-line reason. Press `f` to show only junk and
-  unused items.
-- **Installed apps outside Program Files**: apps that install into AppData (such
-  as CapCut or Discord) are found through Windows' list of installed programs and
-  labelled `installed app`, with how to uninstall them. Their folders are never
-  offered for the Recycle Bin, but the caches inside them still are.
-- **Last used**: each item shows when it was last opened or changed. A folder is
-  dated by the newest change anywhere inside it, never by its own date, so an app
-  folder made two years ago whose files changed this week is not called unused.
-  An app folder also counts when a program inside it was last started
-  (*app opened 3 days ago*). Files are only called opened when Windows records
-  when files are opened.
-- **Drives**: every internal and USB drive gets its own scan. Switch with `v` or `1`-`9`.
-- **Clearing**: clear all caches or empty this account's Recycle Bin with `c`, or
-  remove a single item with `Del`. Every removal needs a second keypress.
-- **Command-line options**: `--plain` (text summary), `--json` (summary as JSON;
-  a name that is not valid Unicode shows `�` in place of the odd characters),
-  `--drives` (list drives), `--drive` (start on a given drive), `--demo` (a made-up
-  PC that reads and deletes nothing) and `--dry-run` (clearing only pretends).
-- **Desktop app** (`spacehound-desktop`): the same scan, categories, labels and
-  safe clearing in a window, with a Windows installer (`.exe` setup and `.msi`).
-  The confirmation dialog lists exactly what goes and its size, a banner shows
-  while dry run is on, and the arrow keys move through the list. A compact header
-  leaves the item list most of the window, and when the window's usual size does
-  not fit the screen (a 1080p laptop at 150%, for example) it opens maximized.
-- **Progress**: while a drive is scanned, both apps show how much has been
-  measured out of about what the drive uses, and how long it has taken
-  (*measuring · 38 GB of about 214 GB · 12s · about 40s left*). From the second
-  scan of a drive on, they also say about how long is left, based on how long the
-  last scan took. There is no percent, because bytes measured say little about
-  time left.
 - **Safety rules**, shared by both apps:
   - Only caches and Recycle Bin items are deleted for good. Everything else goes
     to the Recycle Bin, where it can be restored, and spacehound asks first if

@@ -20,6 +20,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Build the C runtime into both apps, so they run on a PC without the
+  # Visual C++ Redistributable: nothing to install besides spacehound.
+  CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
 
 jobs:
   release:

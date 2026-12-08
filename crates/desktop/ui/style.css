@@ -438,6 +438,18 @@ button:disabled { cursor: default; opacity: 0.5; }
 .place { color: var(--faint); word-break: break-all; }
 .size { margin-left: auto; font-family: var(--mono); font-weight: 500; white-space: nowrap; }
 .pct { font-family: var(--mono); color: var(--faint); font-size: 12px; white-space: nowrap; }
+.amount { margin-left: auto; flex: none; display: inline-flex; align-items: baseline; gap: 12px; white-space: nowrap; }
+/* In a usual window an item's line never wraps: where it is and when it was
+   used give way first, then the name, each ending in "…" (hover shows it all).
+   A narrow window lets the line wrap instead. */
+@media (min-width: 1100px) {
+  .item-row { flex-wrap: nowrap; }
+  .item-row > * { flex: none; }
+  .item-row > .name, .item-row > .place, .item-row > .small { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; word-break: normal; }
+  .item-row > .name { flex: 0 0.05 auto; }
+  .item-row > .place { flex: 0 10 auto; }
+  .item-row > .small { flex: 0 2 auto; }
+}
 .small { color: var(--muted); font-size: 13px; }
 .stale { color: var(--amber); }
 .tag { border-radius: 999px; padding: 1px 10px; font-size: 12px; font-weight: 600; white-space: nowrap; }
