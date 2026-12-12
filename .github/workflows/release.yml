@@ -2,7 +2,12 @@
 # Started by hand from the Actions tab instead, it is a trial run: it builds
 # everything for the version in Cargo.toml and keeps the files as a download
 # on the run's page, but publishes nothing.
+# Either way, verify-sandbox installs and runs the built files on Windows
+# Server 2022 and 2025 first; the release is published only if both pass.
 # The steps for the maintainer are in docs/RELEASING.md.
+#
+# Third-party actions are pinned to a full commit SHA, with the version in a
+# comment; Dependabot (.github/dependabot.yml) updates both.
 name: Release
 
 on:
@@ -12,7 +17,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -25,9 +30,11 @@ env:
   CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
 
 jobs:
-  release:
-    name: release
+  build:
+    name: build
     runs-on: windows-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
     defaults:
       run:
         shell: pwsh
@@ -36,7 +43,9 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
 
       - name: Check the tag is on main
         if: github.event_name == 'push'
@@ -121,9 +130,11 @@ jobs:
         with:
           node-version: lts/*
 
+      # Pinned: keep the CLI on the same minor version as the tauri crate in
+      # Cargo.lock (tauri 2.11.x here). Dependabot does not see this line.
       - name: Build the desktop installers
         working-directory: crates/desktop
-        run: npx --yes @tauri-apps/cli@2 build
+        run: npx --yes @tauri-apps/cli@2.11.5 build
 
       - name: Collect the installers
         env:
@@ -148,21 +159,119 @@ jobs:
           [IO.File]::WriteAllText((Join-Path $PWD 'SHA256SUMS.txt'), ($sums -join "`n") + "`n")
           Get-Content SHA256SUMS.txt
 
-      - name: Keep the files on the run's page (trial run)
-        if: github.event_name == 'workflow_dispatch'
+      # A trial run keeps the files on the run's page for 7 days; a tagged
+      # run passes them on to verify-sandbox and publish.
+      - name: Keep the files
         uses: actions/upload-artifact@v7
         with:
-          name: spacehound-${{ steps.meta.outputs.version }}-trial
+          name: spacehound-${{ steps.meta.outputs.version }}${{ github.event_name == 'workflow_dispatch' && '-trial' || '' }}
           path: dist/*
           if-no-files-found: error
           retention-days: 7
 
-      - name: Publish the GitHub release
-        if: github.event_name == 'push'
-        uses: softprops/action-gh-release@v3
+      - name: Keep the release notes
+        uses: actions/upload-artifact@v7
         with:
-          name: spacehound ${{ steps.meta.outputs.version }}
+          name: release-notes
+          path: release-notes.md
+          if-no-files-found: error
+          retention-days: 7
+
+  # Checks the built files on two Windows versions before anything is published:
+  # the checksums, the terminal app in a clean Server Core container (no Visual
+  # C++ runtime), and the .msi installed, started and uninstalled on the VM.
+  verify-sandbox:
+    name: verify-sandbox (${{ matrix.os }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            container_image: mcr.microsoft.com/windows/servercore:ltsc2022
+          - os: windows-2025
+            container_image: mcr.microsoft.com/windows/servercore:ltsc2025
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/scripts
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: spacehound-${{ needs.build.outputs.version }}${{ github.event_name == 'workflow_dispatch' && '-trial' || '' }}
+          path: dist
+
+      - name: Check every file against SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          $listed = @{}
+          foreach ($line in Get-Content SHA256SUMS.txt) {
+            if (-not $line.Trim()) { continue }
+            if ($line -notmatch '^([0-9a-f]{64})  (.+)$') { throw "Bad line in SHA256SUMS.txt: $line" }
+            $listed[$Matches[2]] = $Matches[1]
+          }
+          $files = @(Get-ChildItem -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' })
+          if ($files.Count -ne 3 -or $listed.Count -ne $files.Count) {
+            throw "Expected 3 files, all listed in SHA256SUMS.txt; found $($files.Count) files and $($listed.Count) lines"
+          }
+          foreach ($file in $files) {
+            $actual = (Get-FileHash -Path $file.FullName -Algorithm SHA256).Hash.ToLower()
+            if ($listed[$file.Name] -ne $actual) { throw "$($file.Name): checksum $actual does not match SHA256SUMS.txt" }
+            Write-Output "OK  $($file.Name)"
+          }
+
+      - name: Check the terminal app in a clean ${{ matrix.container_image }} container
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          $zip = Get-Item "dist/spacehound-$($env:VERSION)-windows-x64.zip"
+          Expand-Archive -Path $zip.FullName -DestinationPath "$env:RUNNER_TEMP/cli"
+          ./.github/scripts/run-container-check.ps1 -Exe "$env:RUNNER_TEMP/cli/spacehound.exe" -Image '${{ matrix.container_image }}' -Version $env:VERSION
+
+      - name: Install, start and uninstall the desktop .msi on the VM
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          $msi = @(Get-ChildItem -Path dist -Filter "spacehound-desktop_$($env:VERSION)_x64.msi")
+          if ($msi.Count -ne 1) { throw "Expected one spacehound-desktop_$($env:VERSION)_x64.msi in dist, found $($msi.Count)" }
+          ./.github/scripts/check-msi.ps1 -Msi $msi[0].FullName -LogDir "$env:RUNNER_TEMP/msi-logs"
+
+      - name: Keep the msiexec logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: msi-logs-${{ matrix.os }}
+          path: ${{ runner.temp }}/msi-logs
+          if-no-files-found: ignore
+          retention-days: 7
+
+  publish:
+    name: publish
+    needs: [build, verify-sandbox]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: spacehound-${{ needs.build.outputs.version }}
+          path: dist
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-notes
+
+      - name: Publish the GitHub release
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        with:
+          name: spacehound ${{ needs.build.outputs.version }}
           body_path: release-notes.md
-          prerelease: ${{ contains(steps.meta.outputs.version, '-') }}
+          prerelease: ${{ contains(needs.build.outputs.version, '-') }}
           fail_on_unmatched_files: true
           files: dist/*

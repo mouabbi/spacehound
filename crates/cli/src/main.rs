@@ -4,13 +4,19 @@
 mod app;
 mod console;
 mod input;
-mod launch;
 mod meter;
 mod plain;
 mod ui;
 
 use std::io::{IsTerminal, stdout};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Time between frames while something on screen moves.
+const FRAME: Duration = Duration::from_millis(33);
+/// How long to wait for a key when nothing moves.
+const IDLE_WAIT: Duration = Duration::from_millis(250);
+/// The longest the screen goes without being drawn again.
+const HEARTBEAT: Duration = Duration::from_secs(1);
 
 use ratatui::crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind};
 use ratatui::crossterm::execute;
@@ -159,14 +165,27 @@ fn interactive(opts: Options, light: bool) -> std::io::Result<()> {
     let mut ui = ui::Ui { light, ..ui::Ui::default() };
 
     let result = (|| -> std::io::Result<()> {
+        // Drawn ~30 times a second while something moves; when nothing does,
+        // only after a key, a click, a resize or a change, and once a second
+        // for times on screen ("12s", "a moment ago"). Idle, it costs nothing.
+        let mut dirty = true;
+        let mut drawn = Instant::now();
         loop {
-            app.tick();
-            ui.meter.step(&app);
-            terminal.draw(|frame| ui::draw(frame, &mut app, &mut ui))?;
+            dirty |= app.tick();
+            let moving = app.lively() || !ui.meter.settled(&app);
+            if moving {
+                ui.meter.step(&app);
+            }
+            if dirty || moving || drawn.elapsed() >= HEARTBEAT {
+                terminal.draw(|frame| ui::draw(frame, &mut app, &mut ui))?;
+                drawn = Instant::now();
+                dirty = false;
+            }
             if app.quit {
                 return Ok(());
             }
-            if event::poll(Duration::from_millis(33))? {
+            if event::poll(if moving { FRAME } else { IDLE_WAIT })? {
+                dirty = true;
                 loop {
                     match event::read()? {
                         // Windows reports key releases too; act on presses only.

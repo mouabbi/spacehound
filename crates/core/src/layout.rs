@@ -56,6 +56,63 @@ pub struct Env {
     pub program_files: PathBuf,
     pub program_files_x86: PathBuf,
     pub program_data: PathBuf,
+    /// Pictures, Documents, Downloads, ...: where Windows keeps them for this
+    /// account, which may be outside the home folder.
+    pub folders: UserFolders,
+}
+
+/// The account's own folders, as Windows knows them. OneDrive backup moves
+/// them to `~\OneDrive\Documents` and the like, and anyone may move one to
+/// another drive (`D:\Downloads`) from its Properties › Location.
+#[derive(Clone, Debug)]
+pub struct UserFolders {
+    pub pictures: PathBuf,
+    pub videos: PathBuf,
+    pub music: PathBuf,
+    pub documents: PathBuf,
+    pub desktop: PathBuf,
+    pub downloads: PathBuf,
+}
+
+impl UserFolders {
+    /// Where they are when nobody moved them: directly in the home folder.
+    pub fn under(home: &Path) -> UserFolders {
+        UserFolders {
+            pictures: home.join("Pictures"),
+            videos: home.join("Videos"),
+            music: home.join("Music"),
+            documents: home.join("Documents"),
+            desktop: home.join("Desktop"),
+            downloads: home.join("Downloads"),
+        }
+    }
+
+    /// Where Windows says they are (its known folders), each falling back
+    /// to the home folder when Windows does not say.
+    pub fn current(home: &Path) -> UserFolders {
+        let at = |guid: &str, fallback: PathBuf| crate::sys::known_folder(guid).unwrap_or(fallback);
+        let usual = UserFolders::under(home);
+        UserFolders {
+            pictures: at("{33E28130-4E1E-4676-835A-98395C3BC3BB}", usual.pictures),
+            videos: at("{18989B1D-99B5-455B-841C-AB7C74E4DDFC}", usual.videos),
+            music: at("{4BD8D571-6D19-48D3-BE97-422220080E43}", usual.music),
+            documents: at("{FDD39AD0-238F-46AF-ADB4-6C85480369C7}", usual.documents),
+            desktop: at("{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}", usual.desktop),
+            downloads: at("{374DE290-123F-4565-9164-39C4925E467B}", usual.downloads),
+        }
+    }
+
+    /// Each folder as a root of its category.
+    fn roots(&self) -> [Root; 6] {
+        [
+            Root::new(self.pictures.clone(), Photos),
+            Root::new(self.videos.clone(), Videos),
+            Root::new(self.music.clone(), Music),
+            Root::new(self.documents.clone(), Documents),
+            Root::new(self.desktop.clone(), Documents),
+            Root::new(self.downloads.clone(), Documents),
+        ]
+    }
 }
 
 fn env_dir(name: &str, fallback: impl FnOnce() -> PathBuf) -> PathBuf {
@@ -69,6 +126,7 @@ impl Env {
         let local = env_dir("LOCALAPPDATA", || home.join("AppData").join("Local"));
         let roaming = env_dir("APPDATA", || home.join("AppData").join("Roaming"));
         Env {
+            folders: UserFolders::current(&home),
             program_files: env_dir("ProgramFiles", || PathBuf::from(&drive).join("Program Files")),
             program_files_x86: env_dir("ProgramFiles(x86)", || PathBuf::from(&drive).join("Program Files (x86)")),
             program_data: env_dir("ProgramData", || PathBuf::from(&drive).join("ProgramData")),
@@ -430,12 +488,7 @@ pub(crate) fn parts_for(drive: &Drive, env: &Env) -> (LayoutParts, Vec<PathBuf>)
             r(l("Docker"), Developer),
             r(l("pnpm"), Developer),
             r(a("npm"), Developer),
-            r(h("Pictures"), Photos),
-            r(h("Videos"), Videos),
-            r(h("Music"), Music),
-            r(h("Documents"), Documents),
-            r(h("Desktop"), Documents),
-            r(h("Downloads"), Documents),
+            // Pictures, Documents, Downloads, ... are added below, wherever they are.
             r(h("OneDrive"), Documents),
             r(drive.root.join("Users\\Public"), Documents),
             // The rest of the home folder: project folders count as your
@@ -532,6 +585,7 @@ pub(crate) fn parts_for(drive: &Drive, env: &Env) -> (LayoutParts, Vec<PathBuf>)
     } else {
         roots.push(Root::new(drive.root.clone(), Documents));
     }
+    roots.extend(user_folders_on(drive, env, &roots, &managed));
 
     // On every drive: installed programs and Store apps belong to their installer.
     for (i, folder) in DRIVE_MANAGED.iter().enumerate() {
@@ -539,6 +593,23 @@ pub(crate) fn parts_for(drive: &Drive, env: &Env) -> (LayoutParts, Vec<PathBuf>)
     }
 
     (LayoutParts { drive: drive.clone(), home, roots, look_only: None, skip, protected, managed }, sealed)
+}
+
+/// The account's own folders that are on this drive, wherever Windows keeps
+/// them: `D:\Downloads` counts as Documents on D:, `~\OneDrive\Pictures` as
+/// Photos on C:. One on another drive is left to that drive's layout. Never
+/// the drive itself, a folder already measured, or one inside a managed folder.
+fn user_folders_on(drive: &Drive, env: &Env, roots: &[Root], managed: &[(PathBuf, &'static str)]) -> Vec<Root> {
+    let drive_key = key(&drive.root);
+    let mut taken: HashSet<String> = roots.iter().map(|r| key(&r.path)).collect();
+    env.folders
+        .roots()
+        .into_iter()
+        .filter(|root| {
+            let k = key(&root.path);
+            inside(&k, &drive_key) && !managed.iter().any(|(dir, _)| at_or_inside(&k, &key(dir))) && taken.insert(k)
+        })
+        .collect()
 }
 
 /// Keeps roots that exist and are real folders. A root that is a junction or
@@ -749,6 +820,57 @@ mod tests {
         let l = layout();
         assert_eq!(l.place("c:\\", "WindowsApps", Documents, None), Some(System));
         assert_eq!(l.place("c:\\", "WpSystem", Documents, None), Some(System));
+    }
+
+    #[test]
+    fn user_folders_count_where_windows_keeps_them() {
+        let home = PathBuf::from("C:\\Users\\mo");
+        let mut folders = UserFolders::under(&home);
+        folders.documents = home.join("OneDrive\\Documents");
+        folders.pictures = home.join("OneDrive\\Pictures");
+        folders.downloads = PathBuf::from("D:\\Downloads");
+        folders.videos = PathBuf::from("D:\\");
+        folders.music = PathBuf::from("C:\\Program Files\\Music");
+        let env = Env {
+            folders,
+            local: home.join("AppData\\Local"),
+            roaming: home.join("AppData\\Roaming"),
+            home: home.clone(),
+            program_files: PathBuf::from("C:\\Program Files"),
+            program_files_x86: PathBuf::from("C:\\Program Files (x86)"),
+            program_data: PathBuf::from("C:\\ProgramData"),
+        };
+        let category_of = |roots: &[Root], path: &str| {
+            let k = key(Path::new(path));
+            let found: Vec<CategoryId> = roots.iter().filter(|r| key(&r.path) == k).map(|r| r.category).collect();
+            assert!(found.len() <= 1, "{path} is a root twice: {found:?}");
+            found.first().copied()
+        };
+        let c = parts_for(&Drive::new('C', "Windows", "NTFS", DriveKind::System), &env).0.roots;
+        assert_eq!(category_of(&c, "C:\\Users\\mo\\OneDrive\\Documents"), Some(Documents));
+        assert_eq!(category_of(&c, "C:\\Users\\mo\\OneDrive\\Pictures"), Some(Photos));
+        assert_eq!(category_of(&c, "C:\\Users\\mo\\Desktop"), Some(Documents), "not moved: in the home folder");
+        assert_eq!(category_of(&c, "C:\\Users\\mo\\Documents"), None, "the old place is just a folder in home now");
+        assert_eq!(category_of(&c, "D:\\Downloads"), None, "another drive's folder is left to that drive");
+        assert_eq!(category_of(&c, "C:\\Program Files\\Music"), None, "never inside a managed folder");
+        let d = parts_for(&Drive::new('D', "Data", "NTFS", DriveKind::Data), &env).0.roots;
+        assert_eq!(category_of(&d, "D:\\Downloads"), Some(Documents));
+        assert_eq!(category_of(&d, "D:\\"), Some(Documents), "the drive itself stays one root, not Videos");
+        assert_eq!(d.len(), 2, "{d:?}");
+        // On D:, the moved Downloads folder is guarded like the one in home.
+        let l = Layout::new(parts_for(&Drive::new('D', "Data", "NTFS", DriveKind::Data), &env).0);
+        assert!(l.is_protected("d:\\downloads"));
+        assert!(!l.is_protected("d:\\downloads\\setup.exe"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reads_this_accounts_folders_from_windows() {
+        let home = Env::current().home;
+        let folders = UserFolders::current(&home);
+        for path in [&folders.pictures, &folders.documents, &folders.downloads, &folders.desktop] {
+            assert!(path.is_absolute(), "{}", path.display());
+        }
     }
 
     #[test]

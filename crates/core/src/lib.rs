@@ -1,7 +1,8 @@
 //! The parts of spacehound that know nothing about the screen: measuring a
 //! drive, sorting what is on it into categories, labelling items as junk or
-//! unused, finding where the space in a folder really is, and removing things
-//! safely. The terminal app and a future desktop app both build on this.
+//! unused, finding where the space in a folder really is, removing things
+//! safely, and opening what Windows offers (uninstallers, Settings). The
+//! terminal app and the desktop app both build on this.
 
 pub mod appcaches;
 pub mod apps;
@@ -21,6 +22,7 @@ pub mod paths;
 pub mod recycle;
 pub mod saved;
 pub mod scan;
+pub mod shell;
 pub mod sys;
 pub mod system_data;
 
@@ -56,6 +58,7 @@ mod test_util {
         use crate::layout::{Env, parts_for};
         let home = PathBuf::from("C:\\Users\\mo");
         let env = Env {
+            folders: crate::layout::UserFolders::under(&home),
             local: home.join("AppData\\Local"),
             roaming: home.join("AppData\\Roaming"),
             home,

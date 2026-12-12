@@ -16,58 +16,90 @@ use crate::categories::CategoryId;
 use crate::classify::{Usage, UsageKind, is_whole};
 use crate::launches::{self, Launch};
 use crate::layout::Layout;
-use crate::paths::{at_or_inside, inside, key};
+use crate::paths::{at_or_inside, inside, is_odd_form, key};
 use crate::recycle;
 use crate::scan::{Item, dir_size, modified_ms};
-use crate::sys::{self, file_bytes, is_link, is_link_path};
+use crate::sys::{self, file_bytes, is_link};
 use crate::{t, tn};
 
-/// Folder sizes measured on the way to a culprit. Opening one of those
-/// folders later reuses them, so diving in is instant.
-static KNOWN: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// What is known about a folder measured so far: its size, when a culprit
+/// search measured it, and the newest change inside it (see
+/// [`crate::scan::Measure::newest`]), from the scan, a listing or a culprit
+/// search. Opening a folder measured on the way to a culprit is then
+/// instant, and dating a folder costs nothing.
+#[derive(Clone, Copy, Debug, Default)]
+struct Measured {
+    size: Option<u64>,
+    /// Some(None) for a measured folder with nothing dated inside.
+    newest: Option<Option<i64>>,
+    /// Only learned on the way to a culprit: the first to go when the cache is full.
+    walked: bool,
+}
 
-/// The newest change inside each folder measured so far (see
-/// [`crate::scan::Measure::newest`]), by the scan, a listing or a culprit
-/// search: dating a folder then costs nothing. None for a measured folder
-/// with nothing dated inside.
-static NEWEST: LazyLock<Mutex<HashMap<String, Option<i64>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// One map for both, so each folder's path is kept once. Bounded: a culprit
+/// search in a big folder measures tens of thousands of folders, and only
+/// the big ones near the top are worth remembering.
+static MEASURED: LazyLock<Mutex<HashMap<String, Measured>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// At most this many folders are remembered (a few MB at most).
+const CACHE_CAP: usize = 10_000;
+/// A culprit search remembers folders at least this big, and every folder
+/// in its first levels whatever its size.
+const CACHE_MIN_BYTES: u64 = 1_000_000;
+const CACHE_ALL_LEVELS: usize = 2;
+
+/// Adds to what is known about a folder. Folders the scan or a listing
+/// measured are kept over those only met on the way to a culprit; when the
+/// cache is full of those, nothing more is added.
+fn store(map: &mut HashMap<String, Measured>, key: String, walked: bool, update: impl FnOnce(&mut Measured)) {
+    if let Some(entry) = map.get_mut(&key) {
+        update(entry);
+        entry.walked &= walked;
+        return;
+    }
+    if map.len() >= CACHE_CAP {
+        if walked {
+            return;
+        }
+        map.retain(|_, m| !m.walked);
+        if map.len() >= CACHE_CAP {
+            return;
+        }
+    }
+    let mut entry = Measured { walked, ..Measured::default() };
+    update(&mut entry);
+    map.insert(key, entry);
+}
 
 /// Drops remembered sizes and dates for a path, everything inside it, and every folder above it.
 pub fn forget_sizes(path: &Path) {
     let target = key(path);
-    let stale = |k: &String| at_or_inside(k, &target) || at_or_inside(&target, k);
-    if let Ok(mut known) = KNOWN.lock() {
-        known.retain(|k, _| !stale(k));
-    }
-    if let Ok(mut newest) = NEWEST.lock() {
-        newest.retain(|k, _| !stale(k));
+    if let Ok(mut measured) = MEASURED.lock() {
+        measured.retain(|k, _| !(at_or_inside(k, &target) || at_or_inside(&target, k)));
     }
 }
 
 pub fn forget_all_sizes() {
-    if let Ok(mut known) = KNOWN.lock() {
-        known.clear();
-    }
-    if let Ok(mut newest) = NEWEST.lock() {
-        newest.clear();
+    if let Ok(mut measured) = MEASURED.lock() {
+        measured.clear();
     }
 }
 
 fn known_size(path: &Path) -> Option<u64> {
-    KNOWN.lock().ok()?.get(&key(path)).copied()
+    MEASURED.lock().ok()?.get(&key(path))?.size
 }
 
 /// Remembers the newest change inside a folder that was just measured.
 pub fn remember_newest(path: &Path, newest: Option<i64>) {
-    if let Ok(mut known) = NEWEST.lock() {
-        known.insert(key(path), newest);
+    if let Ok(mut measured) = MEASURED.lock() {
+        store(&mut measured, key(path), false, |m| m.newest = Some(newest));
     }
 }
 
 /// The newest change inside a folder: Some(None) when it was measured and
 /// holds nothing dated, None when it was not measured yet.
 fn known_newest(path: &Path) -> Option<Option<i64>> {
-    NEWEST.lock().ok()?.get(&key(path)).copied()
+    MEASURED.lock().ok()?.get(&key(path))?.newest
 }
 
 // ---- listing a folder ---------------------------------------------------------
@@ -219,17 +251,34 @@ fn walk(path: &Path, depth: usize, cancel: &AtomicBool) -> Node {
         }
         return node;
     }
-    node.kids = folders.par_iter().map(|f| walk(f, depth + 1, cancel)).collect();
+    // Something that is one unit to you (node_modules, a build cache) is
+    // measured whole, as the culprit stops there: none of the thousands of
+    // folders inside it is kept in the tree or remembered.
+    node.kids = folders.par_iter().map(|f| if is_whole(f) { whole(f, cancel) } else { walk(f, depth + 1, cancel) }).collect();
     node.size += node.kids.iter().map(|k| k.size).sum::<u64>();
     node.newest = node.kids.iter().map(|k| k.newest).fold(node.newest, Option::max);
     node
 }
 
-fn remember(node: &Node, known: &mut HashMap<String, u64>, newest: &mut HashMap<String, Option<i64>>) {
-    known.insert(key(&node.path), node.size);
-    newest.insert(key(&node.path), node.newest);
+/// A folder measured as one leaf of the tree.
+fn whole(path: &Path, cancel: &AtomicBool) -> Node {
+    let measure = dir_size(path, cancel);
+    Node { path: path.to_path_buf(), size: measure.bytes, newest: measure.newest, kids: Vec::new(), biggest_file: None }
+}
+
+/// Remembers the folders of a culprit search worth remembering: all of its
+/// first levels, and below them only folders of a megabyte or more.
+fn remember(node: &Node, depth: usize, measured: &mut HashMap<String, Measured>) {
+    if depth > CACHE_ALL_LEVELS && node.size < CACHE_MIN_BYTES {
+        // Everything inside is smaller still.
+        return;
+    }
+    store(measured, key(&node.path), true, |m| {
+        m.size = Some(node.size);
+        m.newest = Some(node.newest);
+    });
     for kid in &node.kids {
-        remember(kid, known, newest);
+        remember(kid, depth + 1, measured);
     }
 }
 
@@ -240,9 +289,9 @@ fn remember(node: &Node, known: &mut HashMap<String, u64>, newest: &mut HashMap<
 pub fn find_culprit(path: &Path, cancel: &AtomicBool) -> Culprit {
     let tree = walk(path, 0, cancel);
     if !cancel.load(Ordering::Relaxed)
-        && let (Ok(mut known), Ok(mut newest)) = (KNOWN.lock(), NEWEST.lock())
+        && let Ok(mut measured) = MEASURED.lock()
     {
-        remember(&tree, &mut known, &mut newest);
+        remember(&tree, 0, &mut measured);
     }
 
     let mut chain = Vec::new();
@@ -381,6 +430,11 @@ pub fn cannot_remove(path: &Path, layout: &Layout) -> Option<String> {
 /// into a sealed folder (keys, browser profiles), or None. Checked again
 /// right before anything is deleted or moved to the Recycle Bin.
 pub fn risky(path: &Path, layout: &Layout) -> Option<&'static str> {
+    // First: `Downloads\..\..\Windows` has a key inside Downloads, so no
+    // check below could be trusted with it.
+    if is_odd_form(path) {
+        return Some(t!("refuse.odd_path"));
+    }
     let target = key(path);
     // A named root is a cache listed as one item ("CapCut cache"): nothing
     // needs the folder, and removing it as an item empties it.
@@ -432,9 +486,20 @@ pub fn has_odd_name(path: &Path) -> bool {
 }
 
 /// True when the item, or any folder above it, is a junction or link: the
-/// path would then lead somewhere other than where the scan found it.
+/// path would then lead somewhere other than where the scan found it. Also
+/// true when the item or a folder above it may not be looked at: what cannot
+/// be checked is not removed. A path that is not there is not a link.
 pub fn via_link(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|md| is_link(&md)) || path.ancestors().skip(1).any(is_link_path)
+    path.ancestors().filter(|p| !p.as_os_str().is_empty()).any(|p| match fs::symlink_metadata(p) {
+        Ok(md) => is_link(&md),
+        Err(e) => link_check_fails(&e),
+    })
+}
+
+/// True for an error that leaves open whether a path is a link: any but
+/// "not there". Removing the item itself would fail on those anyway.
+fn link_check_fails(error: &std::io::Error) -> bool {
+    error.kind() != std::io::ErrorKind::NotFound
 }
 
 fn capitalize(text: &str) -> String {
@@ -584,9 +649,10 @@ pub fn drop_record(path: &Path, layout: &Layout) {
     }
 }
 
-/// Opens Explorer with the item selected.
+/// Opens Explorer with the item selected. Explorer is started from the
+/// Windows folder by its full path, never looked up on the PATH.
 pub fn reveal(path: &Path) -> Result<(), String> {
-    let mut command = std::process::Command::new("explorer.exe");
+    let mut command = std::process::Command::new(sys::windows_dir().join("explorer.exe"));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -616,6 +682,61 @@ mod tests {
         assert_eq!(culprit.chain[1].size, 90_000);
         assert_eq!(known_size(&root.join("app")), Some(90_000));
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn measures_node_modules_whole_without_remembering_inside_it() {
+        let root = temp_folder("culprit-whole");
+        let modules = root.join("app").join("node_modules");
+        for i in 0..30 {
+            fs::create_dir_all(modules.join(format!("pkg{i}")).join("lib")).unwrap();
+            fs::write(modules.join(format!("pkg{i}")).join("lib").join("index.js"), vec![0u8; 3_000]).unwrap();
+        }
+        let culprit = find_culprit(&root, &AtomicBool::new(false));
+        let names: Vec<String> = culprit.chain.iter().map(|i| crate::paths::name(&i.path)).collect();
+        assert_eq!(names, vec!["app", "node_modules"]);
+        assert_eq!(culprit.chain[1].size, 90_000);
+        assert_eq!(known_size(&modules), Some(90_000));
+        assert_eq!(known_size(&modules.join("pkg0")), None, "nothing inside node_modules is remembered");
+        assert_eq!(known_size(&modules.join("pkg0").join("lib")), None);
+        forget_sizes(&root);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_size_cache_stays_bounded() {
+        let mut map = HashMap::new();
+        let walked = |map: &mut HashMap<String, Measured>, i: usize| store(map, format!("c:\\w{i}"), true, |m| m.size = Some(1));
+        for i in 0..CACHE_CAP + 500 {
+            walked(&mut map, i);
+        }
+        assert_eq!(map.len(), CACHE_CAP, "a culprit search never grows it past the cap");
+        // What the scan dates is kept over what a culprit search only passed.
+        store(&mut map, "c:\\scanned".into(), false, |m| m.newest = Some(Some(5)));
+        assert_eq!(map["c:\\scanned"].newest, Some(Some(5)));
+        assert!(map.len() <= CACHE_CAP);
+        for i in 0..CACHE_CAP + 10 {
+            store(&mut map, format!("c:\\s{i}"), false, |m| m.newest = Some(None));
+        }
+        assert_eq!(map.len(), CACHE_CAP, "full of kept folders: nothing more is added");
+        // Updating one already there still works, and makes it kept.
+        walked(&mut map, CACHE_CAP + 1_000);
+        store(&mut map, "c:\\s0".into(), true, |m| m.size = Some(9));
+        assert_eq!((map["c:\\s0"].size, map["c:\\s0"].walked), (Some(9), false));
+    }
+
+    #[test]
+    fn a_culprit_search_remembers_only_big_or_shallow_folders() {
+        let leaf =
+            |path: &str, size: u64, kids: Vec<Node>| Node { path: PathBuf::from(path), size, newest: None, kids, biggest_file: None };
+        let deep = leaf("C:\\a\\b\\c\\small", 10, vec![]);
+        let big = leaf("C:\\a\\b\\c\\big", 5_000_000, vec![]);
+        let tree = leaf("C:\\a", 5_000_010, vec![leaf("C:\\a\\b", 5_000_010, vec![leaf("C:\\a\\b\\c", 5_000_010, vec![deep, big])])]);
+        let mut map = HashMap::new();
+        remember(&tree, 0, &mut map);
+        let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(keys, ["c:\\a", "c:\\a\\b", "c:\\a\\b\\c", "c:\\a\\b\\c\\big"]);
     }
 
     #[test]
@@ -1024,6 +1145,71 @@ mod tests {
         drop(held);
         delete_for_good(&bin.join("$RCD.txt"), CategoryId::Trash, &l).unwrap();
         assert!(!bin.join("$ICD.txt").exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn refuses_paths_that_climb_out_with_dot_dot() {
+        let base = Path::new("C:\\sh-test");
+        let home = base.join("home");
+        let downloads = home.join("Downloads");
+        let l = layout(
+            base,
+            vec![Root::new(downloads.clone(), CategoryId::Documents), Root::new(base.join("cache"), CategoryId::Caches)],
+            vec![],
+        );
+        let sneaky = downloads.join("..\\..\\Windows");
+        // The key alone says it is inside Downloads.
+        assert!(l.is_known(&key(&sneaky)));
+        assert_eq!(risky(&sneaky, &l), Some(t!("refuse.odd_path")));
+        assert_eq!(cannot_remove(&sneaky, &l).as_deref(), Some(t!("refuse.odd_path")));
+        assert!(move_to_recycle_bin(&sneaky, &l).is_err());
+        let up_in_cache = base.join("cache\\..\\home\\Downloads\\photo.jpg");
+        assert!(delete_for_good(&up_in_cache, CategoryId::Caches, &l).is_err());
+        assert!(cannot_remove(&downloads.join("ok\\..\\x"), &l).is_some());
+        for odd in [r"\\.\C:\sh-test\home\Downloads\a", r"\\?\GLOBALROOT\Device\HarddiskVolume3\sh-test\home\Downloads\a"] {
+            assert!(cannot_remove(Path::new(odd), &l).is_some(), "{odd}");
+        }
+        // The plain item, and its `\\?\` spelling, are still removable.
+        assert_eq!(cannot_remove(&downloads.join("setup.exe"), &l), None);
+        assert_eq!(cannot_remove(Path::new(r"\\?\C:\sh-test\home\Downloads\setup.exe"), &l), None);
+    }
+
+    #[test]
+    fn a_link_check_that_cannot_be_made_refuses() {
+        use std::io::{Error, ErrorKind};
+        assert!(link_check_fails(&Error::from(ErrorKind::PermissionDenied)));
+        assert!(link_check_fails(&Error::other("device not ready")));
+        assert!(!link_check_fails(&Error::from(ErrorKind::NotFound)));
+        // Nothing there: nothing to follow.
+        let base = temp_folder("via-link-missing");
+        assert!(!via_link(&base.join("gone").join("deeper")));
+        assert!(!via_link(&base));
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_that_may_not_be_read_refuses_what_is_below_it() {
+        // A folder this account may not list, whose contents inherit a deny on
+        // reading attributes: Windows answers access denied for anything below it.
+        let base = temp_folder("via-link-denied");
+        let locked = base.join("locked");
+        fs::create_dir_all(locked.join("inner")).unwrap();
+        let me = std::env::var("USERNAME").unwrap_or_default();
+        let deny = std::process::Command::new(crate::sys::system_program("icacls.exe"))
+            .arg(&locked)
+            .args(["/deny", &format!("{me}:(OI)(CI)(RA,RD)")])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        let denied =
+            deny && matches!(fs::symlink_metadata(locked.join("inner")), Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied);
+        if denied {
+            assert!(via_link(&locked.join("inner")), "an unreadable folder above it refuses");
+        } else {
+            eprintln!("skipped: could not deny access to a test folder");
+        }
+        let _ = std::process::Command::new(crate::sys::system_program("icacls.exe")).arg(&locked).arg("/reset").arg("/T").output();
         fs::remove_dir_all(&base).unwrap();
     }
 

@@ -7,23 +7,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-/// This account's SID, e.g. "S-1-5-21-…-1001".
+/// This account's SID, e.g. "S-1-5-21-…-1001", read once from the process
+/// token (see [`crate::sys::user_sid`]): no program is started for it.
 fn user_sid() -> Option<&'static str> {
     static SID: OnceLock<Option<String>> = OnceLock::new();
-    SID.get_or_init(|| {
-        let mut command = std::process::Command::new("whoami");
-        command.args(["/user", "/fo", "csv", "/nh"]);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
-        }
-        let output = command.output().ok()?;
-        let text = String::from_utf8_lossy(&output.stdout);
-        text.split(',').map(|field| field.trim().trim_matches('"').to_string()).find(|field| field.starts_with("S-1-"))
-    })
-    .as_deref()
+    SID.get_or_init(crate::sys::user_sid).as_deref()
 }
 
 /// This account's Recycle Bin folder on a drive, when there is one.

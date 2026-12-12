@@ -1,6 +1,10 @@
 # Checks every pull request and every push to main.
 # Branch protection requires these jobs by name: fmt, clippy, test, desktop build.
 # If you rename a job, update the ruleset too (see docs/MAINTAINING.md).
+# sandbox-cli and audit run too but are not required (yet).
+#
+# Third-party actions are pinned to a full commit SHA, with the version in a
+# comment; Dependabot (.github/dependabot.yml) updates both.
 name: CI
 
 on:
@@ -24,8 +28,9 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: stable
           components: rustfmt
       - name: Check formatting
         run: cargo fmt --all --check
@@ -35,10 +40,11 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: stable
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Run clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -47,8 +53,10 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Run tests
         run: cargo test --workspace --locked
 
@@ -57,7 +65,50 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build the desktop app
         run: cargo build -p spacehound-desktop --locked
+
+  # The terminal app built exactly as release.yml builds it, then run in a
+  # clean Windows Server Core container without the Visual C++ runtime the
+  # runner has. See .github/scripts/container-check.ps1 for what is checked.
+  sandbox-cli:
+    name: sandbox-cli
+    runs-on: windows-2022
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      # The same static C runtime as release.yml, so a link regression shows up here.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build the terminal app (release, static C runtime)
+        run: cargo build --release --locked -p spacehound
+      - name: Report binary size
+        run: |
+          $bytes = (Get-Item target/release/spacehound.exe).Length
+          $mb = [math]::Round($bytes / 1MB, 2)
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "**\`spacehound.exe\` (release, static CRT):** $mb MB ($bytes bytes)"
+      - name: Check it in a clean Server Core container
+        run: ./.github/scripts/run-container-check.ps1 -Exe target/release/spacehound.exe -Image mcr.microsoft.com/windows/servercore:ltsc2022
+
+  # Known vulnerabilities in the Windows dependency tree; settings in deny.toml.
+  # cargo-deny-action is a Linux container action, so this job runs on Ubuntu.
+  audit:
+    name: audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check advisories

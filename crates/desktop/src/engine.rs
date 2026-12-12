@@ -34,14 +34,14 @@ use spacehound_core::i18n::{self, Lang};
 use spacehound_core::layout::{self, Env, Layout};
 use spacehound_core::paths::{at_or_inside, inside, key, name};
 use spacehound_core::saved::{self, SavedScan};
-use spacehound_core::scan::{self, Item, Phase, ScanHandle, ScanSnapshot};
+use spacehound_core::scan::{self, Item, Phase, RecentScans, ScanHandle, ScanSnapshot};
 use spacehound_core::system_data::SystemFacts;
 use spacehound_core::{clean, demo, recycle, t, tn};
 
 use crate::settings::{self, Settings, Theme};
-use crate::shell::{self, Launch};
 use basket::{Batch, BatchResult, Picked};
 use find::Find;
+use spacehound_core::shell::{self, Launch};
 
 pub use view::View;
 
@@ -198,9 +198,10 @@ impl Tool {
     /// What opening it does.
     fn launch(self, drive: &str) -> Launch {
         match self {
-            Tool::StorageSense => Launch::Page("ms-settings:storagesense"),
-            Tool::DiskCleanup => Launch::Program("cleanmgr.exe", format!("/d {}", drive.trim_end_matches(':'))),
-            Tool::Apps => Launch::Page("ms-settings:appsfeatures"),
+            Tool::StorageSense => Launch::Page(shell::STORAGE_SENSE),
+            // Started from System32 by its full path: see spacehound_core::shell.
+            Tool::DiskCleanup => Launch::disk_cleanup(drive),
+            Tool::Apps => Launch::Page(shell::APPS_SETTINGS),
         }
     }
 
@@ -343,7 +344,7 @@ pub struct Engine {
     layout: Option<Layout>,
     scan: ScanSnapshot,
     /// Finished scans, by drive id.
-    scans: HashMap<String, ScanSnapshot>,
+    scans: RecentScans,
     scan_handle: Option<ScanHandle>,
     scan_version: u64,
     /// When the scan on screen started, for the time it has taken so far.
@@ -431,7 +432,7 @@ impl Engine {
             drive: 0,
             layout: None,
             scan: ScanSnapshot::default(),
-            scans: HashMap::new(),
+            scans: RecentScans::default(),
             scan_handle: None,
             scan_version: 0,
             scan_started: Instant::now(),
@@ -539,9 +540,7 @@ impl Engine {
                     }
                 }
                 if done {
-                    if let Some(drive) = self.drives.get(self.drive) {
-                        self.scans.insert(drive.id.clone(), self.scan.clone());
-                    }
+                    self.keep_scan();
                     self.scan_handle = None;
                     // Dates asked for while a kept scan was on screen were
                     // read before the scan measured those folders.
@@ -892,6 +891,16 @@ impl Engine {
         }
     }
 
+    /// Keeps the scan on screen as this drive's, for going back to it. A
+    /// drive whose scan is dropped to make room starts from the scan kept on
+    /// disk when shown again.
+    fn keep_scan(&mut self) {
+        let Some(drive) = self.drives.get(self.drive) else { return };
+        if let Some(dropped) = self.scans.insert(drive.id.clone(), self.scan.clone()) {
+            self.kept_looked.remove(&dropped);
+        }
+    }
+
     fn reset_view(&mut self) {
         self.stack.clear();
         self.children.clear();
@@ -914,7 +923,7 @@ impl Engine {
         // Keep what this drive's scan knows, removals included; a kept scan is
         // not this drive as it is now, so the next look measures it again.
         if self.fresh() {
-            self.scans.insert(self.drives[self.drive].id.clone(), self.scan.clone());
+            self.keep_scan();
         }
         self.drop_kept();
         self.stop_work();
@@ -1778,9 +1787,7 @@ impl Engine {
         if dry_run {
             self.scan = clearing.original;
         }
-        if let Some(drive) = self.drives.get(self.drive) {
-            self.scans.insert(drive.id.clone(), self.scan.clone());
-        }
+        self.keep_scan();
         let prefix = if dry_run {
             format!("{} ", t!("note.dry_nothing_deleted"))
         } else if self.demo {

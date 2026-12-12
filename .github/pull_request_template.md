@@ -1,23 +1,18 @@
-## What this changes
+## What changed
 
-<!-- A short description. If it fixes an issue, write "Fixes #123". -->
+<!-- Short summary. If it closes an issue, write "Fixes #123". -->
 
-## How I tested it
+## Tested with
 
-<!-- For example: new tests, `cargo run -p spacehound -- --demo`, or a dry run on my own PC. -->
+<!-- e.g. `cargo test --workspace`, `--demo`, or `--dry-run`. -->
 
 ## Checklist
 
-- [ ] `cargo fmt --all` is run and `cargo clippy --workspace --all-targets -- -D warnings` shows no warnings
-- [ ] `cargo test --workspace` passes, and new behaviour has tests
-- [ ] `CHANGELOG.md` has a line under **Unreleased**, in Added, Changed, Fixed or Removed (not needed for changes users do not see, such as tests or CI)
-- [ ] The README is updated if keys, options or behaviour changed
+- [ ] `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` pass
+- [ ] Added 1 line to `CHANGELOG.md` under `## [Unreleased]` (skip for tests, CI, or refactors)
+- [ ] Updated `README.md` / `docs/` if user-visible behavior changed
 
-## Deletion safety
+## Safety (only if touching deletion or protection code)
 
-<!-- Only needed if this touches code that removes files: browse.rs, clean.rs, recycle.rs, layout.rs, sys.rs or the delete commands of the apps. Delete this section otherwise. -->
-
-- [ ] I read the safety rules in [CONTRIBUTING.md](https://github.com/mouabbi/spacehound/blob/main/CONTRIBUTING.md#deletion-safety)
-- [ ] Every new way of removing something is checked again right before it deletes
-- [ ] Tests show the unsafe case is refused (links, protected folders, names ending in a dot or space, paths outside the category)
-- [ ] Tests only use folders they create in the temp folder
+- [ ] Follows [docs/SAFETY.md](docs/SAFETY.md#rules-for-code-changes)
+- [ ] Tests prove the unsafe case is refused using `test_util::temp_folder`

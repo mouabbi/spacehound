@@ -25,6 +25,9 @@ pub const FORMAT: u32 = 1;
 
 /// Items kept per category: as many as the apps list.
 pub const KEPT_ITEMS: usize = 150;
+/// The most unreadable folders and project folders a saved scan keeps
+/// (largest project folders first), so the file stays small on any PC.
+pub const KEPT_EXTRAS: usize = 500;
 
 /// A finished scan as it is kept between runs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -42,9 +45,9 @@ pub struct SavedScan {
     pub sizes: PerCategory<u64>,
     /// The largest items per category, at most [`KEPT_ITEMS`], largest first.
     pub items: PerCategory<Vec<Item>>,
-    /// Folders this account may not read.
+    /// Folders this account may not read, at most [`KEPT_EXTRAS`].
     pub blocked: Vec<PathBuf>,
-    /// Project folders that rebuild, all of them.
+    /// Project folders that rebuild, the largest [`KEPT_EXTRAS`], largest first.
     pub developer: Vec<DevFolder>,
     /// Where the space is in folders the apps looked into after the scan.
     /// See [`remember_culprit`].
@@ -70,8 +73,13 @@ impl SavedScan {
             measured: scan.measured,
             sizes: scan.sizes,
             items,
-            blocked: scan.blocked.iter().filter(|path| unicode(path)).cloned().collect(),
-            developer: scan.developer.iter().filter(|folder| unicode(&folder.path)).cloned().collect(),
+            blocked: scan.blocked.iter().filter(|path| unicode(path)).take(KEPT_EXTRAS).cloned().collect(),
+            developer: {
+                let mut folders: Vec<DevFolder> = scan.developer.iter().filter(|folder| unicode(&folder.path)).cloned().collect();
+                folders.sort_by_key(|folder| std::cmp::Reverse(folder.size));
+                folders.truncate(KEPT_EXTRAS);
+                folders
+            },
             culprits: Vec::new(),
         }
     }
@@ -229,6 +237,29 @@ mod tests {
         scan.developer =
             vec![DevFolder { path: PathBuf::from("C:\\code\\web\\node_modules"), size: 900, newest: Some(5), kind: DevKind::NodeModules }];
         scan
+    }
+
+    #[test]
+    fn keeps_the_saved_lists_short() {
+        use crate::developer::{DevFolder, DevKind};
+        let scan = ScanSnapshot {
+            phase: Phase::Done,
+            blocked: (0..2_000).map(|i| PathBuf::from(format!("C:\\locked\\{i}"))).collect(),
+            developer: (0..2_000u64)
+                .map(|i| DevFolder {
+                    path: PathBuf::from(format!("C:\\p{i}\\node_modules")),
+                    size: i,
+                    newest: None,
+                    kind: DevKind::NodeModules,
+                })
+                .collect(),
+            ..ScanSnapshot::default()
+        };
+        let saved = SavedScan::new(&scan, 'C', 0);
+        assert_eq!(saved.blocked.len(), KEPT_EXTRAS);
+        assert_eq!(saved.developer.len(), KEPT_EXTRAS);
+        assert_eq!(saved.developer[0].size, 1_999, "the largest project folders are the ones kept");
+        assert!(serde_json::to_vec(&saved).unwrap().len() < 200_000);
     }
 
     #[test]

@@ -1,0 +1,151 @@
+# Auto-labels PRs by area, risk level, deletion safety, and merge conflicts,
+# and posts a short triage summary. Uses GitHub API only (no checkout of PR code).
+name: PR Triage
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: pr-triage-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  triage:
+    name: triage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const prNumber = context.payload.pull_request.number;
+
+            // 1. Collect all changed files across pages.
+            const changedFiles = await github.paginate(
+              github.rest.pulls.listFiles,
+              { owner, repo, pull_number: prNumber, per_page: 100 }
+            );
+            const files = changedFiles.map((f) => f.filename);
+
+            // 2. Classify areas, safety scope, and risk level.
+            const areaRules = [
+              ['area: core', (f) => f.startsWith('crates/core/')],
+              ['area: cli', (f) => f.startsWith('crates/cli/')],
+              ['area: desktop', (f) => f.startsWith('crates/desktop/')],
+              ['area: ci', (f) => f.startsWith('.github/') || f === 'deny.toml'],
+              ['area: docs', (f) => f.startsWith('docs/') || /^[^/]+\.md$/i.test(f)],
+            ];
+            const areas = areaRules.filter(([, test]) => files.some(test)).map(([name]) => name);
+
+            const safetyRe = /^(crates\/core\/src\/(browse|clean|recycle|layout|sys|shell|paths|apps|appcaches)\.rs|crates\/desktop\/src\/main\.rs|crates\/desktop\/capabilities\/)/;
+            const touchesSafety = files.some((f) => safetyRe.test(f));
+            const touchesWorkflows = files.some((f) => f.startsWith('.github/workflows/') || f.startsWith('.github/scripts/'));
+            const touchesCode = files.some((f) => /\.(rs|js|html|css)$/.test(f) || f.endsWith('Cargo.toml') || f.endsWith('tauri.conf.json'));
+
+            const riskLabel = (touchesSafety || touchesWorkflows)
+              ? 'risk: high'
+              : (touchesCode ? 'risk: medium' : 'risk: low');
+
+            const hasChangelog = files.includes('CHANGELOG.md');
+
+            // 3. Check mergeability with main (retry briefly while GitHub computes it).
+            let prData;
+            for (let attempt = 0; attempt < 3; attempt++) {
+              const res = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+              prData = res.data;
+              if (prData.mergeable !== null) break;
+              await new Promise((r) => setTimeout(r, 2000));
+            }
+            const hasConflicts = prData.mergeable === false || prData.mergeable_state === 'dirty';
+            const mergeStatus = prData.mergeable === null
+              ? 'Checking'
+              : (hasConflicts ? 'Conflicts with main — please rebase or merge main' : 'Clean');
+
+            // 4. Ensure managed labels exist with consistent colors.
+            const labelDefs = {
+              'safety':        { color: 'b60205', description: 'Touches deletion, protection, or FFI safety code' },
+              'risk: high':    { color: 'd93f0b', description: 'High risk: safety-critical or CI workflow change' },
+              'risk: medium':  { color: 'fbca04', description: 'Medium risk: application or config change' },
+              'risk: low':     { color: '0e8a16', description: 'Low risk: docs, tests, or non-code change' },
+              'has-conflicts': { color: 'e99695', description: 'Merge conflicts with main' },
+              'area: core':    { color: '1d76db', description: 'Changes in crates/core' },
+              'area: cli':     { color: '5319e7', description: 'Changes in crates/cli' },
+              'area: desktop': { color: '006b75', description: 'Changes in crates/desktop' },
+              'area: ci':      { color: 'bfd4f2', description: 'Changes in .github or deny.toml' },
+              'area: docs':    { color: '0075ca', description: 'Documentation changes' },
+            };
+
+            const desired = new Set([riskLabel, ...areas]);
+            if (touchesSafety) desired.add('safety');
+            if (hasConflicts) desired.add('has-conflicts');
+
+            for (const name of desired) {
+              const def = labelDefs[name];
+              if (!def) continue;
+              try {
+                await github.rest.issues.createLabel({ owner, repo, name, color: def.color, description: def.description });
+              } catch (err) {
+                if (err.status !== 422) throw err;
+              }
+            }
+
+            // 5. Sync only labels managed by this workflow.
+            const currentLabels = new Set(prData.labels.map((l) => l.name));
+            const toAdd = [...desired].filter((l) => !currentLabels.has(l));
+            if (toAdd.length > 0) {
+              await github.rest.issues.addLabels({ owner, repo, issue_number: prNumber, labels: toAdd });
+            }
+            for (const existing of currentLabels) {
+              if (existing in labelDefs && !desired.has(existing)) {
+                try {
+                  await github.rest.issues.removeLabel({ owner, repo, issue_number: prNumber, name: existing });
+                } catch (err) {
+                  if (err.status !== 404) throw err;
+                }
+              }
+            }
+
+            // 6. Post or update a single sticky triage comment.
+            const marker = '<!-- spacehound-pr-triage -->';
+            const lines = [marker];
+            if (prData.author_association === 'FIRST_TIME_CONTRIBUTOR') {
+              lines.push(`Thanks for your first contribution to spacehound, @${prData.user.login}!`);
+              lines.push('');
+            }
+            const areasText = areas.length > 0 ? areas.map((a) => `\`${a}\``).join(', ') : '—';
+            const changelogText = !touchesCode
+              ? 'N/A'
+              : (hasChangelog ? 'Updated' : 'Not updated (add 1 line if user-visible)');
+
+            lines.push('| Check | Status |');
+            lines.push('| --- | --- |');
+            lines.push(`| **Risk** | \`${riskLabel}\` |`);
+            lines.push(`| **Areas** | ${areasText} |`);
+            lines.push(`| **Merge with main** | ${mergeStatus} |`);
+            lines.push(`| **CHANGELOG.md** | ${changelogText} |`);
+
+            if (touchesSafety) {
+              lines.push('');
+              lines.push('> [!WARNING]');
+              lines.push('> **Safety-sensitive files modified.** Before merging, verify against [docs/SAFETY.md](docs/SAFETY.md) and [AGENTS.md](AGENTS.md):');
+              lines.push('> - Every removal path re-checks right before deleting and fails closed on reparse points.');
+              lines.push('> - Protected roots, sealed folders, `..` / device paths, and trailing dot/space names stay refused.');
+              lines.push('> - New tests prove the **unsafe case is refused** inside `test_util::temp_folder`.');
+            }
+
+            const body = lines.join('\n');
+            const comments = await github.paginate(
+              github.rest.issues.listComments,
+              { owner, repo, issue_number: prNumber, per_page: 100 }
+            );
+            const existingComment = comments.find((c) => c.body && c.body.includes(marker));
+            if (existingComment) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existingComment.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body });
+            }
