@@ -127,7 +127,10 @@ The first release.
     Windows would have to delete something for good.
   - Every item is checked again right before it is removed.
   - Junctions and symbolic links are never followed, and nothing is removed
-    through one.
+    through one. When a folder above an item cannot be checked, it stays.
+  - Paths that go up with `..` or use a device form (`\\.\`) are refused.
+  - Explorer, Disk Cleanup and `MsiExec.exe` are started from the Windows folder
+    by full path, never found through the PATH.
   - Names ending in a dot or a space are left alone, so a look-alike file is
     never removed by mistake.
   - Only this account's Recycle Bin is ever emptied.
@@ -139,6 +142,10 @@ The first release.
     sealed: nothing inside them is removed, except the browser and Windows cache
     folders spacehound clears as caches.
   - `--dry-run` and `--demo` never touch the disk.
+- **Moved folders**: Pictures, Documents, Downloads and the rest count where
+  Windows keeps them, also under OneDrive or on another drive.
+- **Light on the machine**: both apps draw only when something changes, so an
+  idle window uses next to no CPU.
 
 [Unreleased]: https://github.com/mouabbi/spacehound/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/mouabbi/spacehound/releases/tag/v0.1.0

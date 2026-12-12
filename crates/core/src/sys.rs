@@ -30,10 +30,12 @@ pub fn is_link(md: &Metadata) -> bool {
     md.file_type().is_symlink() || attributes(md) & ATTR_REPARSE_POINT != 0
 }
 
-/// True when the path itself is a junction or symbolic link, looked at
-/// without following it. False when it cannot be read.
+/// True when the path itself is a junction, symbolic link or any other
+/// reparse point, looked at without following it: the same test as
+/// [`is_link`]. False when it cannot be read; code that is about to remove
+/// something checks with `browse::via_link`, which refuses then instead.
 pub fn is_link_path(path: &std::path::Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|md| md.file_type().is_symlink())
+    std::fs::symlink_metadata(path).is_ok_and(|md| is_link(&md))
 }
 
 /// Bytes a file takes on this disk. Online-only cloud files take none.
@@ -317,8 +319,12 @@ pub fn recycle(path: &std::path::Path) -> Result<(), String> {
         const FOF_NOERRORUI: u16 = 0x400;
         const FOF_WANTNUKEWARNING: u16 = 0x4000;
         let absolute = std::path::absolute(path).map_err(|e| e.to_string())?;
+        // SHFileOperationW takes only plain paths shorter than MAX_PATH, and
+        // the Recycle Bin cannot hold longer ones either: say so instead of
+        // passing on an error code nobody can read.
+        let plain = recycle_path(&absolute).ok_or_else(|| crate::t!("error.too_long").to_string())?;
         // A list of paths, each nul-terminated, ending with an extra nul.
-        let from: Vec<u16> = absolute.as_os_str().encode_wide().chain([0, 0]).collect();
+        let from: Vec<u16> = plain.encode_wide().chain([0, 0]).collect();
         let mut op = shell::FileOp {
             hwnd: std::ptr::null_mut(),
             func: FO_DELETE,
@@ -331,6 +337,10 @@ pub fn recycle(path: &std::path::Path) -> Result<(), String> {
         };
         // SAFETY: `from` is double-nul terminated and outlives the call; other pointers are null as allowed.
         let code = unsafe { shell::SHFileOperationW(&mut op) };
+        // DE_PATHTOODEEP and DE_FILENAMETOOLONG: something inside is too deep for the bin.
+        if code == 0x79 || code == 0x81 {
+            return Err(crate::t!("error.too_long").into());
+        }
         if code != 0 {
             return Err(crate::t!("error.recycle_refused", code = format!("{code:#x}")));
         }
@@ -345,6 +355,186 @@ pub fn recycle(path: &std::path::Path) -> Result<(), String> {
         let _ = path;
         Err(crate::t!("error.no_recycle_bin").into())
     }
+}
+
+/// The path as SHFileOperationW takes it: without the `\\?\` prefix and
+/// shorter than MAX_PATH (260 characters with the closing nul). None when it
+/// is too long, or a verbatim form with no plain spelling.
+pub fn recycle_path(absolute: &std::path::Path) -> Option<std::ffi::OsString> {
+    const MAX_PATH: usize = 260;
+    let text = absolute.as_os_str().to_str().map(str::to_owned);
+    let plain: std::ffi::OsString = match text.as_deref() {
+        Some(t) if t.starts_with(r"\\?\UNC\") => format!(r"\\{}", &t[8..]).into(),
+        Some(t) if t.starts_with(r"\\?\") => {
+            let rest = &t[4..];
+            // Only `\\?\C:\...` has a plain spelling; `\\?\Volume{...}` and the like do not.
+            let disk = rest.as_bytes().get(1) == Some(&b':') && rest.as_bytes()[0].is_ascii_alphabetic();
+            if !disk {
+                return None;
+            }
+            rest.into()
+        }
+        _ => absolute.as_os_str().to_owned(),
+    };
+    #[cfg(windows)]
+    let len = {
+        use std::os::windows::ffi::OsStrExt;
+        plain.encode_wide().count()
+    };
+    #[cfg(not(windows))]
+    let len = plain.len();
+    (len < MAX_PATH).then_some(plain)
+}
+
+// ---- this account and the Windows folders ---------------------------------------
+
+#[cfg(windows)]
+mod token {
+    use std::ffi::c_void;
+
+    pub const TOKEN_QUERY: u32 = 0x0008;
+    /// TOKEN_INFORMATION_CLASS::TokenUser.
+    pub const TOKEN_USER: u32 = 1;
+    /// TOKEN_INFORMATION_CLASS::TokenElevation.
+    pub const TOKEN_ELEVATION: u32 = 20;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        pub fn OpenProcessToken(process: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
+        pub fn GetTokenInformation(token: *mut c_void, class: u32, info: *mut c_void, length: u32, written: *mut u32) -> i32;
+        pub fn ConvertSidToStringSidW(sid: *mut c_void, text: *mut *mut u16) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn GetCurrentProcess() -> *mut c_void;
+        pub fn CloseHandle(handle: *mut c_void) -> i32;
+        pub fn LocalFree(memory: *mut c_void) -> *mut c_void;
+        pub fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+        pub fn GetWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    }
+
+    /// This process's access token, closed when dropped.
+    pub struct Token(pub *mut c_void);
+
+    impl Token {
+        pub fn open() -> Option<Token> {
+            let mut handle = std::ptr::null_mut();
+            // SAFETY: GetCurrentProcess returns a pseudo handle that needs no closing; `handle` receives a token closed on drop.
+            let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut handle) };
+            (ok != 0 && !handle.is_null()).then_some(Token(handle))
+        }
+
+        /// One kind of information about the token, in a buffer aligned for
+        /// the structure Windows writes. Pointers in that structure point into
+        /// the buffer itself, so read them while it is alive.
+        pub fn information(&self, class: u32) -> Option<Vec<u64>> {
+            let mut needed = 0u32;
+            // SAFETY: asking for the size only: a null buffer of length 0 is allowed.
+            unsafe { GetTokenInformation(self.0, class, std::ptr::null_mut(), 0, &mut needed) };
+            if needed == 0 {
+                return None;
+            }
+            let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
+            // SAFETY: `buffer` holds at least `needed` bytes; the token is open for querying.
+            let ok = unsafe { GetTokenInformation(self.0, class, buffer.as_mut_ptr().cast(), needed, &mut needed) };
+            (ok != 0).then_some(buffer)
+        }
+    }
+
+    impl Drop for Token {
+        fn drop(&mut self) {
+            // SAFETY: the handle came from OpenProcessToken and is closed once.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+/// This account's SID as text, e.g. "S-1-5-21-…-1001", read from the
+/// process's own token: no program is started to ask. None off Windows.
+pub fn user_sid() -> Option<String> {
+    #[cfg(windows)]
+    {
+        let token = token::Token::open()?;
+        let user = token.information(token::TOKEN_USER)?;
+        // TOKEN_USER starts with a SID_AND_ATTRIBUTES whose first field points at the SID, inside `user`.
+        // SAFETY: the buffer is 8-byte aligned and at least one pointer long, as Windows filled a TOKEN_USER into it.
+        let sid = unsafe { *user.as_ptr().cast::<*mut std::ffi::c_void>() };
+        if sid.is_null() {
+            return None;
+        }
+        let mut text: *mut u16 = std::ptr::null_mut();
+        // SAFETY: `sid` points into `user`, which lives (unmoved) through the call; Windows allocates `text`, freed below.
+        let ok = unsafe { token::ConvertSidToStringSidW(sid, &mut text) };
+        drop(user);
+        if ok == 0 || text.is_null() {
+            return None;
+        }
+        let mut len = 0;
+        // SAFETY: on success `text` is a nul-terminated UTF-16 string.
+        while unsafe { *text.add(len) } != 0 {
+            len += 1;
+        }
+        // SAFETY: the `len` characters before the nul were just read.
+        let sid = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
+        // SAFETY: allocated by ConvertSidToStringSidW with LocalAlloc; freed once.
+        unsafe { token::LocalFree(text.cast()) };
+        sid.starts_with("S-1-").then_some(sid)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// True when this process runs as administrator (an elevated token), so
+/// restarting it that way would change nothing.
+pub fn is_elevated() -> bool {
+    #[cfg(windows)]
+    {
+        let Some(token) = token::Token::open() else { return false };
+        // TOKEN_ELEVATION: one DWORD, non-zero when elevated.
+        token.information(token::TOKEN_ELEVATION).is_some_and(|b| b.first().is_some_and(|&v| v as u32 != 0))
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// The Windows folder (`C:\Windows`), asked of Windows rather than read
+/// from %SystemRoot%, which any program started from a tampered environment
+/// could point elsewhere.
+pub fn windows_dir() -> std::path::PathBuf {
+    #[cfg(windows)]
+    if let Some(dir) = system_folder(token::GetWindowsDirectoryW) {
+        return dir;
+    }
+    std::path::PathBuf::from(format!("{}:\\Windows", crate::drives::system_letter()))
+}
+
+/// `C:\Windows\System32`, asked of Windows the same way.
+pub fn system_dir() -> std::path::PathBuf {
+    #[cfg(windows)]
+    if let Some(dir) = system_folder(token::GetSystemDirectoryW) {
+        return dir;
+    }
+    windows_dir().join("System32")
+}
+
+/// A program Windows ships, by its full path in System32 (`cleanmgr.exe` →
+/// `C:\Windows\System32\cleanmgr.exe`), so no folder earlier on the PATH
+/// can stand in for it.
+pub fn system_program(name: &str) -> std::path::PathBuf {
+    system_dir().join(name)
+}
+
+#[cfg(windows)]
+fn system_folder(get: unsafe extern "system" fn(*mut u16, u32) -> u32) -> Option<std::path::PathBuf> {
+    let mut buffer = [0u16; 261];
+    // SAFETY: `buffer` holds as many characters as passed; the result is the length written.
+    let len = unsafe { get(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    (len > 0 && len < buffer.len()).then(|| std::path::PathBuf::from(String::from_utf16_lossy(&buffer[..len])))
 }
 
 #[cfg(windows)]
@@ -926,6 +1116,53 @@ mod tests {
         // Online-only cloud files take no room here.
         let cloud = Entry { name: &[], attributes: ATTR_RECALL_ON_DATA_ACCESS, len: 9_000, written: 0 };
         assert_eq!(cloud.bytes(), 0);
+    }
+
+    #[test]
+    fn link_paths_count_every_reparse_point() {
+        use crate::test_util::{junction, temp_folder};
+        let base = temp_folder("link-path");
+        std::fs::create_dir_all(base.join("real")).unwrap();
+        assert!(!is_link_path(&base.join("real")));
+        assert!(!is_link_path(&base.join("missing")), "a missing path is not a link");
+        // A junction is a reparse point but not a symlink to std: is_link_path must agree with is_link.
+        if junction(&base.join("link"), &base.join("real")) {
+            let md = std::fs::symlink_metadata(base.join("link")).unwrap();
+            assert!(is_link(&md));
+            assert!(is_link_path(&base.join("link")));
+            std::fs::remove_dir(base.join("link")).unwrap();
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn recycles_only_paths_the_bin_can_hold() {
+        use std::path::Path;
+        let plain = |p: &str| recycle_path(Path::new(p)).map(|s| s.to_string_lossy().into_owned());
+        assert_eq!(plain(r"C:\Users\mo\a.txt").as_deref(), Some(r"C:\Users\mo\a.txt"));
+        assert_eq!(plain(r"\\?\C:\Users\mo\a.txt").as_deref(), Some(r"C:\Users\mo\a.txt"));
+        assert_eq!(plain(r"\\?\UNC\server\share\a").as_deref(), Some(r"\\server\share\a"));
+        assert_eq!(plain(r"\\?\Volume{0000}\a"), None, "no plain spelling");
+        let long = format!(r"C:\{}", "a".repeat(258));
+        assert_eq!(plain(&long), None, "260 characters with the nul is too many");
+        let fits = format!(r"C:\{}", "a".repeat(256));
+        assert!(plain(&fits).is_some());
+        // node_modules-deep paths are refused before Windows is asked.
+        let deep = format!(r"\\?\C:\{}", "node_modules\\pkg\\".repeat(20));
+        assert_eq!(plain(&deep), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reads_this_account_from_its_token() {
+        let sid = user_sid().unwrap();
+        assert!(sid.starts_with("S-1-5-"), "{sid}");
+        assert!(sid.split('-').count() >= 4, "{sid}");
+        // Same answer as whoami, without starting it.
+        let _ = is_elevated();
+        assert!(system_dir().join("kernel32.dll").is_file(), "{}", system_dir().display());
+        assert!(windows_dir().join("explorer.exe").is_file(), "{}", windows_dir().display());
+        assert_eq!(system_program("cleanmgr.exe"), system_dir().join("cleanmgr.exe"));
     }
 
     #[cfg(windows)]

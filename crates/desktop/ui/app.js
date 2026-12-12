@@ -11,10 +11,19 @@ window.addEventListener("error", (event) => {
 });
 
 const invoke = window.__TAURI__.core.invoke;
-const POLL_MS = 150;
+// Polling: quick while something moves, slow once nothing has changed for a
+// while, slower still while the window is hidden. A command polls at once.
+const POLL_FAST_MS = 150;
+const POLL_IDLE_MS = 1000;
+const POLL_HIDDEN_MS = 5000;
+const QUIET_POLLS = 10; // unchanged polls before slowing down (1.5 s)
 
 let view = null;
-let lastText = "";
+let stamp = null;        // stamp of the view on screen, sent back with each poll
+let quietPolls = 0;      // polls in a row that brought nothing new
+let pollTimer = null;
+let pollAgain = false;   // a command finished while a poll was on its way
+let drawAfterCall = false; // a command finished: draw once even if the view is the same
 let hover = null;        // category under the mouse in the usage bar
 let hiddenNote = "";     // note the user closed
 let hiddenUnreadable = ""; // "folders unreadable" line the user closed
@@ -171,7 +180,8 @@ async function call(command, args) {
     localError = String(error);
     return { ok: false, error: localError };
   } finally {
-    refresh();
+    drawAfterCall = true;
+    wake();
   }
 }
 
@@ -179,15 +189,23 @@ let polling = false;
 async function refresh() {
   if (polling) return;
   polling = true;
+  // Taken now: a command that finishes during this poll draws on the next one.
+  const drawAnyway = drawAfterCall;
+  drawAfterCall = false;
   // A view asked for while a search is on its way may not know it yet.
   const quiet = findCalls === 0;
   try {
-    const next = await invoke("poll");
-    // A language just chosen, or the first view: the words come before the drawing.
-    if (next.settings.language !== stringsLang) await loadStrings(next.settings.language);
-    const text = JSON.stringify(next);
-    if (text !== lastText) {
-      lastText = text;
+    const reply = await invoke("poll", { since: stamp });
+    const next = reply.view;
+    if (!next) {
+      quietPolls++;
+      // Its error, or a closed note coming back, is drawn even if the view is the same.
+      if (drawAnyway && view) render();
+    } else {
+      quietPolls = 0;
+      // A language just chosen, or the first view: the words come before the drawing.
+      if (next.settings.language !== stringsLang) await loadStrings(next.settings.language);
+      stamp = reply.stamp;
       view = next;
       findQuiet = quiet;
       if (view.note && view.note.text === localError) localError = "";
@@ -202,9 +220,35 @@ async function refresh() {
   }
 }
 
-function loop() {
-  refresh().finally(() => setTimeout(loop, POLL_MS));
+function pollDelay() {
+  if (document.hidden) return POLL_HIDDEN_MS;
+  return quietPolls < QUIET_POLLS ? POLL_FAST_MS : POLL_IDLE_MS;
 }
+
+function loop() {
+  clearTimeout(pollTimer);
+  pollTimer = null;
+  refresh().finally(() => {
+    const delay = pollAgain ? 0 : pollDelay();
+    pollAgain = false;
+    pollTimer = setTimeout(loop, delay);
+  });
+}
+
+/** Something happened: poll now, and quickly for a while. */
+function wake() {
+  quietPolls = 0;
+  if (polling) {
+    pollAgain = true;
+  } else {
+    clearTimeout(pollTimer);
+    pollTimer = setTimeout(loop, 0);
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) wake();
+});
 
 // ---- drawing -------------------------------------------------------------------
 

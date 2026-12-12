@@ -1,0 +1,17 @@
+# cargo-deny settings, used by the audit job in .github/workflows/ci.yml.
+# Only the advisories check runs: known vulnerabilities fail the build.
+
+[graph]
+# spacehound only ships for 64-bit Windows: advisories for crates only Linux
+# or macOS would build (Tauri's GTK and WebKit side) do not apply.
+targets = ["x86_64-pc-windows-msvc"]
+
+[advisories]
+# Vulnerabilities always fail. Unmaintained or unsound crates fail only when
+# we depend on them directly: deep in Tauri's tree we could not act on them.
+unmaintained = "workspace"
+unsound = "workspace"
+yanked = "warn"
+# Advisories accepted on purpose, each with the reason:
+# { id = "RUSTSEC-0000-0000", reason = "..." },
+ignore = []

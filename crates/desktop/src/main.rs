@@ -10,7 +10,6 @@
 
 mod engine;
 mod settings;
-mod shell;
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
@@ -28,12 +27,41 @@ fn engine<'a>(state: &'a Shared) -> MutexGuard<'a, Engine> {
     state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Everything the window shows; called a few times a second.
+/// What the window gets from [`poll`]: the view, only when it differs from
+/// the one the window has, and a stamp to send back next time.
+#[derive(serde::Serialize)]
+struct Polled {
+    /// Changes whenever the view does. Fits a JavaScript number exactly.
+    stamp: u64,
+    view: Option<View>,
+}
+
+/// Everything the window shows; called a few times a second while something
+/// moves, about once a second when nothing does. `since` is the stamp of the
+/// view the window has: when nothing changed, no view is sent and the window
+/// draws nothing.
 #[tauri::command(async)]
-fn poll(state: Shared<'_>) -> Result<View, String> {
-    let mut engine = engine(&state);
-    engine.tick();
-    Ok(engine.view())
+fn poll(state: Shared<'_>, since: Option<u64>) -> Result<Polled, String> {
+    let view = {
+        let mut engine = engine(&state);
+        engine.tick();
+        engine.view()
+    };
+    Ok(polled(view, since))
+}
+
+fn polled(view: View, since: Option<u64>) -> Polled {
+    let stamp = stamp_of(&view);
+    Polled { stamp, view: (since != Some(stamp)).then_some(view) }
+}
+
+/// A hash of the view as the window would receive it, cut to 53 bits so
+/// JavaScript reads it back unchanged.
+fn stamp_of(view: &View) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    serde_json::to_vec(view).unwrap_or_default().hash(&mut hasher);
+    hasher.finish() & ((1 << 53) - 1)
 }
 
 #[tauri::command(async)]
@@ -181,7 +209,7 @@ fn restart_as_admin(app: AppHandle, state: Shared<'_>) -> Result<(), String> {
     if !engine(&state).may_restart()? {
         return Ok(());
     }
-    match shell::restart_as_admin() {
+    match spacehound_core::shell::restart_as_admin() {
         Ok(()) => {
             app.exit(0);
             Ok(())
@@ -234,7 +262,8 @@ fn main() {
     let file = Settings::file();
     let chosen = file.as_deref().map(Settings::load_from).unwrap_or_default();
     i18n::set(lang_arg(&args).unwrap_or_else(|| chosen.lang()));
-    let engine = Engine::new(Options { demo, dry_run: has("--dry-run"), elevated: shell::is_elevated() }).with_settings(file);
+    let engine =
+        Engine::new(Options { demo, dry_run: has("--dry-run"), elevated: spacehound_core::shell::is_elevated() }).with_settings(file);
     let theme = engine.theme();
 
     let result = tauri::Builder::default()
@@ -293,6 +322,44 @@ mod tests {
         assert_eq!(lang_arg(&args(&["--lang=en"])), Some(i18n::Lang::En));
         assert_eq!(lang_arg(&args(&["--lang", "xx"])), None);
         assert_eq!(lang_arg(&args(&["--demo"])), None);
+    }
+
+    #[test]
+    fn an_unchanged_view_is_not_sent_again() {
+        let mut engine = Engine::new(Options { demo: true, dry_run: false, elevated: false });
+        // Let the demo settle: wait for two polls in a row with the same view.
+        let mut last = None;
+        for _ in 0..500 {
+            engine.tick();
+            let stamp = stamp_of(&engine.view());
+            if last == Some(stamp) {
+                break;
+            }
+            last = Some(stamp);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let first = polled(engine.view(), None);
+        assert!(first.view.is_some(), "the first poll always gets the view");
+        assert!(first.stamp < (1 << 53), "the stamp survives a JavaScript number");
+        engine.tick();
+        let again = polled(engine.view(), Some(first.stamp));
+        assert_eq!(again.stamp, first.stamp);
+        assert!(again.view.is_none(), "nothing changed: nothing sent");
+        // A change makes a new stamp and sends the view.
+        engine.select(spacehound_core::CategoryId::Caches);
+        let changed = polled(engine.view(), Some(first.stamp));
+        assert_ne!(changed.stamp, first.stamp);
+        assert!(changed.view.is_some());
+        // A window that lost its view (reloaded) gets it whatever the stamp.
+        assert!(polled(engine.view(), Some(first.stamp ^ 1)).view.is_some());
+    }
+
+    #[test]
+    fn the_cache_finder_knows_this_apps_own_data_folder() {
+        // WebView2 keeps the window's data in AppData\Local\<identifier>: never offered as a cache.
+        let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let identifier = conf["identifier"].as_str().unwrap();
+        assert!(spacehound_core::appcaches::OWN_FOLDERS.contains(&identifier), "{identifier}");
     }
 
     #[test]

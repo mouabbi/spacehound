@@ -40,22 +40,37 @@ pub fn pct(part: u64, whole: u64) -> String {
     t!("size.pct", n = n)
 }
 
-/// Replaces the home folder with ~ so paths stay short.
+/// Replaces the home folder with ~ so paths stay short. Compares letter by
+/// letter without regard to case, and cuts the path only where its own
+/// letters end: a lowercase form can be longer or shorter in bytes than the
+/// name it came from (`İ`, `ẞ`), so no offset is taken from it.
 pub fn tilde(path: &Path, home: &Path) -> String {
     let text = path.to_string_lossy();
     let home_text = home.to_string_lossy();
+    let home_text = home_text.trim_end_matches(['\\', '/']);
     if home_text.is_empty() {
         return text.into_owned();
     }
-    let lower = text.to_lowercase();
-    let home_lower = home_text.to_lowercase();
-    if lower == home_lower {
-        return "~".into();
+    let mut rest = text.char_indices();
+    for wanted in home_text.chars() {
+        match rest.next() {
+            Some((_, c)) if same_letter(c, wanted) => {}
+            _ => return text.into_owned(),
+        }
     }
-    if lower.starts_with(&home_lower) && lower.as_bytes().get(home_lower.len()) == Some(&b'\\') {
-        return format!("~{}", &text[home_text.len()..]);
+    let after = rest.next();
+    match after {
+        None => "~".into(),
+        Some((at, '\\' | '/')) if text[at..].len() > 1 => format!("~{}", &text[at..]),
+        Some((_, '\\' | '/')) => "~".into(),
+        Some(_) => text.into_owned(),
     }
-    text.into_owned()
+}
+
+/// True when two letters are the same but for case, the way Windows
+/// matches names.
+fn same_letter(a: char, b: char) -> bool {
+    a == b || a.to_lowercase().eq(b.to_lowercase()) || a.to_uppercase().eq(b.to_uppercase())
 }
 
 #[cfg(test)]
@@ -90,5 +105,29 @@ mod tests {
         assert_eq!(tilde(Path::new("C:\\Users\\Mo\\Downloads"), home), "~\\Downloads");
         assert_eq!(tilde(Path::new("c:\\users\\mo"), home), "~");
         assert_eq!(tilde(Path::new("C:\\Users\\Mohamed"), home), "C:\\Users\\Mohamed");
+        assert_eq!(tilde(Path::new("C:\\Users\\Mo\\"), home), "~");
+        assert_eq!(tilde(Path::new("D:\\Data"), home), "D:\\Data");
+        assert_eq!(tilde(Path::new("C:\\Users\\Mo\\a"), Path::new("C:\\Users\\Mo\\")), "~\\a");
+        assert_eq!(tilde(Path::new("C:\\Users"), home), "C:\\Users", "shorter than home");
+    }
+
+    #[test]
+    fn tilde_never_cuts_inside_a_letter() {
+        // "İ" (2 bytes) lowercases to "i̇" (3 bytes): an offset from the
+        // lowercase text would land inside a letter and panic.
+        let home = Path::new("C:\\Users\\İlker");
+        assert_eq!(tilde(Path::new("C:\\Users\\İlker\\Vidéos\\été.mp4"), home), "~\\Vidéos\\été.mp4");
+        assert_eq!(tilde(Path::new("c:\\users\\İLKER"), home), "~");
+        // "ẞ" (3 bytes) lowercases to "ß" (2 bytes).
+        let home = Path::new("C:\\Users\\GROẞ");
+        assert_eq!(tilde(Path::new("C:\\Users\\GROẞ\\Bilder"), home), "~\\Bilder");
+        assert_eq!(tilde(Path::new("C:\\Users\\groß\\Bilder"), home), "~\\Bilder");
+        // Two letters 1 byte shorter each: the old byte offset cut "é" in half.
+        assert_eq!(tilde(Path::new("C:\\Users\\ßß\\é"), Path::new("C:\\Users\\ẞẞ")), "~\\é");
+        // Non-ASCII paths that do not match stay whole.
+        assert_eq!(tilde(Path::new("C:\\Users\\İl\\é"), home), "C:\\Users\\İl\\é");
+        for path in ["C:\\Users\\Ǆ", "C:\\Users\\İ", "C:\\Usersé", "é"] {
+            let _ = tilde(Path::new(path), Path::new("C:\\Users\\İlker"));
+        }
     }
 }

@@ -67,6 +67,11 @@ impl Meter {
         }
     }
 
+    /// True when the shares shown are where they should be: nothing to animate.
+    pub fn settled(&self, app: &App) -> bool {
+        self.shown == targets(&app.scan)
+    }
+
     /// Draws the meter and returns, for each category, the columns it covers.
     pub fn draw(&self, buf: &mut Buffer, area: Rect, app: &App) -> Vec<(CategoryId, u16, u16)> {
         let scanning = app.scan.phase == Phase::Scanning;

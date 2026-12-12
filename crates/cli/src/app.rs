@@ -19,11 +19,30 @@ use spacehound_core::format::{gb, size, tilde};
 use spacehound_core::layout::{self, Env, Layout};
 use spacehound_core::paths::{at_or_inside, inside, key, name};
 use spacehound_core::saved::{self, SavedScan};
-use spacehound_core::scan::{self, Item, Phase, ScanHandle, ScanSnapshot};
+use spacehound_core::scan::{self, Item, Phase, RecentScans, ScanHandle, ScanSnapshot};
+use spacehound_core::shell::{self, Launch};
 use spacehound_core::system_data::{self, PartKind, SystemFacts, SystemPart};
 use spacehound_core::{clean, demo, recycle, t, tn};
 
-use crate::launch;
+/// Opening what Windows offers goes through `spacehound_core::shell`. This
+/// app's tests never start a program, whatever path a test takes.
+mod launch {
+    use spacehound_core::shell::{self, Launch};
+
+    pub fn start(what: &Launch) -> Result<(), String> {
+        if cfg!(test) {
+            return Err("tests never start programs".into());
+        }
+        shell::launch(what)
+    }
+
+    pub fn restart_as_admin() -> Result<(), String> {
+        if cfg!(test) {
+            return Err("tests never start programs".into());
+        }
+        shell::restart_as_admin()
+    }
+}
 
 pub struct Options {
     pub demo: bool,
@@ -381,7 +400,7 @@ pub struct App {
 
     /// The drive the extras on screen were read for.
     extras_for: Option<String>,
-    scans: HashMap<String, ScanSnapshot>,
+    scans: RecentScans,
     scan_handle: Option<ScanHandle>,
     scan_version: u64,
     list_handle: Option<ListHandle>,
@@ -432,7 +451,7 @@ impl App {
             system_facts: None,
             wins: Vec::new(),
             disks: Vec::new(),
-            elevated: launch::is_elevated(),
+            elevated: shell::is_elevated(),
             saved: None,
             refresh_at: String::new(),
             search: String::new(),
@@ -440,7 +459,7 @@ impl App {
             sort: Sort::default(),
             item_type: ItemType::default(),
             extras_for: None,
-            scans: HashMap::new(),
+            scans: RecentScans::default(),
             scan_handle: None,
             scan_version: 0,
             list_handle: None,
@@ -504,17 +523,21 @@ impl App {
     // ---- background work ------------------------------------------------------
 
     /// Picks up whatever the background threads finished. Called every frame.
-    pub fn tick(&mut self) {
+    /// True when anything on screen may have changed, so it is worth drawing again.
+    pub fn tick(&mut self) -> bool {
+        let mut changed = false;
         if let Some(handle) = &self.scan_handle {
             let version = handle.version();
             if version != self.scan_version {
+                changed = true;
                 self.scan_version = version;
                 let snap = handle.snapshot();
                 let done = snap.phase == Phase::Done;
                 if !done && self.saved.is_some() {
                     // The saved results stay on screen until these are complete.
                     self.refresh_at = snap.current;
-                    return self.tick_rest();
+                    self.tick_rest();
+                    return true;
                 }
                 if done && let Some(saved) = self.saved.take() {
                     self.refreshed(&saved);
@@ -531,14 +554,17 @@ impl App {
                 }
             }
         }
-        self.tick_rest();
+        self.tick_rest() || changed
     }
 
-    /// [`App::tick`] past the scan: listings, jobs, timers.
-    fn tick_rest(&mut self) {
+    /// [`App::tick`] past the scan: listings, jobs, timers. True when
+    /// anything changed.
+    fn tick_rest(&mut self) -> bool {
+        let mut changed = false;
         if let Some(handle) = &self.list_handle {
             let version = handle.version();
             if version != self.list_version {
+                changed = true;
                 self.list_version = version;
                 let listing = handle.get();
                 self.children = listing.items;
@@ -555,16 +581,35 @@ impl App {
         }
 
         while let Ok(job) = self.jobs.try_recv() {
+            changed = true;
             self.finish(job);
         }
 
         if self.confirm.is_some() && self.confirm_at.elapsed() > CONFIRM_FOR {
+            changed = true;
             self.confirm = None;
         }
         if self.enrich_due.is_some_and(|due| Instant::now() >= due) {
+            changed = true;
             self.enrich_due = None;
             self.enrich();
         }
+        changed
+    }
+
+    /// True while something on screen moves by itself: the scan's progress,
+    /// a clearing or removal, a listing or a culprit search filling in, a
+    /// confirmation counting down, dates about to be read. The screen is
+    /// then drawn many times a second; otherwise only when something happens.
+    pub fn lively(&self) -> bool {
+        self.scan.phase == Phase::Scanning
+            || self.scan_handle.is_some()
+            || self.action.is_some()
+            || self.removing.is_some()
+            || self.listing
+            || self.culprit_job.is_some()
+            || self.confirm.is_some()
+            || self.enrich_due.is_some()
     }
 
     fn finish(&mut self, job: Job) {
@@ -1413,8 +1458,8 @@ impl App {
             return;
         }
         let result = match &how {
-            Uninstall::Own { command, .. } => launch::run_command(command),
-            Uninstall::Settings { .. } => launch::open(launch::APPS_SETTINGS),
+            Uninstall::Own { command, .. } => launch::start(&Launch::Command(command.clone())),
+            Uninstall::Settings { .. } => launch::start(&Launch::Page(shell::APPS_SETTINGS)),
         };
         self.note = Some(match (result, how) {
             (Ok(()), Uninstall::Own { name, .. }) => t!("note.opened_uninstaller", name = name),
@@ -1441,10 +1486,10 @@ impl App {
             return;
         }
         let result = match tool {
-            Tool::StorageSense => launch::open(launch::STORAGE_SENSE),
+            Tool::StorageSense => launch::start(&Launch::Page(shell::STORAGE_SENSE)),
             Tool::DiskCleanup => {
                 let letter = self.drives.get(self.drive).map(|d| d.letter).unwrap_or('C');
-                launch::run_command(&format!("cleanmgr.exe /d {letter}"))
+                launch::start(&Launch::disk_cleanup(&letter.to_string()))
             }
         };
         self.note = Some(match result {
@@ -2151,6 +2196,26 @@ mod tests {
         }
         app.opts.demo = !real;
         app
+    }
+
+    #[test]
+    fn a_settled_screen_asks_for_no_redraws() {
+        let mut app = measured(false);
+        // Dates are read a moment after the scan; let that happen.
+        let start = Instant::now();
+        while app.lively() && start.elapsed() < Duration::from_secs(5) {
+            app.tick();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!app.lively(), "nothing moves once the demo is measured");
+        app.tick();
+        assert!(!app.tick(), "an idle tick changes nothing");
+        // A press that arms a confirmation counts down: the screen moves again.
+        app.arm(Confirm::Admin);
+        assert!(app.lively());
+        app.confirm_at = Instant::now() - CONFIRM_FOR - Duration::from_millis(1);
+        assert!(app.tick(), "the confirmation running out is a change");
+        assert!(!app.lively());
     }
 
     fn item(app: &App, category: CategoryId, wanted: &str) -> Item {

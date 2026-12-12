@@ -314,6 +314,12 @@ struct Found {
 /// (browser profiles keep their own fixed cache roots), managed ones (Store
 /// apps, Programs), roots of their own, installed apps' program folders,
 /// Package Cache, and links.
+/// spacehound's own folders in AppData\Local: its saved scans and settings,
+/// and the desktop app's WebView2 data (named after its Tauri identifier;
+/// a desktop test keeps the two in step).
+/// Never offered as caches: the window holds them open while it runs.
+pub const OWN_FOLDERS: [&str; 2] = ["spacehound", "io.github.mouabbi.spacehound"];
+
 pub fn discover(layout: &Layout, bases: &[PathBuf]) -> Vec<Root> {
     let programs: HashSet<String> = layout.apps().all().map(|app| key(&app.folder)).collect();
     let mut tops = Vec::new();
@@ -326,7 +332,10 @@ pub fn discover(layout: &Layout, bases: &[PathBuf]) -> Vec<Root> {
             }
             let path = entry.path();
             let lower = name(&path).to_lowercase();
-            if matches!(lower.as_str(), "temp" | "virtualstore") || !may_look_in(layout, &programs, &key(&path)) {
+            if matches!(lower.as_str(), "temp" | "virtualstore")
+                || OWN_FOLDERS.contains(&lower.as_str())
+                || !may_look_in(layout, &programs, &key(&path))
+            {
                 continue;
             }
             tops.push(path);
@@ -650,6 +659,26 @@ mod tests {
             found(&roots, &local),
             vec![("Zoom\\data\\WebviewCacheX64\\mquod0a9rvg230j97lzjbg\\EBWebView\\GPUCache".into(), "Zoom GPU cache".into())]
         );
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn leaves_spacehounds_own_folders_alone() {
+        let base = temp_folder("appcaches-own");
+        let local = base.join("Local");
+        mkdirs(
+            &local,
+            &[
+                "io.github.mouabbi.spacehound\\EBWebView\\Default\\Cache",
+                "io.github.mouabbi.spacehound\\EBWebView\\GPUCache",
+                "SpaceHound\\Cache",
+                "Other\\EBWebView\\GPUCache",
+            ],
+        );
+        let l = local_layout(&base, &local, vec![], vec![], vec![]);
+        let roots = discover(&l, std::slice::from_ref(&local));
+        let names: Vec<String> = found(&roots, &local).into_iter().map(|(path, _)| path).collect();
+        assert_eq!(names, vec!["Other\\EBWebView\\GPUCache".to_string()]);
         fs::remove_dir_all(&base).unwrap();
     }
 

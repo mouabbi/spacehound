@@ -3,13 +3,48 @@
 
 use std::path::Path;
 
-/// Lowercase, backslashes only, no trailing backslash except on a drive root.
+/// Lowercase, backslashes only, no trailing backslash except on a drive
+/// root. The `\\?\` spelling of a drive path or share is read as the plain
+/// one (`\\?\C:\x` is `c:\x`), so it matches the same folders.
 pub fn key(path: &Path) -> String {
     let mut text = path.to_string_lossy().replace('/', "\\").to_lowercase();
+    if let Some(rest) = text.strip_prefix(r"\\?\unc\") {
+        text = format!(r"\\{rest}");
+    } else if let Some(rest) = text.strip_prefix(r"\\?\")
+        && rest.as_bytes().get(1) == Some(&b':')
+    {
+        text = rest.to_string();
+    }
     while text.len() > 3 && text.ends_with('\\') {
         text.pop();
     }
     text
+}
+
+/// True when a path could lead somewhere other than its plain reading: it
+/// goes up with `..` (`Downloads\..\..\Windows` is not inside Downloads),
+/// has a part named `.` or `..` that Windows would keep as a name in a
+/// `\\?\` path, or uses a device form (`\\.\`, `\\?\GLOBALROOT`,
+/// `\\?\Volume{…}`) whose place no key can tell. Nothing such is ever removed.
+pub fn is_odd_form(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    path.components().any(|part| match part {
+        Component::ParentDir => true,
+        Component::Normal(name) => name == "." || name == "..",
+        Component::Prefix(prefix) => {
+            !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_) | Prefix::UNC(..) | Prefix::VerbatimUNC(..))
+        }
+        _ => false,
+    }) || {
+        // Off Windows `Component` knows no prefixes and no `\`: read the text.
+        let text = path.to_string_lossy().replace('/', "\\");
+        text.split('\\').any(|part| part == "..")
+            || ((text.starts_with(r"\\?\") || text.starts_with(r"\\.\")) && {
+                let rest = &text[4..];
+                let disk = rest.as_bytes().get(1) == Some(&b':');
+                !disk && !rest.to_ascii_lowercase().starts_with(r"unc\")
+            })
+    }
 }
 
 /// True when `child` is strictly inside the folder `parent` (both keys).
@@ -47,6 +82,31 @@ mod tests {
     fn keys_ignore_case_and_trailing_slashes() {
         assert_eq!(key(Path::new("C:\\Users\\Mo\\")), "c:\\users\\mo");
         assert_eq!(key(Path::new("C:\\")), "c:\\");
+    }
+
+    #[test]
+    fn verbatim_paths_have_the_plain_key() {
+        assert_eq!(key(Path::new(r"\\?\C:\Users\Mo\")), r"c:\users\mo");
+        assert_eq!(key(Path::new(r"\\?\C:\")), r"c:\");
+        assert_eq!(key(Path::new(r"\\?\UNC\Server\Share\a")), r"\\server\share\a");
+        assert_eq!(key(Path::new(r"\\?\Volume{1}\a")), r"\\?\volume{1}\a", "no plain spelling: matches nothing");
+    }
+
+    #[test]
+    fn spots_paths_that_lead_elsewhere() {
+        assert!(is_odd_form(Path::new(r"C:\Users\me\Downloads\..\..\Windows")));
+        assert!(is_odd_form(Path::new("C:/Users/me/Downloads/../../Windows")));
+        assert!(is_odd_form(Path::new(r"\\?\C:\Users\me\..\Windows")));
+        assert!(is_odd_form(Path::new(r"\\.\C:\Windows")));
+        assert!(is_odd_form(Path::new(r"\\?\GLOBALROOT\Device\HarddiskVolume1\x")));
+        assert!(is_odd_form(Path::new(r"\\?\Volume{0000}\x")));
+        assert!(!is_odd_form(Path::new(r"C:\Users\me\Downloads\setup.exe")));
+        assert!(!is_odd_form(Path::new(r"\\?\C:\Users\me\node_modules")));
+        assert!(!is_odd_form(Path::new(r"\\?\UNC\server\share\x")));
+        assert!(!is_odd_form(Path::new(r"C:\Users\me\..hidden\a..b")));
+        // `inside` alone would let it through: that is why removal checks the form too.
+        let sneaky = key(Path::new(r"C:\Users\me\Downloads\..\..\Windows"));
+        assert!(inside(&sneaky, r"c:\users\me\downloads"));
     }
 
     #[test]

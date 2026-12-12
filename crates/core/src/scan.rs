@@ -56,6 +56,40 @@ pub struct ScanSnapshot {
     pub developer: Vec<DevFolder>,
 }
 
+/// Finished scans of the drives looked at, by drive id, so going back to a
+/// drive is instant. Only the few looked at last are kept: each holds every
+/// item it measured, and a PC with many drives would otherwise keep them all.
+#[derive(Clone, Debug, Default)]
+pub struct RecentScans {
+    /// Oldest first.
+    scans: Vec<(String, ScanSnapshot)>,
+}
+
+impl RecentScans {
+    /// How many drives' scans are kept at most.
+    pub const CAP: usize = 3;
+
+    pub fn get(&self, drive: &str) -> Option<&ScanSnapshot> {
+        self.scans.iter().find(|(id, _)| id == drive).map(|(_, scan)| scan)
+    }
+
+    pub fn contains_key(&self, drive: &str) -> bool {
+        self.get(drive).is_some()
+    }
+
+    /// Keeps a drive's scan as the newest. Returns the drive whose scan was
+    /// dropped to make room, if any.
+    pub fn insert(&mut self, drive: String, scan: ScanSnapshot) -> Option<String> {
+        self.scans.retain(|(id, _)| *id != drive);
+        self.scans.push((drive, scan));
+        (self.scans.len() > Self::CAP).then(|| self.scans.remove(0).0)
+    }
+
+    pub fn clear(&mut self) {
+        self.scans.clear();
+    }
+}
+
 impl Default for ScanSnapshot {
     fn default() -> Self {
         ScanSnapshot {
@@ -562,6 +596,23 @@ pub fn measure(category: CategoryId, layout: &Layout) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_only_the_drives_looked_at_last() {
+        let mut scans = RecentScans::default();
+        let scan = |measured| ScanSnapshot { measured, ..ScanSnapshot::default() };
+        assert_eq!(scans.insert("C:".into(), scan(1)), None);
+        assert_eq!(scans.insert("D:".into(), scan(2)), None);
+        assert_eq!(scans.insert("E:".into(), scan(3)), None);
+        // Looking at C: again makes it the newest.
+        assert_eq!(scans.insert("C:".into(), scan(4)), None);
+        assert_eq!(scans.insert("F:".into(), scan(5)), Some("D:".into()), "the one looked at longest ago goes");
+        assert!(!scans.contains_key("D:"));
+        assert_eq!(scans.get("C:").map(|s| s.measured), Some(4));
+        assert_eq!(scans.get("F:").map(|s| s.measured), Some(5));
+        scans.clear();
+        assert!(!scans.contains_key("C:"));
+    }
 
     #[test]
     fn measures_a_folder() {
