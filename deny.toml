@@ -14,4 +14,7 @@ unsound = "workspace"
 yanked = "warn"
 # Advisories accepted on purpose, each with the reason:
 # { id = "RUSTSEC-0000-0000", reason = "..." },
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0194", reason = "Transitive via tauri-utils -> plist 1.8.0 (pins quick-xml ^0.38); spacehound parses no untrusted XML or plist files." },
+    { id = "RUSTSEC-2026-0195", reason = "Transitive via tauri-utils -> plist 1.8.0 (pins quick-xml ^0.38); spacehound parses no untrusted XML or plist files." },
+]
