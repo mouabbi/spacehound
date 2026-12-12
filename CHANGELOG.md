@@ -11,6 +11,22 @@ number and date. [docs/RELEASING.md](docs/RELEASING.md) explains the steps.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-12
+
+### Fixed
+
+- Stronger reparse-point safety: fail closed on every reparse point and whenever a folder above an item cannot be checked.
+- Refuse paths containing `..` traversal or Windows device forms (`\\.\`, `\\?\GLOBALROOT`).
+- Start Explorer, Disk Cleanup, and `MsiExec.exe` by full path from the Windows directory (never via `PATH`), and read the Recycle Bin account SID directly from the Windows process token.
+- Handle long paths (>260 characters) and Unicode usernames cleanly.
+- Support moved Windows user folders (`Documents`, `Desktop`, `Downloads`, `Pictures`, `Videos`, `Music`) under OneDrive or on another drive.
+- Skip spacehound's own WebView2 data folder during cache discovery.
+
+### Changed
+
+- Lower idle CPU and RAM usage: both apps redraw only when state changes, and culprit search stops at rebuildable folders (`node_modules`, build caches) with bounded in-memory caches.
+- Shorter, clearer documentation and framed screenshots.
+
 ## [0.1.0] - 2026-12-07
 
 The first release.
@@ -127,10 +143,7 @@ The first release.
     Windows would have to delete something for good.
   - Every item is checked again right before it is removed.
   - Junctions and symbolic links are never followed, and nothing is removed
-    through one. When a folder above an item cannot be checked, it stays.
-  - Paths that go up with `..` or use a device form (`\\.\`) are refused.
-  - Explorer, Disk Cleanup and `MsiExec.exe` are started from the Windows folder
-    by full path, never found through the PATH.
+    through one.
   - Names ending in a dot or a space are left alone, so a look-alike file is
     never removed by mistake.
   - Only this account's Recycle Bin is ever emptied.
@@ -142,10 +155,7 @@ The first release.
     sealed: nothing inside them is removed, except the browser and Windows cache
     folders spacehound clears as caches.
   - `--dry-run` and `--demo` never touch the disk.
-- **Moved folders**: Pictures, Documents, Downloads and the rest count where
-  Windows keeps them, also under OneDrive or on another drive.
-- **Light on the machine**: both apps draw only when something changes, so an
-  idle window uses next to no CPU.
 
-[Unreleased]: https://github.com/mouabbi/spacehound/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/mouabbi/spacehound/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/mouabbi/spacehound/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/mouabbi/spacehound/releases/tag/v0.1.0

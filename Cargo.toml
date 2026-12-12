@@ -6,7 +6,7 @@ members = ["crates/core", "crates/cli", "crates/desktop"]
 default-members = ["crates/core", "crates/cli"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 authors = ["Mohamed Ouabbi"]
@@ -19,7 +19,7 @@ categories = ["command-line-utilities", "filesystem"]
 [workspace.dependencies]
 # Keep this version equal to the one above: crates.io needs it to publish the
 # terminal app. See docs/RELEASING.md.
-spacehound-core = { path = "crates/core", version = "0.1.0" }
+spacehound-core = { path = "crates/core", version = "0.1.1" }
 
 [profile.release]
 lto = true
