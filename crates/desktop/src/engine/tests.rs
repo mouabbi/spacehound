@@ -927,7 +927,7 @@ fn clearing_caches_leaves_and_does_not_count_what_is_kept() {
     let ask = engine.ask_clear(&[CategoryId::Caches]).unwrap();
     engine.confirm(ask.token).unwrap();
     wait(&mut engine, |e| e.clearing.is_none());
-    assert_eq!(engine.scan.items(CategoryId::Caches), [kept.clone()], "still there, still listed");
+    assert_eq!(engine.scan.items(CategoryId::Caches), std::slice::from_ref(&kept), "still there, still listed");
     assert_eq!(engine.scan.size(CategoryId::Caches), kept.size);
     assert!(!engine.can_clear(CategoryId::Caches), "nothing more to offer");
     // Nothing in the Recycle Bin can be kept: Windows may use its name again.
