@@ -16,7 +16,7 @@ use crate::categories::PerCategory;
 use crate::classify;
 use crate::developer::DevFolder;
 use crate::drives::{Drive, Space};
-use crate::scan::{Item, Phase, ScanSnapshot};
+use crate::scan::{Item, LargeFile, Phase, ScanSnapshot};
 use crate::{t, tn};
 
 /// The version of the file. Bump it whenever what is saved changes meaning:
@@ -49,6 +49,10 @@ pub struct SavedScan {
     pub blocked: Vec<PathBuf>,
     /// Project folders that rebuild, the largest [`KEPT_EXTRAS`], largest first.
     pub developer: Vec<DevFolder>,
+    /// The largest files of the drive, at most [`KEPT_ITEMS`]. Not in files
+    /// from before 0.2, which are read all the same.
+    #[serde(default)]
+    pub largest: Vec<LargeFile>,
     /// Where the space is in folders the apps looked into after the scan.
     /// See [`remember_culprit`].
     pub culprits: Vec<(PathBuf, Culprit)>,
@@ -80,6 +84,7 @@ impl SavedScan {
                 folders.truncate(KEPT_EXTRAS);
                 folders
             },
+            largest: scan.largest.iter().filter(|file| unicode(&file.path)).take(KEPT_ITEMS).cloned().collect(),
             culprits: Vec::new(),
         }
     }
@@ -95,6 +100,7 @@ impl SavedScan {
             items: self.items.clone(),
             blocked: self.blocked.clone(),
             developer: self.developer.clone(),
+            largest: self.largest.clone(),
             ..ScanSnapshot::default()
         }
     }
@@ -338,6 +344,20 @@ mod tests {
         std::fs::write(&file, br#"{"format": 1, "letter": "C"}"#).unwrap();
         assert_eq!(load_from(&file, 'C'), None);
         assert!(!file.exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn reads_what_the_version_before_wrote() {
+        let base = temp_folder("saved-01");
+        let file = base.join("scan-1A2B3C4D.json");
+        let saved = SavedScan::new(&finished_scan(), 'C', 1_000);
+        let mut value = serde_json::to_value(&saved).unwrap();
+        // 0.1 knew nothing of the largest files.
+        assert!(value.as_object_mut().unwrap().remove("largest").is_some());
+        std::fs::write(&file, serde_json::to_vec(&value).unwrap()).unwrap();
+        let read = load_from(&file, 'C').expect("still read, not deleted");
+        assert_eq!((read.sizes, read.largest.len()), (saved.sizes, 0));
         std::fs::remove_dir_all(&base).unwrap();
     }
 

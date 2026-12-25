@@ -50,6 +50,7 @@ impl Engine {
         let mut kept = cleared.iter().map(|c| !ids.contains(c));
         self.basket.retain(|_| kept.next().unwrap_or(true));
         self.selected = ids[0];
+        self.largest = false;
         self.reset_view();
         let known: Vec<(CategoryId, Vec<Item>)> = ids.iter().map(|id| (*id, self.scan.items(*id).to_vec())).collect();
         let tx = self.jobs_tx.clone();
@@ -125,6 +126,7 @@ impl Engine {
             // What is always kept is still there.
             let layout = self.layout.as_ref();
             self.scan.items[ci].retain(|i| layout.is_some_and(|l| l.kept().touches(&i.path)));
+            self.scan.largest.retain(|f| f.category != id || layout.is_some_and(|l| l.kept().touches(&f.path)));
             self.freed += freed;
             if id == CategoryId::Trash {
                 self.binned = false;

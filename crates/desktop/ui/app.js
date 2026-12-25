@@ -516,6 +516,12 @@ function renderCategories() {
     row.append(swatch, label, el("span", "cat-size", cat.size));
     box.appendChild(row);
   }
+  // Not a category: files from all of them.
+  const largest = view.detail.largest;
+  const row = keyed(button("cat" + (largest ? " selected" : ""), null, () => call("largest")), "cat:largest");
+  if (largest) row.setAttribute("aria-current", "true");
+  row.append(icon("file", "var(--faint)"), el("span", "cat-name", t("largest.name")));
+  box.append(el("div", "divider"), row);
 }
 
 function renderDetail() {
@@ -546,7 +552,7 @@ function renderDetail() {
   words.appendChild(el("span", "rest", " · " + d.size));
   words.title = name + " · " + d.size;
   title.appendChild(words);
-  if (!d.crumbs.length) {
+  if (!d.crumbs.length && d.tier) {
     const tier = el("span", "tier " + d.tier_kind, d.tier);
     tier.title = d.tier_about;
     title.appendChild(tier);
@@ -585,7 +591,7 @@ function renderDetail() {
 
   // The list, in its own scrolling box. A different list starts at the top.
   const list = $("detail-list");
-  const id = JSON.stringify([view.drive, d.category, d.junk_only, d.crumbs, d.find.query, d.find.sort, d.find.kinds, asMap]);
+  const id = JSON.stringify([view.drive, d.category, d.largest, d.junk_only, d.crumbs, d.find.query, d.find.sort, d.find.kinds, asMap]);
   if (id !== listId) {
     listId = id;
     list.scrollTop = 0;

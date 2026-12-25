@@ -16,7 +16,7 @@ use crate::developer::{self, DevFolder};
 use crate::drives::{Space, disk_space};
 use crate::history::{self, Estimate, PastScan};
 use crate::layout::Layout;
-use crate::paths::{inside, key, name};
+use crate::paths::{at_or_inside, inside, key, name};
 use crate::saved::{self, SavedScan};
 use crate::sys::list_dir;
 
@@ -54,6 +54,73 @@ pub struct ScanSnapshot {
     /// Project folders that rebuild (node_modules, target, .venv), found
     /// while measuring your files. See [`developer::quick_wins`].
     pub developer: Vec<DevFolder>,
+    /// The largest files of the whole drive, largest first, wherever they
+    /// are. Known once the scan is done.
+    pub largest: Vec<LargeFile>,
+}
+
+/// One of the largest files of the drive.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LargeFile {
+    pub path: PathBuf,
+    pub size: u64,
+    /// The category the scan counted it in. What may be done with it, and
+    /// what is said about it, goes by this as in that category's own list.
+    pub category: CategoryId,
+}
+
+impl LargeFile {
+    pub fn item(&self) -> Item {
+        Item { path: self.path.clone(), size: self.size, dir: false }
+    }
+}
+
+/// Largest files kept: as many as the apps list.
+pub const LARGEST: usize = 150;
+/// Files smaller than this are not worth a place among the largest.
+const LARGE: u64 = 1_000_000;
+
+/// Collects the largest files while the drive is measured, on every thread at
+/// once. Holds a few hundred at most, however many files there are.
+struct Largest {
+    /// Files of this size or less can no longer make the list: nearly every
+    /// file is turned away here, without a lock.
+    floor: AtomicU64,
+    files: Mutex<Vec<LargeFile>>,
+}
+
+impl Default for Largest {
+    fn default() -> Largest {
+        Largest { floor: AtomicU64::new(LARGE - 1), files: Mutex::default() }
+    }
+}
+
+impl Largest {
+    fn offer(&self, size: u64, category: CategoryId, path: impl FnOnce() -> PathBuf) {
+        if size <= self.floor.load(Ordering::Relaxed) {
+            return;
+        }
+        let file = LargeFile { path: path(), size, category };
+        let Ok(mut files) = self.files.lock() else { return };
+        files.push(file);
+        if files.len() >= 2 * LARGEST {
+            keep_largest(&mut files);
+            // Not quite the smallest kept: one of the same size may still take its place by name.
+            self.floor.store(files.last().map_or(0, |f| f.size - 1), Ordering::Relaxed);
+        }
+    }
+
+    fn take(&self) -> Vec<LargeFile> {
+        let mut files = self.files.lock().map(|mut files| std::mem::take(&mut *files)).unwrap_or_default();
+        keep_largest(&mut files);
+        files
+    }
+}
+
+/// Largest first, then by path so two scans of the same drive agree.
+fn keep_largest(files: &mut Vec<LargeFile>) {
+    files.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
+    files.truncate(LARGEST);
 }
 
 /// Finished scans of the drives looked at, by drive id, so going back to a
@@ -102,6 +169,7 @@ impl Default for ScanSnapshot {
             blocked: Vec::new(),
             past: None,
             developer: Vec::new(),
+            largest: Vec::new(),
         }
     }
 }
@@ -127,6 +195,12 @@ impl ScanSnapshot {
         }
         let stays: u64 = self.items(category).iter().filter(|i| kept.touches(&i.path)).map(|i| i.size).sum();
         self.size(category).saturating_sub(stays)
+    }
+
+    /// Takes out of the largest files those at or inside a path that is gone.
+    pub fn forget_largest(&mut self, path: &Path) {
+        let gone = key(path);
+        self.largest.retain(|f| !at_or_inside(&key(&f.path), &gone));
     }
 
     /// What the drive reports as used beyond what the scan measured.
@@ -186,16 +260,30 @@ pub fn modified_ms(md: &fs::Metadata) -> Option<i64> {
 }
 
 pub fn dir_size(path: &Path, cancel: &AtomicBool) -> Measure {
-    measure_dir(path, cancel, None)
+    measure_dir(path, cancel, Notes::default())
 }
 
 /// Developer folders noted while measuring.
 type Noted = Mutex<Vec<DevFolder>>;
 
-/// [`dir_size`], noting on the way the developer folders inside when `noted`
-/// is given. Nothing inside a noted folder is noted again: a node_modules
-/// holds hundreds more.
-fn measure_dir(path: &Path, cancel: &AtomicBool, noted: Option<&Noted>) -> Measure {
+/// What to write down on the way while measuring a folder; nothing by default.
+#[derive(Clone, Copy, Default)]
+struct Notes<'a> {
+    developer: Option<&'a Noted>,
+    /// The largest files, and the category the files of this folder count in.
+    largest: Option<(&'a Largest, CategoryId)>,
+}
+
+impl<'a> Notes<'a> {
+    /// For a folder that counts in one category, developer folders left out.
+    fn files(largest: &'a Largest, category: CategoryId) -> Notes<'a> {
+        Notes { developer: None, largest: Some((largest, category)) }
+    }
+}
+
+/// [`dir_size`], taking `notes` on the way. Nothing inside a noted developer
+/// folder is noted again: a node_modules holds hundreds more.
+fn measure_dir(path: &Path, cancel: &AtomicBool, notes: Notes) -> Measure {
     if cancel.load(Ordering::Relaxed) {
         return Measure { bytes: 0, denied: false, newest: None };
     }
@@ -210,7 +298,11 @@ fn measure_dir(path: &Path, cancel: &AtomicBool, noted: Option<&Noted>) -> Measu
         if entry.is_dir() {
             folders.push(entry.path_in(path));
         } else {
-            bytes += entry.bytes();
+            let size = entry.bytes();
+            bytes += size;
+            if let Some((largest, category)) = notes.largest {
+                largest.offer(size, category, || entry.path_in(path));
+            }
         }
     });
     if let Err(error) = listed {
@@ -219,7 +311,7 @@ fn measure_dir(path: &Path, cancel: &AtomicBool, noted: Option<&Noted>) -> Measu
     let (inner, inner_newest) = folders
         .par_iter()
         .map(|folder| {
-            let measure = measure_noting(folder, cancel, noted);
+            let measure = measure_noting(folder, cancel, notes);
             (measure.bytes, measure.newest)
         })
         .reduce(|| (0, None), |a, b| (a.0 + b.0, a.1.max(b.1)));
@@ -228,10 +320,10 @@ fn measure_dir(path: &Path, cancel: &AtomicBool, noted: Option<&Noted>) -> Measu
 
 /// Measures a folder, noting it when it is a developer folder and the ones
 /// inside it otherwise.
-fn measure_noting(folder: &Path, cancel: &AtomicBool, noted: Option<&Noted>) -> Measure {
-    let Some(noted) = noted else { return measure_dir(folder, cancel, None) };
-    let Some(kind) = developer::kind_of(folder) else { return measure_dir(folder, cancel, Some(noted)) };
-    let measure = measure_dir(folder, cancel, None);
+fn measure_noting(folder: &Path, cancel: &AtomicBool, notes: Notes) -> Measure {
+    let Some(noted) = notes.developer else { return measure_dir(folder, cancel, notes) };
+    let Some(kind) = developer::kind_of(folder) else { return measure_dir(folder, cancel, notes) };
+    let measure = measure_dir(folder, cancel, Notes { developer: None, ..notes });
     if let Ok(mut list) = noted.lock() {
         list.push(DevFolder { path: folder.to_path_buf(), size: measure.bytes, newest: measure.newest, kind });
     }
@@ -258,13 +350,7 @@ struct Around {
 /// counts toward the folder's: a cache that changed today means the app
 /// was used today, though the cache folder's own date (Chromium writes into
 /// `Cache\Cache_Data`) may be years old.
-fn measure_without_roots(
-    path: &Path,
-    layout: &Layout,
-    held: &[(PathBuf, CategoryId)],
-    cancel: &AtomicBool,
-    noted: Option<&Noted>,
-) -> Around {
+fn measure_without_roots(path: &Path, layout: &Layout, held: &[(PathBuf, CategoryId)], cancel: &AtomicBool, notes: Notes) -> Around {
     let mut bytes = 0;
     let mut newest = None;
     let mut folders = Vec::new();
@@ -276,7 +362,11 @@ fn measure_without_roots(
         }
         newest = newest.max(entry.modified_ms());
         if !entry.is_dir() {
-            bytes += entry.bytes();
+            let size = entry.bytes();
+            bytes += size;
+            if let Some((largest, category)) = notes.largest {
+                largest.offer(size, category, || entry.path_in(path));
+            }
             return;
         }
         let child = entry.path_in(path);
@@ -293,9 +383,15 @@ fn measure_without_roots(
         let measure = Measure { bytes: 0, denied: error.kind() == ErrorKind::PermissionDenied, newest: None };
         return Around { measure, inner: Vec::new() };
     }
-    let parts: Vec<Measure> = folders.par_iter().map(|f| measure_noting(f, cancel, noted)).collect();
-    let mut inner: Vec<Inner> =
-        roots.into_par_iter().map(|(path, category)| Inner { measure: dir_size(&path, cancel), path, category }).collect();
+    let parts: Vec<Measure> = folders.par_iter().map(|f| measure_noting(f, cancel, notes)).collect();
+    let mut inner: Vec<Inner> = roots
+        .into_par_iter()
+        .map(|(path, category)| {
+            // Files in a cache inside the app count as caches, not as the app's.
+            let notes = notes.largest.map(|(largest, _)| Notes::files(largest, category)).unwrap_or_default();
+            Inner { measure: measure_dir(&path, cancel, notes), path, category }
+        })
+        .collect();
     for part in parts {
         bytes += part.bytes;
         newest = newest.max(part.newest);
@@ -304,7 +400,7 @@ fn measure_without_roots(
         newest = newest.max(root.measure.newest);
     }
     for holder in &holders {
-        let around = measure_without_roots(holder, layout, held, cancel, noted);
+        let around = measure_without_roots(holder, layout, held, cancel, notes);
         bytes += around.measure.bytes;
         newest = newest.max(around.measure.newest);
         inner.extend(around.inner);
@@ -459,6 +555,7 @@ fn run(layout: &Layout, handle: &ScanHandle) {
         s.past = past;
     });
 
+    let largest = Largest::default();
     let mut units = Vec::new();
     let mut roots = layout.roots.clone();
     roots.sort_by_key(|r| r.category.index());
@@ -473,7 +570,7 @@ fn run(layout: &Layout, handle: &ScanHandle) {
         }
         let current = root.path.to_string_lossy().into_owned();
         handle.update(|s| s.current = current);
-        expand(layout, handle, &root.path, root.category, root.hidden, &mut units);
+        expand(layout, handle, &root.path, root.category, root.hidden, &largest, &mut units);
     }
     hand_named_roots_to_their_folders(layout, &mut units);
 
@@ -484,17 +581,19 @@ fn run(layout: &Layout, handle: &ScanHandle) {
         // Developer folders are looked for among your own files only: the
         // node_modules inside an app or an editor extension is part of it.
         let noted = (unit.category == CategoryId::Documents).then(|| Mutex::new(Vec::new()));
+        let notes = Notes { developer: noted.as_ref(), ..Notes::files(&largest, unit.category) };
         let (measure, mut inner) = if unit.around_roots {
-            let around = measure_without_roots(&unit.path, layout, &unit.held, &handle.cancel, noted.as_ref());
+            let around = measure_without_roots(&unit.path, layout, &unit.held, &handle.cancel, notes);
             (around.measure, around.inner)
         } else {
-            (measure_noting(&unit.path, &handle.cancel, noted.as_ref()), Vec::new())
+            (measure_noting(&unit.path, &handle.cancel, notes), Vec::new())
         };
         // Held roots the walk did not reach (behind a link, or a folder it
         // could not read) are measured as their own units would have been.
         for (path, category) in &unit.held {
             if !inner.iter().any(|i| i.path == *path) {
-                inner.push(Inner { path: path.clone(), category: *category, measure: dir_size(path, &handle.cancel) });
+                let measure = measure_dir(path, &handle.cancel, Notes::files(&largest, *category));
+                inner.push(Inner { path: path.clone(), category: *category, measure });
             }
         }
         if handle.cancelled() {
@@ -533,6 +632,7 @@ fn run(layout: &Layout, handle: &ScanHandle) {
         let rest = s.unmeasured();
         s.sizes[CategoryId::System.index()] += rest;
         s.current.clear();
+        s.largest = largest.take();
         if layout.remembers_scans() {
             kept = Some(SavedScan::new(s, layout.drive.letter, saved::now_ms()));
         }
@@ -549,7 +649,15 @@ fn run(layout: &Layout, handle: &ScanHandle) {
 /// Lists a folder: loose files are counted at once, each subfolder is queued
 /// to be measured. Subfolders that hold another root are opened instead, so
 /// the inner root is not counted twice.
-fn expand(layout: &Layout, handle: &ScanHandle, path: &Path, category: CategoryId, hidden: Option<CategoryId>, units: &mut Vec<Unit>) {
+fn expand(
+    layout: &Layout,
+    handle: &ScanHandle,
+    path: &Path,
+    category: CategoryId,
+    hidden: Option<CategoryId>,
+    largest: &Largest,
+    units: &mut Vec<Unit>,
+) {
     if handle.cancelled() {
         return;
     }
@@ -577,6 +685,7 @@ fn expand(layout: &Layout, handle: &ScanHandle, path: &Path, category: CategoryI
             }
         } else {
             let bytes = entry.bytes();
+            largest.offer(bytes, kind, || child.clone());
             if bytes > 0 {
                 files.push((kind, Item { path: child, size: bytes, dir: false }));
             }
@@ -589,7 +698,7 @@ fn expand(layout: &Layout, handle: &ScanHandle, path: &Path, category: CategoryI
         return;
     }
     for (child, kind) in inner {
-        expand(layout, handle, &child, kind, None, units);
+        expand(layout, handle, &child, kind, None, largest, units);
     }
     if !files.is_empty() {
         handle.update(|s| {
@@ -642,6 +751,61 @@ mod tests {
         let mut kept = crate::kept::Kept::default();
         kept.add(&base.join(r"a\models")).unwrap();
         assert_eq!(scan.clearable(caches, &plain.with_kept(kept)), 300);
+    }
+
+    /// Every way the scan reaches a file: loose in a root, in a folder, in a
+    /// project's node_modules, in an app folder around its cache, and in
+    /// the cache itself.
+    #[test]
+    fn finds_the_largest_files_wherever_they_are() {
+        use crate::layout::Root;
+        use crate::test_util::{junction, layout, temp_folder};
+        let base = temp_folder("scan-largest");
+        let file = |path: &str, mb: u64| {
+            let path = base.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            // Sized without writing it all.
+            fs::File::create(&path).unwrap().set_len(mb * 1_000_000 + 1).unwrap();
+            path
+        };
+        let wanted = vec![
+            (file("docs\\loose.iso", 9), CategoryId::Documents),
+            (file("docs\\work\\a\\b\\film.mp4", 8), CategoryId::Documents),
+            (file("docs\\shop\\node_modules\\x\\big.node", 7), CategoryId::Documents),
+            (file("apps\\tool\\Cache\\data_1", 6), CategoryId::Caches),
+            (file("apps\\tool\\tool.dll", 5), CategoryId::Apps),
+            (file("apps\\tool\\sub\\other.dll", 4), CategoryId::Apps),
+            (file("apps\\plain.msi", 3), CategoryId::Apps),
+        ];
+        file("docs\\small.txt", 0);
+        file("outside\\linked.bin", 50);
+        junction(&base.join("docs\\link"), &base.join("outside"));
+        let roots = vec![
+            Root::new(base.join("docs"), CategoryId::Documents),
+            Root::new(base.join("apps"), CategoryId::Apps),
+            Root::named(base.join("apps\\tool\\Cache"), CategoryId::Caches, "Tool cache"),
+        ];
+        let mut scan = start_scan(&layout(&base, roots, vec![])).wait();
+        let found: Vec<_> = scan.largest.iter().map(|f| (f.path.clone(), f.category)).collect();
+        assert_eq!(found, wanted, "each once, in the category it counts in, none through a link");
+        scan.forget_largest(&base.join("APPS\\tool"));
+        assert_eq!(scan.largest.len(), 4);
+        crate::browse::forget_sizes(&base);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn keeps_only_the_largest_files() {
+        let largest = Largest::default();
+        for i in 0..5_000u64 {
+            // In no order.
+            let size = LARGE + (i * 7_919) % 5_000;
+            largest.offer(size, CategoryId::Documents, || PathBuf::from(format!("{size}")));
+        }
+        assert!(largest.files.lock().unwrap().len() < 2 * LARGEST);
+        let sizes: Vec<u64> = largest.take().iter().map(|f| f.size).collect();
+        assert_eq!(sizes, (0..LARGEST as u64).map(|i| LARGE + 4_999 - i).collect::<Vec<_>>());
+        largest.offer(LARGE - 1, CategoryId::Documents, || panic!("too small to look at"));
     }
 
     #[test]

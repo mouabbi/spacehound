@@ -3,7 +3,6 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
-use spacehound_core::categories::CategoryId;
 use spacehound_core::format::size;
 use spacehound_core::{t, tn};
 
@@ -41,7 +40,7 @@ pub(super) fn bottom_line(buf: &mut Buffer, ui: &mut Ui, app: &App, x0: u16, rig
         }
         keys.push(("f", t!("ui.junk_only"), Cmd::Filter));
         keys.push(("o", t!("key.reveal"), Cmd::Reveal));
-        if app.selected != CategoryId::System {
+        if !app.in_system() {
             keys.push(("del", t!("key.remove"), Cmd::Remove));
             if item.is_some_and(|i| app.is_marked(&i.path) || app.blocked(Some(i)).is_none()) {
                 keys.push(("m", t!("key.mark"), Cmd::Mark));
@@ -76,6 +75,8 @@ pub(super) fn bottom_line(buf: &mut Buffer, ui: &mut Ui, app: &App, x0: u16, rig
         if app.can_elevate() {
             keys.push(("a", t!("key.admin"), Cmd::Admin));
         }
+        // Last, so it gives way first when the window is narrow; ? lists it.
+        keys.push(("b", t!("key.largest"), Cmd::Largest));
     }
     keys.push(("q", t!("key.quit"), Cmd::Quit));
     keys.push(("?", t!("key.keys"), Cmd::Help));
@@ -158,6 +159,7 @@ pub(super) fn keys() -> [KeyGroup; 5] {
                 ("← h Esc", t!("key.back")),
                 ("g", t!("keys.culprit")),
                 ("f", t!("keys.junk")),
+                ("b", t!("keys.largest")),
                 ("/", t!("keys.search")),
                 ("s", t!("keys.sort")),
                 ("t", t!("keys.type")),

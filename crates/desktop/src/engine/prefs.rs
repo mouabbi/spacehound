@@ -37,7 +37,7 @@ impl Engine {
         if self.layout.as_ref().is_some_and(|l| l.kept().lists(&item.path)) {
             return Some(true);
         }
-        (removable && self.removal_category(&item.path, self.selected) != CategoryId::Trash).then_some(false)
+        (removable && self.removal_category(&item.path, self.shown_in(&item.path)) != CategoryId::Trash).then_some(false)
     }
 
     /// Puts an item on screen on the list of what to always keep.

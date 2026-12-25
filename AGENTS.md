@@ -41,6 +41,7 @@ Non-negotiable. A change that weakens one is wrong even if tests pass.
 8. **`--dry-run` and `--demo` never touch the disk.** `plain.rs` never deletes.
 9. **Labels stay conservative**: when unsure, no label rather than `junk`.
 10. **What the person asked to always keep** (`kept::Kept`, `keep.json`) only ever makes spacehound refuse more: `risky` refuses it, what is inside it and what holds it, and each removal path reads the list again first (`Layout::with_kept_now`; `clean::refusal` for each item). A list that is there but cannot be read refuses everything and is never written over.
+11. **The largest files come from every category**: both apps ask `shown_in(path)` what a listed item counts as, never the category last selected; one it does not know counts as System data.
 
 ## Tests
 

@@ -195,9 +195,11 @@ pub struct SafeView {
 #[derive(Serialize)]
 pub struct Detail {
     pub category: CategoryId,
+    /// The largest files of the drive, from every category.
+    pub largest: bool,
     pub name: &'static str,
     pub color: String,
-    /// "Review first".
+    /// "Review first"; empty for the largest files, which have no one tier.
     pub tier: &'static str,
     pub tier_kind: Tier,
     /// What the tier means, for its tooltip.
@@ -591,7 +593,7 @@ impl Engine {
                         size: gb(self.scan.size(id)),
                         share: share(self.scan.size(id), whole),
                         safe: info.tier == Tier::Safe,
-                        selected: id == self.selected,
+                        selected: id == self.selected && !self.largest,
                     }
                 })
                 .collect(),
@@ -722,7 +724,7 @@ impl Engine {
 
     fn detail(&self) -> Detail {
         let id = self.selected;
-        let info = id.info();
+        let info = if self.largest { CategoryId::System.info() } else { id.info() };
         let scope = self.scope_size();
         let system = self.system_view();
         // System data is shown by what it is made of, not file by file.
@@ -734,20 +736,26 @@ impl Engine {
         let narrows = self.find.narrows();
         Detail {
             category: id,
-            name: info.name(),
+            largest: self.largest,
+            name: if self.largest { t!("largest.name") } else { info.name() },
             color: hex(info.color),
-            tier: info.tier.label(),
+            tier: if self.largest { "" } else { info.tier.label() },
             tier_kind: info.tier,
             tier_about: tier_about(info.tier),
             crumbs: self.stack.iter().enumerate().map(|(i, l)| self.crumb_name(i, &l.path)).collect(),
-            about: self.stack.last().map(|l| self.short(&l.path)).unwrap_or_else(|| info.blurb().to_string()),
+            about: self
+                .stack
+                .last()
+                .map(|l| self.short(&l.path))
+                .unwrap_or_else(|| if self.largest { t!("largest.about") } else { info.blurb() }.to_string()),
             size: gb(scope),
             share: if total > 0 { t!("ui.share", pct = pct(scope, total)) } else { capitalize(t!("ui.share_unknown")) },
             junk: (junk >= 1_000_000).then(|| size(junk)),
             unused: (unused >= 1_000_000).then(|| size(unused)),
             junk_only: self.junk_only,
             listing: self.listing,
-            clear: (self.stack.is_empty() && self.fresh() && self.can_clear(id) && !self.busy()).then_some(safe_label(&[id])),
+            clear: (self.stack.is_empty() && !self.largest && self.fresh() && self.can_clear(id) && !self.busy())
+                .then_some(safe_label(&[id])),
             count: match &system {
                 Some(parts) => t!("desk.parts", n = parts.len()),
                 None => {
@@ -790,7 +798,7 @@ impl Engine {
 
     /// The parts of System data, once the scan is done and the drive was read.
     fn system_view(&self) -> Option<Vec<PartView>> {
-        if self.selected != CategoryId::System || !self.stack.is_empty() || self.scan.phase != Phase::Done {
+        if self.largest || self.selected != CategoryId::System || !self.stack.is_empty() || self.scan.phase != Phase::Done {
             return None;
         }
         let facts = &self.extras()?.facts;
@@ -801,7 +809,7 @@ impl Engine {
 
     /// Developer quick wins: project folders that rebuild, and WSL and Docker disks.
     fn quick_view(&self) -> Option<QuickView> {
-        if self.selected != CategoryId::Developer || !self.stack.is_empty() || self.scan.phase != Phase::Done {
+        if self.largest || self.selected != CategoryId::Developer || !self.stack.is_empty() || self.scan.phase != Phase::Done {
             return None;
         }
         let extras = self.extras()?;
@@ -852,18 +860,19 @@ impl Engine {
     fn item_view(&self, item: &Item, scope: u64) -> ItemView {
         let now = now_ms();
         let used = self.usage.get(&item.path);
-        let label = self.label_dated(item, self.selected, used);
-        let bare = self.label_dated(item, self.selected, None);
+        let shown = self.shown_in(&item.path);
+        let label = self.label_dated(item, shown, used);
+        let bare = self.label_dated(item, shown, None);
         let why_not = self.blocked(item);
         let verdict = label.verdict;
         let words = words(label, bare, used, why_not.as_deref(), now);
-        let for_good = self.deletes_for_good(&item.path, self.selected);
+        let for_good = self.deletes_for_good(&item.path, shown);
         let fix = why_not.as_deref().and_then(|why| self.fix_for(item, why)).map(|fix| match fix {
             Fix::Uninstall(_) => FixView { label: t!("button.uninstall"), uninstall: true, tool: None },
             Fix::Open(tool) => FixView { label: tool.label(), uninstall: false, tool: Some(tool) },
         });
         let culprit = self.culprit_view(item);
-        let place = if self.stack.is_empty() && self.selected != CategoryId::Trash {
+        let place = if self.stack.is_empty() && shown != CategoryId::Trash {
             item.path.parent().map(|p| self.short(p)).unwrap_or_default()
         } else {
             String::new()
@@ -940,8 +949,11 @@ impl Engine {
             t!("desk.nothing_matches")
         } else if self.junk_only {
             t!("desk.nothing_junk")
-        } else if self.scan.phase == Phase::Scanning && self.stack.is_empty() {
+        } else if self.stack.is_empty() && (self.scan.phase == Phase::Scanning || (self.largest && self.refresh.is_some())) {
+            // Results kept by an older version know no largest files.
             t!("ui.still_measuring")
+        } else if self.largest {
+            t!("desk.nothing_large")
         } else if self.selected == CategoryId::System {
             t!("desk.system_empty")
         } else if !self.stack.is_empty() {

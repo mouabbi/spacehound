@@ -73,11 +73,14 @@ impl Engine {
     /// the quick wins while the Developer list shows them.
     fn pickable(&self, path: &str) -> Result<Picked, &'static str> {
         match self.entry(path) {
-            Ok(item) => return Ok(Picked { item, shown: self.selected }),
+            Ok(item) => {
+                let shown = self.shown_in(&item.path);
+                return Ok(Picked { item, shown });
+            }
             Err(UNCLEAR) => return Err(UNCLEAR),
             Err(_) => {}
         }
-        if self.selected != CategoryId::Developer || !self.stack.is_empty() {
+        if self.largest || self.selected != CategoryId::Developer || !self.stack.is_empty() {
             return Err(NOT_LISTED);
         }
         let wins = self.extras().map(|e| e.wins.as_slice()).unwrap_or_default();

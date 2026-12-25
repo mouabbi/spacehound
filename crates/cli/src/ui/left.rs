@@ -31,7 +31,7 @@ pub(super) fn categories(buf: &mut Buffer, ui: &mut Ui, app: &App, area: Rect) {
             break;
         }
         let info = id.info();
-        let selected = app.selected == id;
+        let selected = app.selected == id && !app.largest;
         let focused = selected && app.pane == Pane::Sidebar;
         let dimmed = app.hover.is_some_and(|h| h != id) && !selected;
         let bytes = app.scan.size(id);

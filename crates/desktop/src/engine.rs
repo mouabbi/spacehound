@@ -313,6 +313,8 @@ pub struct Engine {
     /// When the scan on screen started, for the time it has taken so far.
     scan_started: Instant,
     selected: CategoryId,
+    /// The largest files of the drive are listed, instead of a category.
+    largest: bool,
     /// Folders opened below the category, outermost first.
     stack: Vec<Level>,
     /// Contents of the innermost opened folder.
@@ -400,6 +402,7 @@ impl Engine {
             scan_version: 0,
             scan_started: Instant::now(),
             selected: CategoryId::Apps,
+            largest: false,
             stack: Vec::new(),
             children: Vec::new(),
             listing: false,
@@ -464,7 +467,11 @@ impl Engine {
         if let Some(named) = self.layout.as_ref().and_then(|l| l.root_name(path)) {
             return named.to_string();
         }
-        if self.selected == CategoryId::Trash && self.stack.is_empty() && !self.demo { recycle::display_name(path) } else { name(path) }
+        if self.shown_in(path) == CategoryId::Trash && self.stack.is_empty() && !self.demo {
+            recycle::display_name(path)
+        } else {
+            name(path)
+        }
     }
 
     fn drive_id(&self) -> String {
@@ -976,7 +983,7 @@ impl Engine {
         if let Some(why) = self.blocked(&item) {
             return self.refuse(why);
         }
-        let shown = self.selected;
+        let shown = self.shown_in(&item.path);
         let for_good = self.deletes_for_good(&item.path, shown);
         let name = self.display_name(&item.path);
         let target = Target::path(self.short(&item.path), size(self.whole_size(&item)));
@@ -1018,7 +1025,8 @@ impl Engine {
             (t!("confirm.uninstall_settings", name = name), t!("tool.open_apps"))
         };
         let (notice, button) = (self.notice(), self.marked(button));
-        let token = self.hand_out(Ask::Uninstall { item, shown: self.selected, app });
+        let shown = self.shown_in(&item.path);
+        let token = self.hand_out(Ask::Uninstall { item, shown, app });
         Ok(Confirmation {
             token,
             title: t!("confirm.uninstall_title", name = name),
@@ -1130,7 +1138,7 @@ impl Engine {
         match pending.ask {
             Ask::Uninstall { item, shown, app } => self.uninstall(item, shown, app)?,
             Ask::Remove { item, shown } => {
-                let still_listed = shown == self.selected && self.entries().contains(&item);
+                let still_listed = shown == self.shown_in(&item.path) && self.entries().contains(&item);
                 if !still_listed {
                     return self.refuse(i18n::text(NOT_LISTED));
                 }
@@ -1155,7 +1163,7 @@ impl Engine {
         if self.busy() {
             return self.refuse(t!("refuse.wait_removal"));
         }
-        let still = shown == self.selected
+        let still = shown == self.shown_in(&item.path)
             && self.entries().contains(&item)
             && self.blocked(&item).and_then(|why| self.fix_for(&item, &why)).is_some_and(|f| matches!(f, Fix::Uninstall(a) if a == app));
         if !still {

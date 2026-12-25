@@ -160,11 +160,8 @@ fn list_lines(
                 _ => None,
             };
             let armed = app.confirm == Some(Confirm::Item(item.path.clone()));
-            let blocked = if app.selected != CategoryId::System && app.removing.as_ref() != Some(&item.path) && !armed {
-                app.blocked(Some(item))
-            } else {
-                None
-            };
+            let blocked =
+                if !app.in_system() && app.removing.as_ref() != Some(&item.path) && !armed { app.blocked(Some(item)) } else { None };
             // Rows left once the item, the line under it and the actions are in.
             // Short of room, the label keeps one line and why it can't be
             // removed gets one, before either gets more.
@@ -222,13 +219,17 @@ pub(super) fn inside(buf: &mut Buffer, ui: &mut Ui, app: &mut App, area: Rect) {
 
     // Breadcrumb, with the size of what is on screen at the right; the share
     // of the disk and the tier give way when the breadcrumb needs the room.
-    let mut parts: Vec<(String, Option<usize>)> = vec![(info.name().to_string(), None)];
+    let mut parts: Vec<(String, Option<usize>)> = vec![(if app.largest { t!("largest.name") } else { info.name() }.to_string(), None)];
     parts.extend(app.stack.iter().enumerate().map(|(i, level)| (app_name(app, &level.path, i), Some(i))));
     let crumb_len: u16 = parts.iter().map(|(label, _)| width(label)).sum::<u16>() + 3 * (parts.len() as u16 - 1);
     let share =
         if app.scan.space.total > 0 { t!("ui.share", pct = pct(scope, app.scan.space.total)) } else { t!("ui.share_unknown").into() };
     let tier = info.tier.label().to_lowercase();
     let mut right_parts = vec![(gb(scope), bold(FG)), (share, style(MUTED)), (tier, style(tier_color(info.tier)))];
+    if app.largest {
+        // These files are from every category: no one tier is theirs.
+        right_parts.pop();
+    }
     let right_len = |parts: &[(String, Style)]| parts.iter().map(|(text, _)| width(text) + 2).sum::<u16>() - 2;
     while right_parts.len() > 1 && crumb_len + 2 + right_len(&right_parts) > area.width {
         right_parts.pop();
@@ -248,7 +249,7 @@ pub(super) fn inside(buf: &mut Buffer, ui: &mut Ui, app: &mut App, area: Rect) {
             cx = put(buf, cx, y, crumb_limit, " \\ ", style(FAINT));
         }
         let start = cx;
-        cx = put(buf, cx, y, crumb_limit, &label, if last { bold(rgb(info.color)) } else { style(MUTED) });
+        cx = put(buf, cx, y, crumb_limit, &label, if last { bold(if app.largest { FG } else { rgb(info.color) }) } else { style(MUTED) });
         if !last {
             ui.hits.push((Rect::new(start, y, cx - start, 1), Hit::Crumb(level)));
         }
@@ -257,7 +258,7 @@ pub(super) fn inside(buf: &mut Buffer, ui: &mut Ui, app: &mut App, area: Rect) {
 
     // What this is, and the button to clear it.
     let at_top = app.stack.is_empty();
-    let can_clear = at_top && app.can_clear(app.selected);
+    let can_clear = at_top && !app.largest && app.can_clear(app.selected);
     let mut text_limit = limit;
     if can_clear {
         let armed = app.confirm == Some(Confirm::Category(app.selected));
@@ -278,7 +279,8 @@ pub(super) fn inside(buf: &mut Buffer, ui: &mut Ui, app: &mut App, area: Rect) {
         y += 1;
     } else {
         // The whole description, on as many lines as it needs, up to three.
-        let lines = wrap(&[(info.blurb(), style(FAINT))], text_limit.saturating_sub(area.x), 3);
+        let lines =
+            wrap(&[(if app.largest { t!("largest.about") } else { info.blurb() }, style(FAINT))], text_limit.saturating_sub(area.x), 3);
         for line in &lines {
             put_spans(buf, area.x, y, text_limit, line);
             y += 1;
@@ -564,8 +566,11 @@ fn empty_text(app: &App) -> String {
         t!("ui.looking_at_drive")
     } else if app.junk_only {
         t!("ui.nothing_junk")
-    } else if app.scan.phase == Phase::Scanning && app.stack.is_empty() {
+    } else if app.stack.is_empty() && (app.scan.phase == Phase::Scanning || (app.largest && app.saved.is_some())) {
+        // Results kept by an older version know no largest files.
         t!("ui.still_measuring")
+    } else if app.largest {
+        t!("ui.nothing_large")
     } else if app.selected == CategoryId::System {
         t!("ui.system_empty")
     } else if !app.stack.is_empty() {
@@ -581,7 +586,7 @@ fn empty_text(app: &App) -> String {
 #[allow(clippy::too_many_arguments)]
 fn item_line(buf: &mut Buffer, ui: &mut Ui, app: &App, item: &Item, index: usize, max: u64, area: Rect, y: u16) {
     let limit = area.right();
-    let info = app.selected.info();
+    let info = app.shown_in(&item.path).info();
     let selected = app.row == index;
     let focused = selected && app.pane == Pane::List;
     let label = app.label(item);
@@ -620,7 +625,7 @@ fn item_line(buf: &mut Buffer, ui: &mut Ui, app: &App, item: &Item, index: usize
     let shown = app.display_name(&item.path) + if item.dir { "\\" } else { "" };
     let x = put(buf, area.x + 4, y, name_limit, &shown, name_style);
     if app.stack.is_empty()
-        && app.selected != CategoryId::Trash
+        && app.shown_in(&item.path) != CategoryId::Trash
         && let Some(parent) = item.path.parent()
     {
         put(buf, x + 2, y, name_limit, &app.short(parent), style(FAINT));
@@ -709,7 +714,7 @@ fn actions_line(buf: &mut Buffer, ui: &mut Ui, app: &App, item: &Item, x: u16, y
         return;
     }
     // Armed, the second press is all that matters: it gets the whole line.
-    if app.selected != CategoryId::System && app.confirm == Some(Confirm::Item(item.path.clone())) {
+    if !app.in_system() && app.confirm == Some(Confirm::Item(item.path.clone())) {
         let marker = app.marker();
         // A leftover app folder's caches go with it.
         let bytes = size(app.whole_size(item));
@@ -746,7 +751,7 @@ fn actions_line(buf: &mut Buffer, ui: &mut Ui, app: &App, item: &Item, x: u16, y
         hints.push(Hint { key_color: APP, ..hint("u", t!("key.uninstall"), Cmd::Uninstall) });
     }
     hints.push(hint("o", t!("hint.reveal"), Cmd::Reveal));
-    if app.selected != CategoryId::System && app.blocked(Some(item)).is_none() {
+    if !app.in_system() && app.blocked(Some(item)).is_none() {
         let label = if for_good { t!("hint.delete") } else { t!("hint.to_bin") };
         hints.push(Hint { key_color: RED, ..hint("del", label, Cmd::Remove) });
         let mark = if app.is_marked(&item.path) { t!("hint.unmark") } else { t!("key.mark") };

@@ -75,7 +75,7 @@ impl Meter {
     /// Draws the meter and returns, for each category, the columns it covers.
     pub fn draw(&self, buf: &mut Buffer, area: Rect, app: &App) -> Vec<(CategoryId, u16, u16)> {
         let scanning = app.scan.phase == Phase::Scanning;
-        let focus = app.hover.or(if !scanning && app.action.is_none() { Some(app.selected) } else { None });
+        let focus = app.hover.or(if !scanning && app.action.is_none() && !app.largest { Some(app.selected) } else { None });
         let clearing = app.action.as_ref().map(|a| a.id);
         let width = area.width as f64;
 

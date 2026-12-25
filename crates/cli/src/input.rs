@@ -21,6 +21,8 @@ pub enum Cmd {
     Tab,
     Culprit,
     Filter,
+    /// The largest files of the drive, or back to the category.
+    Largest,
     Reveal,
     Remove,
     Mark,
@@ -57,6 +59,7 @@ pub fn run(app: &mut App, cmd: Cmd) {
         Cmd::Help => app.help = !app.help,
         Cmd::Rescan => app.rescan(),
         Cmd::Filter => app.toggle_junk_only(),
+        Cmd::Largest => app.toggle_largest(),
         Cmd::Search => app.open_search(),
         Cmd::CloseSearch => app.close_search(),
         Cmd::ClearSearch => app.clear_search(),
@@ -85,7 +88,7 @@ fn sidebar(app: &mut App, cmd: Cmd) {
         Cmd::Open | Cmd::Tab => app.set_pane(Pane::List),
         Cmd::Clear => {
             // While refreshing, press says why it waits.
-            if app.worth_clearing(app.selected) {
+            if !app.largest && app.worth_clearing(app.selected) {
                 app.press(app.selected);
             } else if let Some(id) = app.suggestion() {
                 app.press(id);
@@ -114,7 +117,7 @@ fn list(app: &mut App, cmd: Cmd) {
         Cmd::Keep => app.toggle_keep(),
         Cmd::Uninstall => app.uninstall(),
         Cmd::Tool(tool) => app.open_tool(tool),
-        Cmd::Clear if app.stack.is_empty() && app.worth_clearing(app.selected) => app.press(app.selected),
+        Cmd::Clear if app.stack.is_empty() && !app.largest && app.worth_clearing(app.selected) => app.press(app.selected),
         _ => {}
     }
 }
@@ -143,6 +146,7 @@ pub fn key(app: &mut App, event: KeyEvent) {
         KeyCode::Char('q') => Cmd::Quit,
         KeyCode::Char('r') => Cmd::Rescan,
         KeyCode::Char('f') => Cmd::Filter,
+        KeyCode::Char('b') => Cmd::Largest,
         KeyCode::Char('/') => Cmd::Search,
         // In System data's parts, s opens Storage Sense, which shrinks some of them; they have no order to change.
         KeyCode::Char('s') if app.system_view() => Cmd::Tool(Tool::StorageSense),

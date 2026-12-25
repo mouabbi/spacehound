@@ -65,6 +65,7 @@ impl App {
         self.note = None;
         self.hover = None;
         self.selected = id;
+        self.largest = false;
         self.reset_view();
         let tx = self.jobs_tx.clone();
         let demo = self.opts.demo;
@@ -141,6 +142,7 @@ impl App {
             // What is always kept is still there.
             let layout = self.layout.as_ref();
             self.scan.items[ci].retain(|i| layout.is_some_and(|l| l.kept().touches(&i.path)));
+            self.scan.largest.retain(|f| f.category != id || layout.is_some_and(|l| l.kept().touches(&f.path)));
             self.freed += freed;
             // Cleared along with the rest.
             self.marks.retain(|m| m.category != id);
