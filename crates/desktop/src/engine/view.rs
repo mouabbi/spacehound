@@ -11,6 +11,7 @@ use spacehound_core::classify::{Label, Usage, UsageKind, Verdict, after_tag, now
 use spacehound_core::developer::DiskKind;
 use spacehound_core::drives::{Drive, DriveKind, Space};
 use spacehound_core::format::{capacity, gb, pct, size};
+use spacehound_core::growth::{self, Growth};
 use spacehound_core::history::{Estimate, progress_words};
 use spacehound_core::paths::{name, relative};
 use spacehound_core::recycle;
@@ -39,6 +40,8 @@ pub struct View {
     pub title: String,
     /// "431.0 GB used of 512 GB · 81.0 GB free · NTFS · system drive".
     pub subtitle: String,
+    /// "12.4 GB more used than 23 days ago · Developer +8.1 GB".
+    pub growth: Option<String>,
     pub scanning: bool,
     /// "Measuring · 38 GB of about 214 GB · 12s · about 40s left", after
     /// "Results from 2 hours ago · refreshing" while a kept scan is shown.
@@ -339,6 +342,8 @@ pub struct ItemView {
     pub used: Option<String>,
     /// Not used for half a year.
     pub stale: bool,
+    /// "2.1 GB more than 23 days ago".
+    pub grew: Option<String>,
     pub culprit: Option<CulpritView>,
     /// The culprit is worth showing even when the item is not open.
     pub telling: bool,
@@ -557,6 +562,7 @@ impl Engine {
                 Some(d) => d.detail(),
                 None => String::new(),
             },
+            growth: Growth::of(&self.scan).map(|g| g.words(now_ms())),
             scanning,
             progress: if scanning {
                 let time = self.scan_started.elapsed();
@@ -891,6 +897,7 @@ impl Engine {
             reason: words.reason,
             used: words.used,
             stale: words.stale,
+            grew: if self.stack.is_empty() { growth::item_words(&self.scan, item, now) } else { None },
             telling: self.telling(item),
             culprit,
             keep: self.keep_state(item, why_not.is_none()),

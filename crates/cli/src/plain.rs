@@ -8,9 +8,11 @@ use std::time::Instant;
 use serde_json::{Value, json};
 
 use spacehound_core::categories::{CATEGORIES, Tier};
+use spacehound_core::classify::now_ms;
 use spacehound_core::demo;
 use spacehound_core::drives::{self, Drive, Space};
 use spacehound_core::format::{capacity, gb, size, tilde};
+use spacehound_core::growth::Growth;
 use spacehound_core::layout::{self, Layout};
 use spacehound_core::recycle;
 use spacehound_core::scan::{self, Item, Phase, ScanSnapshot};
@@ -155,6 +157,7 @@ pub fn to_json(scan: &ScanSnapshot, layout: &Layout) -> Result<String, String> {
         "used": scan.space.used,
         "available": scan.space.available,
         "measured": scan.measured,
+        "growth": Growth::of(scan).map(|g| json!({ "since": g.since, "used": g.used })),
         "categories": categories,
         "largestFiles": scan.largest.iter().take(20).map(|f| {
             json!({ "path": path_json(&f.path), "size": f.size, "category": f.category })
@@ -171,6 +174,9 @@ pub fn to_text(scan: &ScanSnapshot, layout: &Layout, drive_count: usize) -> Stri
     lines.push(t!("cli.used_available", used = gb(scan.space.used), total = capacity(scan.space.total), free = gb(scan.space.available)));
     if scan.space.total > 0 && scan.measured > scan.space.used {
         lines.push(t!("cli.measured_above", measured = gb(scan.measured), above = size(scan.measured - scan.space.used)));
+    }
+    if let Some(growth) = Growth::of(scan) {
+        lines.push(growth.words(now_ms()));
     }
     if let Some(why) = &layout.look_only {
         lines.push(why.clone());

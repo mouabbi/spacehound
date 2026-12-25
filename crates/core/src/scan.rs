@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::categories::{CategoryId, PerCategory};
 use crate::developer::{self, DevFolder};
 use crate::drives::{Space, disk_space};
+use crate::growth;
 use crate::history::{self, Estimate, PastScan};
 use crate::layout::Layout;
 use crate::paths::{at_or_inside, inside, key, name};
@@ -57,6 +58,9 @@ pub struct ScanSnapshot {
     /// The largest files of the whole drive, largest first, wherever they
     /// are. Known once the scan is done.
     pub largest: Vec<LargeFile>,
+    /// An earlier scan of the drive to compare this one with, once it is
+    /// done. See [`growth`].
+    pub before: Option<Arc<SavedScan>>,
 }
 
 /// One of the largest files of the drive.
@@ -170,6 +174,7 @@ impl Default for ScanSnapshot {
             past: None,
             developer: Vec::new(),
             largest: Vec::new(),
+            before: None,
         }
     }
 }
@@ -641,7 +646,10 @@ fn run(layout: &Layout, handle: &ScanHandle) {
     // moment it is, which would stop this thread halfway through writing.
     if let Some(kept) = kept {
         history::remember_scan(layout.drive.letter, PastScan { seconds: started.elapsed().as_secs_f64(), bytes: measured });
+        // Before the drive's last scan is replaced: it may be the one to compare with.
+        let before = growth::compare_with(&layout.drive, &kept).map(Arc::new);
         saved::save(&layout.drive, &kept);
+        handle.update(|s| s.before = before);
     }
     handle.update(|s| s.phase = Phase::Done);
 }

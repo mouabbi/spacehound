@@ -1076,3 +1076,16 @@ fn b_lists_the_largest_files_of_the_drive() {
         assert!(screen.contains("docker_data.vhdx"), "{screen}");
     }
 }
+
+#[test]
+fn says_what_grew_as_far_as_it_fits() {
+    let (mut app, mut ui) = demo();
+    assert!(render(&mut app, &mut ui, 200, 40).contains("12.4 GB more used than 23 days ago · Developer +8.1 GB"));
+    let screen = render(&mut app, &mut ui, 160, 40);
+    assert!(screen.contains("12.4 GB more used than 23 days ago"), "{screen}");
+    app.select(CategoryId::Videos, Pane::List);
+    let row = app.entries().iter().position(|i| i.path.ends_with(r"C:\Users\you\Videos\Captures")).unwrap();
+    app.set_row(row);
+    let screen = render(&mut app, &mut ui, 160, 40);
+    assert!(screen.contains("4.3 GB more than 23 days ago"), "{screen}");
+}

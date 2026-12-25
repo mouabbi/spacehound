@@ -8,6 +8,7 @@ use ratatui::style::Style;
 use spacehound_core::categories::CategoryId;
 use spacehound_core::classify::now_ms;
 use spacehound_core::format::{capacity, gb, pct};
+use spacehound_core::growth::Growth;
 use spacehound_core::scan::Phase;
 use spacehound_core::{t, tn};
 
@@ -131,8 +132,15 @@ pub(super) fn totals(buf: &mut Buffer, app: &App, x0: u16, right: u16, y: u16) {
         x = put(buf, x, y, right, text, *text_style);
     }
 
+    // What changed since an earlier scan, as much of it as fits.
+    let grew = Growth::of(&app.scan).and_then(|g| {
+        let now = now_ms();
+        [g.words(now), g.short(now)].into_iter().find(|text| x + 2 + width(text) <= right)
+    });
     let (text, color) = if app.freed > 0 {
         (t!("ui.cleared_session", size = gb(app.freed)), GREEN)
+    } else if let Some(grew) = grew {
+        (grew, MUTED)
     } else if let Some(drive) = app.drives.get(app.drive) {
         (drive.detail(), FAINT)
     } else {

@@ -985,3 +985,18 @@ fn a_kept_file_is_refused_among_the_largest_too() {
     engine.select(CategoryId::Documents);
     assert!(engine.ask_remove(&path).is_err());
 }
+
+#[test]
+fn says_what_grew_since_an_earlier_scan() {
+    let mut engine = demo();
+    let growth = engine.view().growth.unwrap();
+    assert_eq!(growth, "12.4 GB more used than 23 days ago · Developer +8.1 GB, Videos +4.3 GB");
+    engine.select(CategoryId::Videos);
+    let view = engine.view();
+    let grew = |path: &str| view.detail.items.iter().find(|i| i.path == path).unwrap().grew.clone();
+    assert_eq!(grew("C:\\Users\\you\\Videos\\Captures").as_deref(), Some("4.3 GB more than 23 days ago"));
+    assert_eq!(view.detail.items.iter().filter(|i| i.grew.is_some()).count(), 1, "the others did not change");
+    // Nothing to compare with, nothing said.
+    engine.scan.before = None;
+    assert!(engine.view().growth.is_none());
+}
