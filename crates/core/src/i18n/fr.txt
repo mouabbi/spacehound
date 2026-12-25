@@ -228,6 +228,11 @@ time.hours_mins = {h} h {m} min
 saved.just_now = résultats obtenus à l'instant
 saved.from = résultats d'{ago}
 saved.refreshing = {age} · mise à jour
+grew.more = {size} de plus utilisés qu'{ago}
+grew.less = {size} de moins utilisés qu'{ago}
+grew.same = à peu près autant d'espace utilisé qu'{ago}
+grew.item_more = {size} de plus qu'{ago}
+grew.item_less = {size} de moins qu'{ago}
 
 # Virtual disks: how to give space back
 disk.compact = Compactez le fichier dans un terminal administrateur : diskpart, puis select vdisk file="{file}", attach vdisk readonly, compact vdisk, detach vdisk.

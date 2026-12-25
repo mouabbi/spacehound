@@ -380,6 +380,8 @@ function renderHeader() {
   if (view.dry_run && !view.demo) title.appendChild(el("span", "badge dry", t("mode.dry")));
   $("subtitle").textContent = view.subtitle;
   $("subtitle").title = view.subtitle;
+  $("growth").textContent = view.growth || "";
+  $("growth").hidden = !view.growth;
 
   const safe = $("safe");
   safe.replaceChildren();
@@ -937,6 +939,7 @@ function card(item, open, color) {
     // The reason leaves out the date; the usage line gives it.
     if (item.reason) box.appendChild(el("div", "small", item.reason));
     if (item.used) box.appendChild(el("div", "small" + (item.stale ? " stale" : ""), item.used));
+    if (item.grew) box.appendChild(el("div", "small", item.grew));
   }
   if (item.culprit && (open || item.telling)) box.appendChild(culpritLine(item, open));
   if (open) box.appendChild(actionRow(item));

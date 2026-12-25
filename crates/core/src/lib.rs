@@ -14,6 +14,7 @@ pub mod demo;
 pub mod developer;
 pub mod drives;
 pub mod format;
+pub mod growth;
 pub mod history;
 pub mod i18n;
 pub mod kept;

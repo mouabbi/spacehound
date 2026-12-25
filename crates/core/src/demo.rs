@@ -2,6 +2,7 @@
 //! deletes nothing.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::apps::{InstalledApp, InstalledApps};
 use crate::browse::Culprit;
@@ -11,7 +12,8 @@ use crate::developer::{DevFolder, DevKind, DiskKind, VirtualDisk, shrink_steps};
 use crate::drives::{Drive, DriveKind, Space};
 use crate::history::PastScan;
 use crate::layout::{Layout, LayoutParts, Root};
-use crate::scan::{Item, LargeFile, Phase, ScanHandle};
+use crate::saved::SavedScan;
+use crate::scan::{Item, LargeFile, Phase, ScanHandle, ScanSnapshot};
 use crate::system_data::SystemFacts;
 
 const GB: f64 = 1e9;
@@ -46,10 +48,10 @@ pub fn demo_layout(drive: &Drive) -> Layout {
 
 /// The made-up PC's installed apps: Discord lives in AppData, as on a real
 /// PC, so its folder shows as an installed app with an Uninstall button.
-fn demo_apps() -> std::sync::Arc<InstalledApps> {
+fn demo_apps() -> Arc<InstalledApps> {
     let folder = PathBuf::from(DEMO_DISCORD);
     let uninstall = format!("\"{}\" --uninstall", folder.join("Update.exe").display());
-    std::sync::Arc::new(InstalledApps::new(vec![InstalledApp { name: "Discord".into(), folder, uninstall: Some(uninstall) }]))
+    Arc::new(InstalledApps::new(vec![InstalledApp { name: "Discord".into(), folder, uninstall: Some(uninstall) }]))
 }
 
 const DEMO_DISCORD: &str = "C:\\Users\\you\\AppData\\Local\\Discord";
@@ -210,6 +212,25 @@ pub fn demo_largest(drive: &Drive) -> Vec<LargeFile> {
     files
 }
 
+/// A made-up scan of three weeks ago, to compare the made-up disk with.
+fn demo_before(scan: &ScanSnapshot, drive: &Drive) -> SavedScan {
+    let mut before = SavedScan::new(scan, drive.letter, now_ms() - 23 * 24 * 3600 * 1000);
+    let grew: &[(CategoryId, &str, u64)] = if drive.is_system() {
+        &[
+            (Developer, "C:\\Users\\you\\AppData\\Local\\Docker", 8_100_000_000),
+            (Videos, "C:\\Users\\you\\Videos\\Captures", 4_300_000_000),
+        ]
+    } else {
+        &[(Videos, "D:\\Recordings", 31_500_000_000)]
+    };
+    for (category, path, bytes) in grew {
+        before.sizes[category.index()] -= bytes;
+        before.space.used -= bytes;
+        before.items[category.index()].iter_mut().filter(|i| i.path == Path::new(path)).for_each(|i| i.size -= bytes);
+    }
+    before
+}
+
 /// Fills in the made-up disk over a couple of seconds, like a real scan.
 pub fn start_demo_scan(layout: &Layout) -> ScanHandle {
     let handle = ScanHandle::new();
@@ -243,6 +264,7 @@ pub fn start_demo_scan(layout: &Layout) -> ScanHandle {
             s.largest = demo_largest(&drive);
             let rest = s.unmeasured();
             s.sizes[System.index()] += rest;
+            s.before = Some(Arc::new(demo_before(s, &drive)));
             s.current.clear();
             s.phase = Phase::Done;
         });

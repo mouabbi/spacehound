@@ -36,6 +36,7 @@ drives::list_drives ─► layout::layout_for(drive) ─► scan::start_scan(&la
 | `browse`, `clean`, `recycle`, `sys` | acting on items: listing, culprits, removal checks, Recycle Bin, Win32 |
 | `shell` | starting Windows tools through `ShellExecuteW`: uninstallers, Settings pages, Storage Sense, Disk Cleanup, spacehound as administrator (moved here from `cli/src/launch.rs` and `desktop/src/shell.rs`) |
 | `saved`, `history` | each drive's last finished scan (open instantly), last scan durations (time-left estimate), in `%LOCALAPPDATA%\spacehound` |
+| `growth` | what changed since an earlier scan, kept in `%LOCALAPPDATA%\spacehound\before-<serial>.json` |
 | `kept` | what the person asked to always keep, shared by both apps, in `%LOCALAPPDATA%\spacehound\keep.json` |
 | `i18n` | English and French catalogs (`i18n/en.txt`, `i18n/fr.txt`), `t!` / `tn!` macros |
 | `demo` | the made-up PC behind `--demo`: reads and deletes nothing |

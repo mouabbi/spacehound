@@ -126,6 +126,10 @@ The rules are in [`crates/core/src/classify.rs`](../crates/core/src/classify.rs)
 
 Both apps show what was measured out of roughly what the drive uses, and the time taken. From a drive's second scan on, they estimate time left from the last scan. No percent: a few big files measure fast, millions of small ones slowly.
 
+### What grew
+
+Each finished scan is compared with the newest earlier one that is at least a day old, so scanning twice in a row does not hide what grew over the week. Both apps say how much more or less the drive uses than then, and which categories changed most; an open item says it for itself. Nothing is said about an item only one of the two scans lists. When they could not read the same folders (one ran as administrator), only the drive's total is compared. The first comparison comes with the first scan a day after another.
+
 ### Caches inside apps
 
 Before a scan, spacehound looks in `AppData` app folders for caches: `Cache`, `Code Cache`, `GPUCache` and the like in Electron and Chromium apps, plus their logs and crash reports. Each becomes a Caches item named after its app (*CapCut cache*). The app's folder stays in Apps, measured without its caches (nothing counted twice) but still dated by them. Clearing a cache empties it and keeps the folder. Never taken for caches: data folders (`Local Storage`, `IndexedDB`, cookies), source code, `.git`, links, installed programs, installer caches.

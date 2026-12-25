@@ -8,6 +8,7 @@ use ratatui::style::{Color, Style};
 use spacehound_core::categories::CategoryId;
 use spacehound_core::classify::{Verdict, after_tag, now_ms, short_age};
 use spacehound_core::format::{gb, pct, size};
+use spacehound_core::growth;
 use spacehound_core::paths::{name, relative};
 use spacehound_core::scan::{Item, Phase};
 use spacehound_core::{t, tn};
@@ -180,6 +181,11 @@ fn list_lines(
                 let parts = [(word, bold(color)), (reason.as_str(), style(MUTED))];
                 let most = if blocked.is_some() { extra.saturating_sub(1).max(extra.min(1)) } else { extra };
                 lines.extend(wrap(&parts, width, most.min(2)).into_iter().map(Line::Text));
+            }
+            // How it changed since an earlier scan, when there is room to say it.
+            let grew = if app.stack.is_empty() { growth::item_words(&app.scan, item, now_ms()) } else { None };
+            if let Some(grew) = grew.filter(|_| lines.len() - start + 3 + usize::from(blocked.is_some()) < rows) {
+                lines.extend(wrap(&[(grew.as_str(), style(MUTED))], width, 1).into_iter().map(Line::Text));
             }
             lines.extend(under);
             lines.push(Line::Actions(i));
