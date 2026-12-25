@@ -470,7 +470,8 @@ pub fn risky(path: &Path, layout: &Layout) -> Option<&'static str> {
     if has_odd_name(path) {
         return Some(t!("refuse.odd_name"));
     }
-    None
+    // What the person asked to always keep.
+    layout.kept().refusal(&target)
 }
 
 /// True when a part of the path ends in a dot or a space. Windows drops those
@@ -526,6 +527,7 @@ pub fn removal_category(path: &Path, shown_in: CategoryId, layout: &Layout) -> C
 /// Moves a file or folder to the Recycle Bin, where it can be restored.
 /// Checks once more, right before moving, that it may be removed.
 pub fn move_to_recycle_bin(path: &Path, layout: &Layout) -> Result<(), String> {
+    let layout = &layout.with_kept_now();
     if let Some(why) = cannot_remove(path, layout) {
         return Err(why);
     }
@@ -591,6 +593,7 @@ impl Deleted {
 /// Recycle Bin; anything else is refused. Checks once more, right before
 /// deleting, that nothing else would go with it.
 pub fn delete_for_good(path: &Path, category: CategoryId, layout: &Layout) -> Result<Deleted, String> {
+    let layout = &layout.with_kept_now();
     let target = key(path);
     if category == CategoryId::Caches && layout.is_named_root(&target) && layout.roots_of(category).any(|r| key(&r.path) == target) {
         return empty_named_root(path, layout);

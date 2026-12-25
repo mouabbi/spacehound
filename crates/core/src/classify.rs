@@ -101,6 +101,7 @@ impl Label {
             Verdict::Junk => t!("tag.junk"),
             Verdict::Unused => t!("tag.unused"),
             Verdict::System => t!("tag.system"),
+            Verdict::Yours if self.reason == t!("reason.kept") => t!("tag.kept"),
             Verdict::Yours => "",
         }
     }

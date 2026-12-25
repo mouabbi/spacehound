@@ -9,6 +9,7 @@ use crate::appcaches;
 use crate::apps::{self, InstalledApp, InstalledApps, Uninstaller};
 use crate::categories::CategoryId::{self, *};
 use crate::drives::Drive;
+use crate::kept::Kept;
 use crate::paths::{at_or_inside, inside, key};
 use crate::recycle;
 use crate::sys::is_link_path;
@@ -171,6 +172,8 @@ pub struct Layout {
     apps: Arc<InstalledApps>,
     /// True when finished scans are timed for the next one's progress line.
     remember_scans: bool,
+    /// What the person asked to always keep.
+    kept: Kept,
 }
 
 #[derive(Clone)]
@@ -215,6 +218,7 @@ impl Layout {
             look_only,
             apps: Arc::default(),
             remember_scans: false,
+            kept: Kept::default(),
         }
     }
 
@@ -222,6 +226,27 @@ impl Layout {
     pub fn with_apps(mut self, apps: Arc<InstalledApps>) -> Layout {
         self.apps = apps;
         self
+    }
+
+    /// What the person asked to always keep, refused like a protected folder.
+    pub fn with_kept(mut self, kept: Kept) -> Layout {
+        self.kept = kept;
+        self
+    }
+
+    pub fn kept(&self) -> &Kept {
+        &self.kept
+    }
+
+    /// To put something on the list, or take it off.
+    pub fn kept_mut(&mut self) -> &mut Kept {
+        &mut self.kept
+    }
+
+    /// This layout with the list of what to keep read again, for right before
+    /// something is removed: the other app may have added to it.
+    pub fn with_kept_now(&self) -> Layout {
+        self.clone().with_kept(self.kept.again())
     }
 
     /// True when the folder is an installed app's folder or holds one.
@@ -443,7 +468,7 @@ pub fn layout_for(drive: &Drive) -> Layout {
         let known = Layout::new(parts.clone()).seal(sealed.clone()).with_apps(apps.clone());
         parts.roots.extend(appcaches::discover(&known, &appcaches::app_data(&env)));
     }
-    let mut layout = Layout::new(parts).seal(sealed).with_apps(apps);
+    let mut layout = Layout::new(parts).seal(sealed).with_apps(apps).with_kept(Kept::load());
     layout.remember_scans = true;
     layout
 }

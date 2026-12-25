@@ -16,6 +16,7 @@ pub mod drives;
 pub mod format;
 pub mod history;
 pub mod i18n;
+pub mod kept;
 pub mod launches;
 pub mod layout;
 pub mod paths;

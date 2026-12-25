@@ -115,6 +115,20 @@ impl ScanSnapshot {
         &self.items[category.index()]
     }
 
+    /// What clearing the whole category would take: its size without what the
+    /// person asked to always keep.
+    pub fn clearable(&self, category: CategoryId, layout: &Layout) -> u64 {
+        let kept = layout.kept();
+        if kept.unreadable() {
+            return 0;
+        }
+        if kept.paths().is_empty() {
+            return self.size(category);
+        }
+        let stays: u64 = self.items(category).iter().filter(|i| kept.touches(&i.path)).map(|i| i.size).sum();
+        self.size(category).saturating_sub(stays)
+    }
+
     /// What the drive reports as used beyond what the scan measured.
     pub fn unmeasured(&self) -> u64 {
         self.space.used.saturating_sub(self.measured)
@@ -612,6 +626,22 @@ mod tests {
         assert_eq!(scans.get("F:").map(|s| s.measured), Some(5));
         scans.clear();
         assert!(!scans.contains_key("C:"));
+    }
+
+    #[test]
+    fn what_is_kept_is_not_counted_as_clearable() {
+        let base = PathBuf::from(r"C:\t");
+        let item = |name: &str, size| Item { path: base.join(name), size, dir: true };
+        let caches = CategoryId::Caches;
+        let mut scan = ScanSnapshot::default();
+        scan.items[caches.index()] = vec![item("a", 700), item("b", 200)];
+        scan.sizes[caches.index()] = 1000;
+        let plain = crate::test_util::layout(&base, vec![], vec![]);
+        assert_eq!(scan.clearable(caches, &plain), 1000);
+        // Kept inside an item: the whole item stays, so none of it counts.
+        let mut kept = crate::kept::Kept::default();
+        kept.add(&base.join(r"a\models")).unwrap();
+        assert_eq!(scan.clearable(caches, &plain.with_kept(kept)), 300);
     }
 
     #[test]
