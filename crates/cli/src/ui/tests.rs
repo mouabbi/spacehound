@@ -108,8 +108,7 @@ fn french_fits_the_usual_window() {
         let (mut app, mut ui) = demo();
         let home = render(&mut app, &mut ui, 118, 34);
         println!("{home}");
-        for words in
-            ["431,0 Go utilisés sur 512 Go", "81,0 Go libres", "84 % rempli", "catégories", "à vider sans risque", " % du disque"]
+        for words in ["431,0 Go utilisés sur 512 Go", "81,0 Go libres", "84 % rempli", "catégories", "à vider sans risque", " % du disque"]
         {
             assert!(home.contains(words), "{words}:\n{home}");
         }
@@ -240,10 +239,7 @@ fn progress_says_how_much_and_how_long_without_a_percent() {
         ]
     );
     let lines = progress_lines(38 * gb, 214 * gb, Duration::from_secs(12), None);
-    assert_eq!(
-        lines,
-        ["measuring · 38 GB of about 214 GB · 12s", "measuring · 38 GB of about 214 GB", "measuring · 38 GB", "measuring"]
-    );
+    assert_eq!(lines, ["measuring · 38 GB of about 214 GB · 12s", "measuring · 38 GB of about 214 GB", "measuring · 38 GB", "measuring"]);
     assert!(lines.iter().all(|l| !l.contains('%')));
 }
 
@@ -681,10 +677,7 @@ fn marked_items_go_together() {
     press(&mut app, KeyCode::Char('x'));
     assert_eq!(app.confirm, Some(Confirm::Marked));
     let screen = render(&mut app, &mut ui, 118, 34);
-    assert!(
-        footer(&screen, 34).contains("x again to remove 3 · 12.9 GB · 2 to the recycle bin, 1 deleted for good (demo)"),
-        "{screen}"
-    );
+    assert!(footer(&screen, 34).contains("x again to remove 3 · 12.9 GB · 2 to the recycle bin, 1 deleted for good (demo)"), "{screen}");
     let screen = render(&mut app, &mut ui, 80, 24);
     let line = footer(&screen, 24);
     assert!(line.contains("x again") && line.contains("1 for good") && line.contains("(demo)") && !line.contains('…'), "{line}");
@@ -992,10 +985,7 @@ fn saved_results_show_at_once_and_nothing_goes_until_they_are_fresh() {
     press(&mut app, KeyCode::Char('m'));
     assert!(app.marks.is_empty());
     let screen = render(&mut app, &mut ui, 118, 34);
-    assert!(
-        detail_words(&screen, 118).contains("can't remove: still refreshing · these results are from an earlier scan."),
-        "{screen}"
-    );
+    assert!(detail_words(&screen, 118).contains("can't remove: still refreshing · these results are from an earlier scan."), "{screen}");
     assert!(!screen.contains("del move to recycle bin"), "{screen}");
     app.select(CategoryId::Caches, Pane::Sidebar);
     app.note = None;

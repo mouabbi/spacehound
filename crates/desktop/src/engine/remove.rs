@@ -101,7 +101,15 @@ impl Engine {
 
     /// Takes a removed item out of every list that holds it, shrinks the
     /// folders above it, and says what happened.
-    pub(super) fn removed(&mut self, item: Item, shown: CategoryId, for_good: bool, landed: Landed, space: Option<Space>, free: Option<FreeChange>) {
+    pub(super) fn removed(
+        &mut self,
+        item: Item,
+        shown: CategoryId,
+        for_good: bool,
+        landed: Landed,
+        space: Option<Space>,
+        free: Option<FreeChange>,
+    ) {
         self.removing = None;
         let name = self.display_name(&item.path);
         if self.dry_run && !self.demo {

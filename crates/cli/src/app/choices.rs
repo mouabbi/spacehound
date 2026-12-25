@@ -1,6 +1,7 @@
 //! What can be picked: the order and kind of the list, the Windows tools and uninstallers offered.
 
 use spacehound_core::apps;
+use spacehound_core::paths::name;
 use spacehound_core::scan::Item;
 use spacehound_core::system_data::SystemPart;
 use spacehound_core::t;

@@ -55,8 +55,7 @@ fn a_move_to_the_recycle_bin_says_it_frees_nothing_yet() {
     let in_bin = PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21-demo\$RA1B2C3");
     let change = FreeChange { before: 81 * GB, after: 81 * GB };
     let result = Ok(Landed::InBin(in_bin.clone()));
-    let job =
-        Job::Removed { item: thesis, category: CategoryId::Documents, for_good: false, result, space: None, change: Some(change) };
+    let job = Job::Removed { item: thesis, category: CategoryId::Documents, for_good: false, result, space: None, change: Some(change) };
     app.finish(job);
     assert_eq!(
         app.note.as_deref(),
@@ -117,14 +116,7 @@ fn a_cache_emptied_but_for_a_file_in_use_counts_as_done() {
     let caches = app.scan.size(CategoryId::Caches);
     let change = FreeChange { before: 81 * GB, after: 82 * GB };
     let result = Ok(Landed::Partly { freed: GB, left: "1 item in use stays".into() });
-    app.finish(Job::Removed {
-        item: npm.clone(),
-        category: CategoryId::Caches,
-        for_good: true,
-        result,
-        space: None,
-        change: Some(change),
-    });
+    app.finish(Job::Removed { item: npm.clone(), category: CategoryId::Caches, for_good: true, result, space: None, change: Some(change) });
     assert_eq!(
         app.note.as_deref(),
         Some(format!("Deleted {} of npm cache · 1 item in use stays · 1.0 GB more free space · 82.0 GB free now.", size(GB)).as_str())
@@ -222,14 +214,8 @@ fn removing_a_folder_drops_the_marks_and_quick_wins_inside_it() {
     let inside_code = code.path.join("shop\\node_modules");
     assert!(app.wins.iter().any(|w| w.path == inside_code));
     app.marks.push(mark(&app, &Item { path: inside_code.clone(), size: GB, dir: true }, CategoryId::Developer));
-    let job = Job::Removed {
-        item: code,
-        category: CategoryId::Documents,
-        for_good: false,
-        result: Ok(Landed::Gone),
-        space: None,
-        change: None,
-    };
+    let job =
+        Job::Removed { item: code, category: CategoryId::Documents, for_good: false, result: Ok(Landed::Gone), space: None, change: None };
     app.finish(job);
     assert!(app.marks.is_empty());
     assert!(app.wins.iter().all(|w| w.path != inside_code) && app.scan.developer.iter().all(|w| w.path != inside_code));

@@ -7,7 +7,7 @@ use spacehound_core::categories::CategoryId;
 use spacehound_core::format::size;
 use spacehound_core::{t, tn};
 
-use super::{AMBER, BRIGHT, FAINT, FG, Hint, Hit, MUTED, PANEL, RED, UNDER_HELP, Ui, bold, fit, put, put_right, style, width};
+use super::{AMBER, BRIGHT, FAINT, FG, Hint, Hit, MUTED, PANEL, RED, UNDER_HELP, Ui, bold, fit, hint, put, put_right, style, width};
 use crate::app::{App, Confirm, CulpritState, Pane, Tool};
 use crate::input::Cmd;
 

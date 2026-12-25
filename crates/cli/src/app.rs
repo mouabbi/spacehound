@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use spacehound_core::apps::{self, InstalledApps, installed_tag};
 use spacehound_core::browse::{self, Culprit, ListHandle};
 use spacehound_core::categories::CategoryId;
-use spacehound_core::classify::{Usage, UsageKind, now_ms, program_reason};
+use spacehound_core::classify::{Usage, UsageKind, program_reason};
 use spacehound_core::developer::{self, DevFolder, VirtualDisk};
 use spacehound_core::drives::{self, Drive, FreeChange, Space};
 use spacehound_core::format::tilde;
@@ -1020,6 +1020,7 @@ fn first_line(error: &str) -> String {
 #[cfg(test)]
 mod list_tests {
     use super::*;
+    use spacehound_core::classify::now_ms;
 
     #[test]
     fn item_types_go_by_extension() {

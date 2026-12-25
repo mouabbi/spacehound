@@ -579,10 +579,7 @@ fn the_basket_takes_only_what_may_go_and_nothing_twice() {
     engine.crumb(None).unwrap();
     // The folder takes what was picked inside it along.
     engine.pick(&code, true).unwrap();
-    assert_eq!(
-        engine.basket.iter().map(|p| p.item.path.to_string_lossy().into_owned()).collect::<Vec<_>>(),
-        std::slice::from_ref(&code)
-    );
+    assert_eq!(engine.basket.iter().map(|p| p.item.path.to_string_lossy().into_owned()).collect::<Vec<_>>(), std::slice::from_ref(&code));
     engine.open(&code).unwrap();
     assert_eq!(engine.pick(&inner, true).unwrap_err(), "Its folder is already in the basket.");
     engine.crumb(None).unwrap();
