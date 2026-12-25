@@ -3,7 +3,6 @@
 use super::*;
 use crate::settings::Theme;
 use spacehound_core::drives::DriveKind;
-use spacehound_core::i18n::Lang;
 use spacehound_core::layout::{LayoutParts, Root};
 use std::fs;
 

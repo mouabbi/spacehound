@@ -9,7 +9,7 @@ use spacehound_core::i18n;
 use spacehound_core::scan::Item;
 use spacehound_core::{demo, t};
 
-use super::find::Find;
+use super::find::{self, Find};
 use super::{CulpritState, Engine, Level, MAX_ROWS, NOT_LISTED, UNCLEAR};
 
 impl Engine {

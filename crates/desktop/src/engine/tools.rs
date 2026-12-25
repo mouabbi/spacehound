@@ -24,7 +24,7 @@ impl Tool {
         }
     }
 
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Tool::StorageSense => t!("tool.storage_sense"),
             Tool::DiskCleanup => t!("tool.disk_cleanup"),
@@ -33,7 +33,7 @@ impl Tool {
     }
 
     /// What opening it does.
-    fn launch(self, drive: &str) -> Launch {
+    pub(super) fn launch(self, drive: &str) -> Launch {
         match self {
             Tool::StorageSense => Launch::Page(shell::STORAGE_SENSE),
             // Started from System32 by its full path: see spacehound_core::shell.
