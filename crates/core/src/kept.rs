@@ -369,6 +369,17 @@ mod tests {
         assert!(move_to_recycle_bin(&base.join("docs/old"), &l).is_err());
         clean(Caches, &plan(Caches, &[], &l), &l, false, |_, _| {});
         assert!(base.join("cache/other/x.bin").exists() && base.join("docs/old/a.txt").exists());
+        // Even while this one is clearing: read again before each item.
+        put(&base.join("cache/third/y.bin"));
+        let items = plan(Caches, &[], &l);
+        let mut left = Vec::new();
+        clean(Caches, &items, &l, false, |path, _| {
+            if left.is_empty() {
+                left = items.iter().map(|i| i.path.clone()).filter(|p| p != path && p.exists()).collect();
+                left.iter().for_each(|p| other.add(p).unwrap());
+            }
+        });
+        assert!(!left.is_empty() && left.iter().all(|p| p.exists()), "{left:?}");
         // The other app takes one off: this one goes on keeping it until it reads the list afresh.
         let mine = Kept::load_from(&file);
         other.take_off(&base.join("docs/old")).unwrap();

@@ -117,6 +117,11 @@ fn refusal(category: CategoryId, item: &Item, layout: &Layout) -> Option<&'stati
         let kept = layout.kept().refusal(&key(&item.path)) == Some(why);
         return Some(if kept { t!("left.kept") } else { protected() });
     }
+    // The list as it is now: clearing takes minutes, and the other app may
+    // have kept something since it started.
+    if layout.kept().again().refusal(&key(&item.path)).is_some() {
+        return Some(t!("left.kept"));
+    }
     if via_link(&item.path) {
         return Some(linked());
     }
@@ -126,7 +131,6 @@ fn refusal(category: CategoryId, item: &Item, layout: &Layout) -> Option<&'stati
 /// Removes each planned item for good, reporting every one as it goes.
 /// With `dry_run`, goes through the motions and deletes nothing.
 pub fn clean(category: CategoryId, items: &[Item], layout: &Layout, dry_run: bool, mut progress: impl FnMut(&Path, u64)) -> CleanResult {
-    let layout = &layout.with_kept_now();
     let mut result = CleanResult::default();
     for item in items {
         let freed = if let Some(why) = refusal(category, item, layout) {
