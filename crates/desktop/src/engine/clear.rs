@@ -14,8 +14,13 @@ use super::{Clearing, Engine, Job, WORTH_CLEARING};
 impl Engine {
     // ---- clearing whole categories -------------------------------------------------
 
+    /// What clearing the category would take: not what is always kept.
+    pub(super) fn clearable(&self, id: CategoryId) -> u64 {
+        self.layout.as_ref().map_or(0, |l| self.scan.clearable(id, l))
+    }
+
     pub(super) fn can_clear(&self, id: CategoryId) -> bool {
-        self.layout.as_ref().is_some_and(|l| l.look_only.is_none()) && id.clearable() && self.scan.size(id) >= WORTH_CLEARING
+        self.layout.as_ref().is_some_and(|l| l.look_only.is_none()) && id.clearable() && self.clearable(id) >= WORTH_CLEARING
     }
 
     /// The clearable categories worth clearing now, in the order they are suggested.
@@ -53,7 +58,11 @@ impl Engine {
         std::thread::spawn(move || {
             for (id, known) in known {
                 // The demo clears what its made-up scan lists; nothing is read.
-                let items = if demo { known } else { clean::plan(id, &known, &layout) };
+                let items: Vec<Item> = if demo {
+                    known.into_iter().filter(|i| !layout.kept().touches(&i.path)).collect()
+                } else {
+                    clean::plan(id, &known, &layout)
+                };
                 let mut skipped = Vec::new();
                 if demo {
                     for item in &items {
@@ -113,7 +122,9 @@ impl Engine {
         }
         let freed = clearing.before[ci].saturating_sub(self.scan.sizes[ci]);
         if !dry_run {
-            self.scan.items[ci].clear();
+            // What is always kept is still there.
+            let layout = self.layout.as_ref();
+            self.scan.items[ci].retain(|i| layout.is_some_and(|l| l.kept().touches(&i.path)));
             self.freed += freed;
             if id == CategoryId::Trash {
                 self.binned = false;

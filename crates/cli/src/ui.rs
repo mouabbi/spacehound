@@ -279,13 +279,13 @@ fn verdict_style(verdict: Verdict) -> (Color, &'static str) {
 /// "system": it is yours to uninstall. Its tag column is narrow, so the
 /// row says "app" and the words under it "installed app", as the desktop's tag does.
 fn label_style(label: &Label) -> (Color, &'static str) {
-    if label.tag() == installed_tag() { (APP, t!("tag.app")) } else { verdict_style(label.verdict) }
+    if label.tag() == installed_tag() { (APP, t!("tag.app")) } else if label.tag() == t!("tag.kept") { (MUTED, t!("tag.kept")) } else { verdict_style(label.verdict) }
 }
 
 /// How wide the tag column of the list is: its longest word in the language
 /// shown ("unused", "inutilisé"), and never less than six.
 fn tag_width() -> u16 {
-    [t!("tag.junk"), t!("tag.unused"), t!("tag.system"), t!("tag.app")].into_iter().map(width).max().unwrap_or(0).max(6)
+    [t!("tag.junk"), t!("tag.unused"), t!("tag.system"), t!("tag.app"), t!("tag.kept")].into_iter().map(width).max().unwrap_or(0).max(6)
 }
 
 /// How wide the last-used column is: its longest date ("today", "11 mois"),

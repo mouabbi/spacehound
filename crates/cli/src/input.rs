@@ -25,6 +25,8 @@ pub enum Cmd {
     Remove,
     Mark,
     RemoveMarked,
+    /// Always keep the highlighted item, or stop keeping it.
+    Keep,
     Uninstall,
     /// Opens Storage Sense or Disk Cleanup for the highlighted part of System data.
     Tool(Tool),
@@ -109,6 +111,7 @@ fn list(app: &mut App, cmd: Cmd) {
         Cmd::Reveal => app.reveal(),
         Cmd::Remove => app.remove_item(),
         Cmd::Mark => app.toggle_mark(),
+        Cmd::Keep => app.toggle_keep(),
         Cmd::Uninstall => app.uninstall(),
         Cmd::Tool(tool) => app.open_tool(tool),
         Cmd::Clear if app.stack.is_empty() && app.worth_clearing(app.selected) => app.press(app.selected),
@@ -164,6 +167,7 @@ pub fn key(app: &mut App, event: KeyEvent) {
         KeyCode::Backspace | KeyCode::Delete | KeyCode::Char('d') => Cmd::Remove,
         KeyCode::Char('c') => Cmd::Clear,
         KeyCode::Char('m') => Cmd::Mark,
+        KeyCode::Char('p') => Cmd::Keep,
         KeyCode::Char('x') => Cmd::RemoveMarked,
         KeyCode::Char('u') => Cmd::Uninstall,
         KeyCode::Char('n') => Cmd::Tool(Tool::DiskCleanup),

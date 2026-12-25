@@ -254,7 +254,7 @@ mod tests {
         let roots = vec![
             Root::new(base.join("docs"), Documents),
             Root::new(base.join("cache"), Caches),
-            Root::named(base.join("tool/Cache"), Caches, "Tool cache".into()),
+            Root::named(base.join("tool/Cache"), Caches, "Tool cache"),
         ];
         let layout = layout(&base, roots, vec![]);
         (base, layout)

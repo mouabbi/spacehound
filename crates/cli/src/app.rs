@@ -95,6 +95,8 @@ pub enum Confirm {
     Marked,
     /// Opening the uninstaller of the app in this folder.
     Uninstall(PathBuf),
+    /// Taking this off the list of what to always keep.
+    Unkeep(PathBuf),
     /// Starting again as administrator.
     Admin,
 }
@@ -720,7 +722,15 @@ impl App {
         // Real drives only: the demo's drives have real letters. Read before
         // the layout, which takes longer.
         let saved = if use_saved && !self.opts.demo && !self.scans.contains_key(&drive.id) { saved::load(&drive) } else { None };
-        let layout = if self.opts.demo { demo::demo_layout(&drive) } else { layout::layout_for(&drive) };
+        let layout = if self.opts.demo {
+            // What was kept on the made-up PC lasts until it closes.
+            demo::demo_layout(&drive).with_kept(self.layout.as_ref().map(|l| l.kept().clone()).unwrap_or_default())
+        } else {
+            layout::layout_for(&drive)
+        };
+        if layout.kept().unreadable() {
+            self.note = Some(t!("refuse.kept_unreadable").into());
+        }
         // Read again by layout_for, so an app installed since is seen. The
         // made-up PC's own apps (Discord), so labels and refusals there say
         // what the desktop app says.

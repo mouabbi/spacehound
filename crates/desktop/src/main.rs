@@ -169,6 +169,18 @@ fn open_tool(state: Shared<'_>, tool: String) -> Result<(), String> {
     engine(&state).open_tool(tool)
 }
 
+/// Puts a listed item on the list of what to always keep.
+#[tauri::command(async)]
+fn keep(state: Shared<'_>, path: String) -> Result<(), String> {
+    engine(&state).keep(&path)
+}
+
+/// Takes something off that list.
+#[tauri::command(async)]
+fn stop_keeping(state: Shared<'_>, path: String) -> Result<(), String> {
+    engine(&state).stop_keeping(&path)
+}
+
 /// Light, dark, or as Windows is ("system"): for the page, which follows it,
 /// and for the window's frame.
 #[tauri::command(async)]
@@ -298,6 +310,8 @@ fn main() {
             ask_basket,
             ask_uninstall,
             open_tool,
+            keep,
+            stop_keeping,
             set_theme,
             set_language,
             strings,

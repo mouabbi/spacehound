@@ -84,7 +84,7 @@ fn quick_wins(buf: &mut Buffer, ui: &mut Ui, app: &App, area: Rect) {
     } else if app.saved.is_some() {
         // What was safe to clear last time; clearing goes by the fresh sizes.
         let total: u64 =
-            [CategoryId::Caches, CategoryId::Trash].into_iter().filter(|id| app.worth_clearing(*id)).map(|id| app.scan.size(id)).sum();
+            [CategoryId::Caches, CategoryId::Trash].into_iter().filter(|id| app.worth_clearing(*id)).map(|id| app.clearable(id)).sum();
         if total > 0 {
             lines.push(Box::new(move |buf, _, y| {
                 let end = put(buf, x, y, limit, &gb(total), bold(GREEN));
@@ -104,7 +104,7 @@ fn quick_wins(buf: &mut Buffer, ui: &mut Ui, app: &App, area: Rect) {
                 put(buf, x, y, limit, t!("ui.nothing_safe"), style(FAINT));
             }));
         } else {
-            let total: u64 = ids.iter().map(|id| app.scan.size(*id)).sum();
+            let total: u64 = ids.iter().map(|id| app.clearable(*id)).sum();
             lines.push(Box::new(move |buf, _, y| {
                 let end = put(buf, x, y, limit, &gb(total), bold(GREEN));
                 put(buf, end, y, limit, &format!(" {}", t!("ui.safe_to_clear")), style(MUTED));
@@ -113,7 +113,7 @@ fn quick_wins(buf: &mut Buffer, ui: &mut Ui, app: &App, area: Rect) {
             let marker = app.marker();
             for id in ids {
                 let armed = app.confirm == Some(Confirm::Category(id));
-                let bytes = app.scan.size(id);
+                let bytes = app.clearable(id);
                 let color = id.info().color;
                 let marker = marker.clone();
                 lines.push(Box::new(move |buf, ui, y| {

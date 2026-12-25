@@ -4,8 +4,9 @@ use std::path::PathBuf;
 
 use spacehound_core::browse;
 use spacehound_core::categories::CategoryId;
-use spacehound_core::classify::{Label, Verdict, classify, now_ms};
+use spacehound_core::classify::{Label, Usage, Verdict, classify, now_ms};
 use spacehound_core::i18n;
+use spacehound_core::kept::label_kept;
 use spacehound_core::scan::Item;
 use spacehound_core::{demo, t};
 
@@ -32,7 +33,16 @@ impl Engine {
     }
 
     pub(super) fn label_in(&self, item: &Item, category: CategoryId) -> Label {
-        classify(item, category, self.usage.get(&item.path), now_ms())
+        self.label_dated(item, category, self.usage.get(&item.path))
+    }
+
+    /// The label for an item, with the given date.
+    pub(super) fn label_dated(&self, item: &Item, category: CategoryId, usage: Option<&Usage>) -> Label {
+        let label = classify(item, category, usage, now_ms());
+        match &self.layout {
+            Some(layout) => label_kept(label, &item.path, layout.kept()),
+            None => label,
+        }
     }
 
     /// Every entry of the list on screen the Junk & unused filter keeps, and

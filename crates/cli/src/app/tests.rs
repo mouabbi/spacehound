@@ -243,3 +243,49 @@ fn an_app_with_its_own_uninstaller_opens_it() {
     app.uninstall();
     assert_eq!(app.note.as_deref(), Some("Dry run: would open the uninstaller of CapCut."));
 }
+
+#[test]
+fn p_keeps_an_item_and_takes_two_presses_to_stop() {
+    let mut app = measured(false);
+    app.select(CategoryId::Documents, Pane::List);
+    let item = app.entries()[0].clone();
+    app.toggle_mark();
+    assert!(app.is_marked(&item.path));
+    app.toggle_keep();
+    assert!(app.is_kept(&item) && !app.is_marked(&item.path), "kept, and no longer marked");
+    assert_eq!(app.label(&item).tag(), t!("tag.kept"));
+    app.remove_item();
+    assert_eq!(app.note.as_deref(), Some(t!("refuse.kept")));
+    assert!(app.confirm.is_none() && app.removing.is_none());
+    app.toggle_mark();
+    assert!(app.marks.is_empty());
+    // One press only asks.
+    app.toggle_keep();
+    assert_eq!(app.confirm, Some(Confirm::Unkeep(item.path.clone())));
+    assert!(app.is_kept(&item));
+    app.toggle_keep();
+    assert!(!app.is_kept(&item) && app.confirm.is_none());
+    app.remove_item();
+    assert_eq!(app.confirm, Some(Confirm::Item(item.path)));
+}
+
+#[test]
+fn clearing_does_not_count_what_is_kept() {
+    let mut app = measured(false);
+    app.select(CategoryId::Caches, Pane::List);
+    let item = app.entries()[0].clone();
+    let before = app.clearable(CategoryId::Caches);
+    app.toggle_keep();
+    assert_eq!(app.clearable(CategoryId::Caches), before - item.size);
+    app.press(CategoryId::Caches);
+    app.press(CategoryId::Caches);
+    let start = Instant::now();
+    while app.action.is_some() && start.elapsed() < Duration::from_secs(20) {
+        app.tick();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(app.scan.items(CategoryId::Caches), [item], "still there, still listed");
+    app.select(CategoryId::Trash, Pane::List);
+    app.toggle_keep();
+    assert_eq!(app.note.as_deref(), Some(t!("refuse.cannot_keep")), "not in the Recycle Bin");
+}

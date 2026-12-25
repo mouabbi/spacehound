@@ -24,6 +24,8 @@
     "allow-ask-basket",
     "allow-ask-uninstall",
     "allow-open-tool",
+    "allow-keep",
+    "allow-stop-keeping",
     "allow-set-theme",
     "allow-set-language",
     "allow-strings",
