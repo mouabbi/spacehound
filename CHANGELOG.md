@@ -11,6 +11,10 @@ number and date. [docs/RELEASING.md](docs/RELEASING.md) explains the steps.
 
 ## [Unreleased]
 
+### Added
+
+- **Always keep**: choose folders or files spacehound must never remove (`p` in the terminal app, **Always keep** in the desktop app). They are refused everywhere, left alone by Clear caches, and not counted as space to win. One list for both apps.
+
 ## [0.1.1] - 2026-12-12
 
 ### Fixed

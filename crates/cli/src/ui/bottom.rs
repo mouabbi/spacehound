@@ -172,6 +172,7 @@ pub(super) fn keys() -> [KeyGroup; 5] {
                 ("d Del", t!("keys.remove")),
                 ("m", t!("keys.mark")),
                 ("x", t!("keys.remove_marked")),
+                ("p", t!("keys.keep")),
                 ("c", t!("keys.clear")),
                 ("u", t!("keys.uninstall")),
                 ("a", t!("keys.admin")),

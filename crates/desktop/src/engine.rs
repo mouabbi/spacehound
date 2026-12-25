@@ -830,7 +830,15 @@ impl Engine {
         // Read before the layout, which takes longer. Never in the demo: its drives have real letters.
         let first_look = self.kept_looked.insert(drive.id.clone());
         let kept = (first_look && !self.demo && !self.scans.contains_key(&drive.id)).then(|| saved::load(&drive)).flatten();
-        let layout = if self.demo { demo::demo_layout(&drive) } else { layout::layout_for(&drive) };
+        let layout = if self.demo {
+            // What was kept on the made-up PC lasts until it closes.
+            demo::demo_layout(&drive).with_kept(self.layout.as_ref().map(|l| l.kept().clone()).unwrap_or_default())
+        } else {
+            layout::layout_for(&drive)
+        };
+        if layout.kept().unreadable() {
+            self.note = Some(Note { text: t!("refuse.kept_unreadable").into(), error: true });
+        }
         let handle = if let Some(cached) = self.scans.get(&drive.id) {
             self.scan = cached.clone();
             self.dirty = true;
@@ -1088,12 +1096,12 @@ impl Engine {
         if wanted.len() != ids.len() {
             return self.refuse(t!("refuse.only_clearable"));
         }
-        let total: u64 = wanted.iter().map(|id| self.scan.size(*id)).sum();
+        let total: u64 = wanted.iter().map(|id| self.clearable(*id)).sum();
         let targets = wanted
             .iter()
             .map(|id| Target {
                 text: capitalize(what_it_clears(*id)),
-                size: gb(self.scan.size(*id)),
+                size: gb(self.clearable(*id)),
                 path: false,
                 fate: None,
                 went: "",

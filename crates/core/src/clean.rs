@@ -113,8 +113,14 @@ fn refusal(category: CategoryId, item: &Item, layout: &Layout) -> Option<&'stati
     if has_odd_name(&item.path) {
         return Some(odd_name());
     }
-    if risky(&item.path, layout).is_some() {
-        return Some(protected());
+    if let Some(why) = risky(&item.path, layout) {
+        let kept = layout.kept().refusal(&key(&item.path)) == Some(why);
+        return Some(if kept { t!("left.kept") } else { protected() });
+    }
+    // The list as it is now: clearing takes minutes, and the other app may
+    // have kept something since it started.
+    if layout.kept().again().refusal(&key(&item.path)).is_some() {
+        return Some(t!("left.kept"));
     }
     if via_link(&item.path) {
         return Some(linked());

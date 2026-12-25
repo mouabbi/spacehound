@@ -39,7 +39,8 @@ impl Engine {
         if self.demo {
             // The made-up PC's folders are not on this one; go by the label instead.
             let label = self.label_in(item, category);
-            return (label.verdict == Verdict::System).then(|| capitalize(&label.reason) + ".");
+            let system = (label.verdict == Verdict::System).then(|| capitalize(&label.reason) + ".");
+            return system.or_else(|| layout.kept().refusal(&key(&item.path)).map(str::to_string));
         }
         browse::cannot_remove(&item.path, layout)
     }

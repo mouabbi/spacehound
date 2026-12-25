@@ -22,7 +22,12 @@ impl App {
         if !self.settled() {
             return None;
         }
-        CLEARABLE.into_iter().find(|id| self.scan.size(*id) >= WORTH_CLEARING)
+        CLEARABLE.into_iter().find(|id| self.clearable(*id) >= WORTH_CLEARING)
+    }
+
+    /// What clearing the category would take: not what is always kept.
+    pub fn clearable(&self, id: CategoryId) -> u64 {
+        self.layout.as_ref().map_or(0, |l| self.scan.clearable(id, l))
     }
 
     pub fn can_clear(&self, id: CategoryId) -> bool {
@@ -32,7 +37,7 @@ impl App {
     /// True when the category is one that is cleared as a whole and holds
     /// enough to bother, whether or not it can be cleared right now.
     pub fn worth_clearing(&self, id: CategoryId) -> bool {
-        self.layout.as_ref().is_some_and(|l| l.look_only.is_none()) && id.clearable() && self.scan.size(id) >= WORTH_CLEARING
+        self.layout.as_ref().is_some_and(|l| l.look_only.is_none()) && id.clearable() && self.clearable(id) >= WORTH_CLEARING
     }
 
     /// First press arms, a second press within a few seconds clears.
@@ -133,7 +138,9 @@ impl App {
         if dry_run {
             self.scan = action.original;
         } else {
-            self.scan.items[ci].clear();
+            // What is always kept is still there.
+            let layout = self.layout.as_ref();
+            self.scan.items[ci].retain(|i| layout.is_some_and(|l| l.kept().touches(&i.path)));
             self.freed += freed;
             // Cleared along with the rest.
             self.marks.retain(|m| m.category != id);

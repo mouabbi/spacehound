@@ -887,3 +887,52 @@ fn dry_run_deletes_nothing_and_real_runs_delete_only_what_was_listed() {
     assert!(base.join("keep.txt").exists());
     fs::remove_dir_all(&base).unwrap();
 }
+
+#[test]
+fn what_is_kept_cannot_be_removed_picked_or_cleared() {
+    let mut engine = demo();
+    engine.select(CategoryId::Documents);
+    let path = first_path(&engine);
+    engine.pick(&path, true).unwrap();
+    let ask = engine.ask_remove(&path).unwrap();
+    assert!(engine.keep("C:\\Windows").is_err(), "only what is on screen");
+    engine.keep(&path).unwrap();
+    assert!(engine.basket.is_empty(), "taken out of the basket");
+    assert!(engine.confirm(ask.token).is_err(), "asked before it was kept");
+    assert!(engine.ask_remove(&path).is_err());
+    assert!(engine.pick(&path, true).is_err());
+    let view = engine.view();
+    let item = view.detail.items.iter().find(|i| i.path == path).unwrap();
+    assert_eq!((item.keep, item.tag, item.removable), (Some(true), "kept", false));
+    assert_eq!(view.settings.kept.iter().map(|k| k.path.as_str()).collect::<Vec<_>>(), [path.as_str()]);
+    // It lasts through a rescan, until it is taken off.
+    engine.rescan().unwrap();
+    wait(&mut engine, |e| e.scan.phase == Phase::Done);
+    assert!(engine.ask_remove(&path).is_err());
+    assert!(engine.stop_keeping("C:\\Windows").is_err());
+    engine.stop_keeping(&path).unwrap();
+    assert!(engine.view().settings.kept.is_empty());
+    assert!(engine.ask_remove(&path).is_ok());
+}
+
+#[test]
+fn clearing_caches_leaves_and_does_not_count_what_is_kept() {
+    let mut engine = demo();
+    engine.select(CategoryId::Caches);
+    let kept = engine.entries()[0].clone();
+    let path = kept.path.to_string_lossy().into_owned();
+    let before = engine.clearable(CategoryId::Caches);
+    engine.keep(&path).unwrap();
+    assert_eq!(engine.clearable(CategoryId::Caches), before - kept.size);
+    let ask = engine.ask_clear(&[CategoryId::Caches]).unwrap();
+    engine.confirm(ask.token).unwrap();
+    wait(&mut engine, |e| e.clearing.is_none());
+    assert_eq!(engine.scan.items(CategoryId::Caches), std::slice::from_ref(&kept), "still there, still listed");
+    assert_eq!(engine.scan.size(CategoryId::Caches), kept.size);
+    assert!(!engine.can_clear(CategoryId::Caches), "nothing more to offer");
+    // Nothing in the Recycle Bin can be kept: Windows may use its name again.
+    engine.select(CategoryId::Trash);
+    let binned = first_path(&engine);
+    assert!(engine.keep(&binned).is_err());
+    assert!(engine.view().detail.items.iter().all(|i| i.keep.is_none()));
+}

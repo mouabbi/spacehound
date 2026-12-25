@@ -230,7 +230,7 @@ pub fn start_demo_scan(layout: &Layout) -> ScanHandle {
 
 /// What clearing a category of the demo disk would remove.
 pub fn demo_plan(category: CategoryId, layout: &Layout) -> Vec<Item> {
-    items_of(&layout.drive, category)
+    items_of(&layout.drive, category).into_iter().filter(|i| !layout.kept().touches(&i.path)).collect()
 }
 
 fn hash(text: &str) -> f64 {

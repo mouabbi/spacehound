@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde::Serialize;
 use spacehound_core::apps::installed_tag;
 use spacehound_core::categories::{CategoryId, Tier};
-use spacehound_core::classify::{Label, Usage, UsageKind, Verdict, after_tag, classify, now_ms};
+use spacehound_core::classify::{Label, Usage, UsageKind, Verdict, after_tag, now_ms};
 use spacehound_core::developer::DiskKind;
 use spacehound_core::drives::{Drive, DriveKind, Space};
 use spacehound_core::format::{capacity, gb, pct, size};
@@ -89,6 +89,17 @@ pub struct SettingsView {
     pub languages: Vec<Choice>,
     /// The first-run tour is due: it was never closed.
     pub tour: bool,
+    /// What to always keep.
+    pub kept: Vec<KeptView>,
+}
+
+/// Something on the list of what to always keep.
+#[derive(Serialize)]
+pub struct KeptView {
+    /// The full path: what the window sends back to take it off.
+    pub path: String,
+    /// The path as shown, shortened.
+    pub text: String,
 }
 
 /// One choice in a menu: what the window sends back, and what it shows.
@@ -314,7 +325,7 @@ pub struct ItemView {
     pub pct: String,
     pub dir: bool,
     pub verdict: Verdict,
-    /// "junk", "unused", "system", "app" or empty: how the tag looks.
+    /// "junk", "unused", "system", "app", "kept" or empty: how the tag looks.
     pub tag: &'static str,
     /// What the tag says: "junk", "installed app".
     pub tag_text: &'static str,
@@ -339,6 +350,8 @@ pub struct ItemView {
     pub picked: bool,
     /// The way out when it cannot be removed here.
     pub fix: Option<FixView>,
+    /// On the list of what to always keep, or not; None when it cannot be.
+    pub keep: Option<bool>,
 }
 
 #[derive(Serialize, Default)]
@@ -428,7 +441,13 @@ struct Words {
 fn words(label: Label, bare: Label, usage: Option<&Usage>, why_not: Option<&str>, now: i64) -> Words {
     // An installed app is not "system": it is yours, and it goes with its uninstaller.
     let tag_text = label.tag();
-    let tag = if tag_text == installed_tag() { "app" } else { tag(label.verdict) };
+    let tag = if tag_text == installed_tag() {
+        "app"
+    } else if tag_text == t!("tag.kept") {
+        "kept"
+    } else {
+        tag(label.verdict)
+    };
     // Only the folder's own date is known until it is measured: say nothing rather than something wrong.
     let usage = usage.filter(|u| u.kind.telling());
     let reason = unless_said(reason_beside(label, bare, usage, now), why_not);
@@ -579,7 +598,7 @@ impl Engine {
             free_share: share(space.available, whole),
             free_text: t!("desk.free", size = gb(space.available)),
             safe: (!safe_ids.is_empty()).then(|| SafeView {
-                total: gb(safe_ids.iter().map(|id| self.scan.size(*id)).sum()),
+                total: gb(safe_ids.iter().map(|id| self.clearable(*id)).sum()),
                 label: safe_label(&safe_ids),
                 ids: safe_ids.clone(),
             }),
@@ -622,6 +641,12 @@ impl Engine {
                 language: i18n::current().id().to_string(),
                 languages: languages().map(|(id, name)| Choice { id: id.to_string(), label: name }).collect(),
                 tour: !self.settings.toured,
+                kept: self
+                    .layout
+                    .iter()
+                    .flat_map(|l| l.kept().paths())
+                    .map(|p| KeptView { path: p.to_string_lossy().into_owned(), text: self.short(p) })
+                    .collect(),
             },
         }
     }
@@ -827,8 +852,8 @@ impl Engine {
     fn item_view(&self, item: &Item, scope: u64) -> ItemView {
         let now = now_ms();
         let used = self.usage.get(&item.path);
-        let label = classify(item, self.selected, used, now);
-        let bare = classify(item, self.selected, None, now);
+        let label = self.label_dated(item, self.selected, used);
+        let bare = self.label_dated(item, self.selected, None);
         let why_not = self.blocked(item);
         let verdict = label.verdict;
         let words = words(label, bare, used, why_not.as_deref(), now);
@@ -859,6 +884,7 @@ impl Engine {
             stale: words.stale,
             telling: self.telling(item),
             culprit,
+            keep: self.keep_state(item, why_not.is_none()),
             removable: why_not.is_none(),
             pickable: why_not.is_none(),
             picked: self.in_basket(&item.path),
@@ -875,7 +901,7 @@ impl Engine {
             CulpritState::Pending => Some(CulpritView { pending: true, ..CulpritView::default() }),
             CulpritState::Done(c) => {
                 if let Some(last) = c.chain.last() {
-                    let verdict = classify(last, self.selected, None, now_ms()).verdict;
+                    let verdict = self.label_dated(last, self.selected, None).verdict;
                     Some(CulpritView {
                         path: relative(&item.path, &last.path) + if last.dir { "\\" } else { "" },
                         size: size(last.size),
@@ -933,7 +959,7 @@ impl Engine {
 mod tests {
     use super::*;
     use spacehound_core::apps::{InstalledApp, InstalledApps, installed_reason, installed_refusal};
-    use spacehound_core::classify::{UsageKind, classify_with};
+    use spacehound_core::classify::{UsageKind, classify, classify_with};
     use spacehound_core::history::{self, PastScan};
     use std::path::PathBuf;
 

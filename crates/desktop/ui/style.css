@@ -457,6 +457,7 @@ button:disabled { cursor: default; opacity: 0.5; }
 .tag.unused { background: var(--amber-fill); color: var(--amber); }
 .tag.system { background: var(--chip); color: var(--system); }
 .tag.app { background: var(--app-bg); color: var(--link); }
+.tag.kept { background: var(--chip); color: var(--soft); }
 .culprit { font-size: 13px; color: var(--soft); font-family: var(--mono); display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .culprit .junk { color: var(--red); }
 .culprit .unused { color: var(--amber); }
@@ -561,7 +562,7 @@ button:disabled { cursor: default; opacity: 0.5; }
 /* Settings: one group per choice. */
 .dialog.settings h2, .dialog.tour h2 { word-break: normal; }
 .setting { border: 0; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
-.setting legend, .setting > label { font-weight: 600; padding: 0; margin-bottom: 2px; }
+.setting legend, .setting > label, .setting-title { font-weight: 600; padding: 0; margin-bottom: 2px; }
 .choices { display: flex; gap: 6px; flex-wrap: wrap; }
 .choices label {
   display: inline-flex; align-items: center; gap: 8px; border: 1px solid var(--line-strong); border-radius: 8px;
@@ -575,6 +576,10 @@ button:disabled { cursor: default; opacity: 0.5; }
   padding: 8px 10px; min-height: 40px; max-width: 260px;
 }
 .setting .hint { font-size: 12px; }
+.kept { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; max-height: 180px; overflow-y: auto; }
+.kept li { display: flex; align-items: center; gap: 12px; }
+.kept .path { flex: 1; min-width: 0; overflow-wrap: anywhere; color: var(--soft); }
+.kept .btn { flex: none; }
 
 /* The first-run tour: a few short screens. */
 .dialog.tour { width: min(560px, 100%); }

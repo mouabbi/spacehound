@@ -5,12 +5,14 @@ use std::path::{Path, PathBuf};
 use spacehound_core::browse;
 use spacehound_core::categories::CategoryId;
 use spacehound_core::classify::{Label, Usage, Verdict, classify_with, now_ms};
+use spacehound_core::kept::label_kept;
+use spacehound_core::paths::key;
 use spacehound_core::scan::Item;
 use spacehound_core::system_data::{self, PartKind, SystemPart};
 use spacehound_core::{demo, t};
 
 use super::choices::Sort;
-use super::{App, CulpritState, Level, MAX_ROWS, Pane, capitalize, refreshing};
+use super::{App, Confirm, CulpritState, Level, MAX_ROWS, Pane, capitalize, refreshing};
 
 impl App {
     /// True while System data is shown part by part, instead of as items.
@@ -78,7 +80,11 @@ impl App {
 
     /// The label for an item, with the given date.
     pub fn label_with(&self, item: &Item, usage: Option<&Usage>) -> Label {
-        classify_with(item, self.selected, usage, now_ms(), &self.apps)
+        let label = classify_with(item, self.selected, usage, now_ms(), &self.apps);
+        match &self.layout {
+            Some(layout) => label_kept(label, &item.path, layout.kept()),
+            None => label,
+        }
     }
 
     /// Every entry of the list on screen, including those past the drawing
@@ -373,6 +379,50 @@ impl App {
 
     // ---- acting on one item -------------------------------------------------------
 
+    /// True when this very item is on the list of what to always keep.
+    pub fn is_kept(&self, item: &Item) -> bool {
+        self.layout.as_ref().is_some_and(|l| l.kept().lists(&item.path))
+    }
+
+    /// True when the item can go on that list: what could be removed, except
+    /// in the Recycle Bin, where Windows may use the same name again.
+    pub fn can_keep(&self, item: &Item) -> bool {
+        self.removal_category(&item.path) != CategoryId::Trash && self.blocked(Some(item)).is_none()
+    }
+
+    /// Puts the highlighted item on the list of what to always keep. Taking
+    /// it off lowers its protection, so that needs a second press.
+    pub fn toggle_keep(&mut self) {
+        if self.action.is_some() || self.removing.is_some() {
+            return;
+        }
+        let Some(item) = self.entries().get(self.row).cloned() else { return };
+        let name = self.display_name(&item.path);
+        let kept = self.is_kept(&item);
+        if kept && self.confirm != Some(Confirm::Unkeep(item.path.clone())) {
+            self.arm(Confirm::Unkeep(item.path));
+            return;
+        }
+        self.confirm = None;
+        if !kept && !self.can_keep(&item) {
+            self.note = Some(self.blocked(Some(&item)).unwrap_or_else(|| t!("refuse.cannot_keep").into()));
+            return;
+        }
+        let Some(layout) = &mut self.layout else { return };
+        let done = if kept { layout.kept_mut().take_off(&item.path) } else { layout.kept_mut().add(&item.path) };
+        self.note = Some(match done {
+            Ok(()) if kept => t!("note.unkept", name = name),
+            Ok(()) => t!("note.kept", name = name),
+            Err(why) => why,
+        });
+        // Marked before it was kept: it, what is in it, and what holds it.
+        if let Some(layout) = &self.layout {
+            self.marks.retain(|m| !layout.kept().touches(&m.item.path));
+        }
+        self.clamp_row();
+        self.touch();
+    }
+
     /// Why an item cannot be removed, or None.
     pub fn blocked(&self, item: Option<&Item>) -> Option<String> {
         if self.selected == CategoryId::System {
@@ -387,7 +437,8 @@ impl App {
             // The made-up PC has no installers to ask; go by the label
             // instead, as the desktop app does.
             let label = self.label(item);
-            (label.verdict == Verdict::System).then(|| capitalize(&label.reason) + ".")
+            let system = (label.verdict == Verdict::System).then(|| capitalize(&label.reason) + ".");
+            system.or_else(|| layout.kept().refusal(&key(&item.path)).map(str::to_string))
         } else {
             browse::cannot_remove(&item.path, layout)
         };

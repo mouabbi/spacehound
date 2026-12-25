@@ -23,6 +23,8 @@ const COMMANDS: &[&str] = &[
     "ask_basket",
     "ask_uninstall",
     "open_tool",
+    "keep",
+    "stop_keeping",
     "set_theme",
     "set_language",
     "strings",

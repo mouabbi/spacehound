@@ -703,6 +703,11 @@ fn actions_line(buf: &mut Buffer, ui: &mut Ui, app: &App, item: &Item, x: u16, y
         ui.hits.push((Rect::new(x, y, end - x, 1), Hit::Cmd(Cmd::Uninstall)));
         return;
     }
+    if app.confirm == Some(Confirm::Unkeep(item.path.clone())) {
+        let end = put(buf, x, y, limit, t!("ui.p_again"), bold(AMBER));
+        ui.hits.push((Rect::new(x, y, end - x, 1), Hit::Cmd(Cmd::Keep)));
+        return;
+    }
     // Armed, the second press is all that matters: it gets the whole line.
     if app.selected != CategoryId::System && app.confirm == Some(Confirm::Item(item.path.clone())) {
         let marker = app.marker();
@@ -746,6 +751,11 @@ fn actions_line(buf: &mut Buffer, ui: &mut Ui, app: &App, item: &Item, x: u16, y
         hints.push(Hint { key_color: RED, ..hint("del", label, Cmd::Remove) });
         let mark = if app.is_marked(&item.path) { t!("hint.unmark") } else { t!("key.mark") };
         hints.push(Hint { key_color: AMBER, ..hint("m", mark, Cmd::Mark) });
+    }
+    if app.is_kept(item) {
+        hints.push(hint("p", t!("hint.unkeep"), Cmd::Keep));
+    } else if app.can_keep(item) {
+        hints.push(hint("p", t!("hint.keep"), Cmd::Keep));
     }
     let mut x = x;
     for h in &hints {

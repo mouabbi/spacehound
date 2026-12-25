@@ -2,10 +2,14 @@
 
 use std::path::PathBuf;
 
-use spacehound_core::i18n::Lang;
+use spacehound_core::categories::CategoryId;
+use spacehound_core::i18n::{self, Lang};
+use spacehound_core::kept::Kept;
+use spacehound_core::paths::name;
+use spacehound_core::scan::Item;
 use spacehound_core::t;
 
-use super::Engine;
+use super::{Engine, NOT_LISTED};
 use crate::settings::{self, Settings, Theme};
 
 impl Engine {
@@ -21,6 +25,62 @@ impl Engine {
         self.dry_run = on;
         self.pending = None;
         self.say(if on { t!("note.dry_on") } else { t!("note.dry_off") });
+        Ok(())
+    }
+
+    // ---- what to always keep ---------------------------------------------------------
+
+    /// Whether a listed item is on the list of what to always keep, or None
+    /// when it cannot go on it: only what could be removed can, and nothing in
+    /// the Recycle Bin, where Windows may use the same name again.
+    pub(super) fn keep_state(&self, item: &Item, removable: bool) -> Option<bool> {
+        if self.layout.as_ref().is_some_and(|l| l.kept().lists(&item.path)) {
+            return Some(true);
+        }
+        (removable && self.removal_category(&item.path, self.selected) != CategoryId::Trash).then_some(false)
+    }
+
+    /// Puts an item on screen on the list of what to always keep.
+    pub fn keep(&mut self, path: &str) -> Result<(), String> {
+        if self.busy() {
+            return self.refuse(t!("refuse.wait_removal"));
+        }
+        let item = self.listed(path)?;
+        if let Some(why) = self.blocked(&item) {
+            return self.refuse(why);
+        }
+        if self.keep_state(&item, true) != Some(false) {
+            return self.refuse(t!("refuse.cannot_keep"));
+        }
+        let name = self.display_name(&item.path);
+        self.change_kept(|kept| kept.add(&item.path))?;
+        self.say(t!("note.kept", name = name));
+        Ok(())
+    }
+
+    /// Takes something off that list, by its path as the window was sent it.
+    pub fn stop_keeping(&mut self, path: &str) -> Result<(), String> {
+        if self.busy() {
+            return self.refuse(t!("refuse.wait_removal"));
+        }
+        let kept = self.layout.as_ref().map(|l| l.kept().paths()).unwrap_or_default();
+        let Some(found) = kept.iter().find(|p| p.to_string_lossy() == path).cloned() else {
+            return self.refuse(i18n::text(NOT_LISTED));
+        };
+        self.change_kept(|kept| kept.take_off(&found))?;
+        self.say(t!("note.unkept", name = name(&found)));
+        Ok(())
+    }
+
+    fn change_kept(&mut self, change: impl FnOnce(&mut Kept) -> Result<(), String>) -> Result<(), String> {
+        let Some(layout) = &mut self.layout else { return self.refuse(t!("note.still_working")) };
+        change(layout.kept_mut()).or_else(|why| self.refuse(why))?;
+        // A confirmation on screen was for the list as it was.
+        self.pending = None;
+        if let Some(layout) = &self.layout {
+            self.basket.retain(|p| !layout.kept().touches(&p.item.path));
+        }
+        self.dirty = true;
         Ok(())
     }
 

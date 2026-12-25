@@ -267,6 +267,7 @@ function render() {
   renderBasket();
   renderResult();
   renderStatus();
+  if (!$("settings").hidden) renderKept();
   offerTour();
   restoreFocus();
 }
@@ -990,6 +991,14 @@ function actionRow(item) {
     }
     row.appendChild(el("span", "why", t("web.cant_remove", { why: item.why_not })));
   }
+  // null: this item cannot go on the list of what to always keep.
+  if (item.keep !== null) {
+    const keep = item.keep
+      ? button("btn", t("button.unkeep"), () => call("stop_keeping", { path: item.path }))
+      : button("btn", t("button.keep"), () => call("keep", { path: item.path }));
+    keep.disabled = !!view.busy;
+    row.appendChild(keyed(keep, "item-act:keep:" + item.path));
+  }
   return row;
 }
 
@@ -1117,6 +1126,7 @@ $("result").addEventListener("click", (event) => {
 
 // ---- settings ----------------------------------------------------------------------
 
+let shownKept = null; // the list of what to always keep, as last drawn
 let settingsOpener = null; // the button that opened the settings, to go back to
 
 function openSettings() {
@@ -1127,9 +1137,33 @@ function openSettings() {
   const language = $("language");
   language.replaceChildren(...s.languages.map((l) => new Option(l.label, l.id)));
   language.value = s.language;
+  renderKept();
   $("settings").hidden = false;
   $("app").inert = true;
   (document.querySelector('input[name="theme"]:checked') || $("settings-done")).focus();
+}
+
+/** What to always keep, each with a button to stop: redrawn only when the list changed. */
+function renderKept() {
+  const kept = view.settings.kept;
+  const now = JSON.stringify([kept, !!view.busy, t("button.unkeep")]);
+  if (now === shownKept) return;
+  shownKept = now;
+  const list = $("kept");
+  const hadFocus = list.contains(document.activeElement);
+  list.replaceChildren(...kept.map((k) => {
+    const line = el("li");
+    const path = el("span", "path", k.text);
+    path.title = k.path;
+    const stop = button("btn small-btn", t("button.unkeep"), () => call("stop_keeping", { path: k.path }));
+    stop.setAttribute("aria-label", t("web.unkeep_named", { name: k.text }));
+    stop.disabled = !!view.busy;
+    line.append(path, stop);
+    return line;
+  }));
+  $("kept-none").hidden = kept.length > 0;
+  // The button pressed went with its line.
+  if (hadFocus) $("settings-done").focus();
 }
 
 function closeSettings() {

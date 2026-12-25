@@ -39,6 +39,7 @@ spacehound --version    # the version
 | `Del` / `Backspace` / `d` | | to the Recycle Bin, or delete for good in Caches and the Recycle Bin (press twice). A cache is deleted for good wherever it is opened from |
 | `m` | | mark or unmark |
 | `x` | remove everything marked (press twice) | the same |
+| `p` | | always keep this item; press twice to stop keeping it |
 | `u` | | uninstall an installed app with its own uninstaller, or open *Settings › Apps* (press twice) |
 | `s` / `n` | | in System data's parts: open Storage Sense / Disk Cleanup, on a part that names it |
 | `a` | restart as administrator when folders could not be read (press twice) | the same |
@@ -67,13 +68,14 @@ Run the setup `.exe` and open **spacehound** from the Start menu. Same scan as t
 - Click a drive on the left, then a category or a block of the disk bar. Click an item for its details and actions; double-click a folder, or press **Open**, to look inside.
 - Actions: **Show in Explorer**, **Open** (folders), **Move to Recycle Bin**, or **Delete for good** in Caches and the Recycle Bin. **Junk & unused** hides everything else; the green button at the top clears everything safe to clear.
 - Tick items in any list to put them in the basket. **Review and remove** lists each item, where it goes and the total, removes them after one confirmation, and says how much space came back.
+- **Always keep** on an item: spacehound will not remove it, what is in it, or a folder holding it. The list is under **Settings**, with **Stop keeping** for each.
 - Installed apps have **Uninstall**: their own uninstaller (or *Settings › Apps*) after you confirm. Rescan once it is done.
 - **System data** shows its parts, each with what it is and how to shrink it, and a Storage Sense or Disk Cleanup button where they help.
 - **Developer** shows quick wins first: project folders that rebuild, to tick, and WSL and Docker disks with **How to shrink**.
 - Banners: **Restart as administrator** when folders could not be read; after removing, how much is in the Recycle Bin, with **Empty Recycle Bin**.
 - Above every list: search by name, **Sort** (size, last used, name), type chips (videos, archives, installers, disk images, folders). **Map** draws the list as boxes sized by what they hold.
 - A drive's last scan shows first with an amber banner (*Results from 2 hours ago · refreshing*); ticking and removing wait for the fresh scan.
-- The gear opens **Settings**: theme (*System*, *Light*, *Dark*) and language (English, Français; default: Windows).
+- The gear opens **Settings**: theme (*System*, *Light*, *Dark*), language (English, Français; default: Windows) and what is always kept.
 - A short tour on first launch explains the labels and what is never touched; **?** opens it again.
 - Every removal opens a confirmation dialog; *Cancel* has the focus.
 - **Dry run** makes removals pretend, with a banner while it is on. Started with `--dry-run`, it stays on all session.
@@ -106,6 +108,7 @@ The headline and disk meter use the drive's own usage figures; categories come f
 | `unused` | Probably not needed; your call. | build output (`target`, `dist`, `build`, `out`, `obj`), `.venv`, archives in Downloads, screenshots and recordings older than two weeks, iPhone backups, anything untouched for a year |
 | `system` | A tool manages it; removing it by hand breaks the tool. The reason says what to use instead. | installed programs, Docker and WSL disks, Ollama models, Scoop, rustup toolchains, the page file |
 | `installed app` | Installed outside `Program Files`, found in Windows' list of installed programs. Uninstall it; its caches can still be cleared. (Terminal: `app`.) | CapCut or Discord in `AppData` |
+| `kept` | You asked to always keep it. | |
 | *(none)* | Yours and in use. | everything else |
 
 The rules are in [`crates/core/src/classify.rs`](../crates/core/src/classify.rs), deliberately conservative. New patterns are welcome.

@@ -33,12 +33,13 @@ spacehound deletes files, so the rules are strict. They live in `spacehound-core
 - Paths that go up with `..` or use a device form (`\\.\`, `\\?\GLOBALROOT`), which could point somewhere other than they seem.
 - Names ending in a dot or a space, which Windows would read as a different name.
 - Anything on a read-only drive, or on a drive that holds another Windows install.
+- **What you asked to always keep**, anything inside it, and any folder holding it. The list is read again right before each removal, so what one app keeps, the other leaves alone too. If the list is there but cannot be read, nothing at all is removed until it is repaired or deleted. Things are kept by path: a folder you move, or a drive that comes back under another letter, is no longer covered.
 
 ## Privacy and files it keeps
 
 - No network requests of its own: no telemetry, no update checks. The programs it opens (Explorer, Disk Cleanup, `MsiExec.exe`) are started from the Windows folder by full path, never found through the PATH. The desktop window may only talk to the app itself.
 - It reads, never changes: Windows' list of installed programs and their uninstall commands, the Start menu's record of when programs last started, and the list of WSL distributions.
-- It keeps small files in `%LOCALAPPDATA%\spacehound`: `scans.json` (how long each drive's last scan took and how much it measured), `scan-<volume serial>.json` per drive (its last finished scan: sizes, names and paths of its biggest items) and, for the desktop app, `settings.json` (theme, language, tour seen). The desktop app's WebView2 data is in `%LOCALAPPDATA%\io.github.mouabbi.spacehound`. Deleting either folder is safe.
+- It keeps small files in `%LOCALAPPDATA%\spacehound`: `scans.json` (how long each drive's last scan took and how much it measured), `scan-<volume serial>.json` per drive (its last finished scan: sizes, names and paths of its biggest items) `keep.json` (the paths you asked to always keep) and, for the desktop app, `settings.json` (theme, language, tour seen). Your own changes to the last two are saved in a dry run too. The desktop app's WebView2 data is in `%LOCALAPPDATA%\io.github.mouabbi.spacehound`. Deleting either folder is safe, but forgets what you asked to always keep.
 
 ## Rules for code changes
 
@@ -49,12 +50,12 @@ A bug here can cost someone their work. These must stay true (the code-level ver
 3. Every item is checked again at the moment it is removed: inside the category's folders, not protected, not taking anything protected with it.
 4. Never follow or delete through a junction or symbolic link; what cannot be checked is not removed.
 5. Leave names ending in a dot or a space, and paths with `..` or device forms, alone.
-6. Protected places are never removed (the list above).
+6. Protected places, and what the person asked to always keep, are never removed (the list above). A keep list that cannot be read refuses everything and is never written over.
 7. Only this account's Recycle Bin.
 8. `--dry-run` and `--demo` never touch the disk.
 9. Labels stay conservative: when unsure, leave an item unlabelled rather than `junk`.
 
-The checks live in `crates/core/src/browse.rs`, `clean.rs`, `recycle.rs`, `layout.rs` and `sys.rs`. A change touching them or any delete command:
+The checks live in `crates/core/src/browse.rs`, `clean.rs`, `kept.rs`, `recycle.rs`, `layout.rs` and `sys.rs`. A change touching them or any delete command:
 
 - adds tests showing the unsafe case is **refused**, not only that the safe case works;
 - tests only use folders they create under `std::env::temp_dir()` (`test_util` in `crates/core/src/lib.rs`) and clean up;
