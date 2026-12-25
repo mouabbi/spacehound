@@ -11,7 +11,7 @@ use crate::developer::{DevFolder, DevKind, DiskKind, VirtualDisk, shrink_steps};
 use crate::drives::{Drive, DriveKind, Space};
 use crate::history::PastScan;
 use crate::layout::{Layout, LayoutParts, Root};
-use crate::scan::{Item, Phase, ScanHandle};
+use crate::scan::{Item, LargeFile, Phase, ScanHandle};
 use crate::system_data::SystemFacts;
 
 const GB: f64 = 1e9;
@@ -189,6 +189,27 @@ fn items_of(drive: &Drive, category: CategoryId) -> Vec<Item> {
         .collect()
 }
 
+/// The largest files of the made-up disk: those in its lists, and some
+/// inside its folders.
+pub fn demo_largest(drive: &Drive) -> Vec<LargeFile> {
+    let file = |category, path: &str, gb: f64| LargeFile { path: PathBuf::from(path), size: (gb * GB) as u64, category };
+    let mut files: Vec<LargeFile> =
+        entries(drive).into_iter().filter(|(.., dir)| !dir).map(|(category, path, gb, _)| file(category, path, gb)).collect();
+    if drive.is_system() {
+        files.extend([
+            file(Developer, "C:\\Users\\you\\AppData\\Local\\Docker\\wsl\\disk\\docker_data.vhdx", 24.6),
+            file(Videos, "C:\\Users\\you\\Videos\\Captures\\Holiday 2024.mp4", 9.4),
+            file(Developer, "C:\\Users\\you\\.android\\avd\\Pixel_8.avd\\userdata-qemu.img", 5.2),
+            file(Apps, "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Racer\\data.pak", 4.9),
+            file(Caches, "C:\\Users\\you\\AppData\\Local\\CapCut\\User Data\\Cache\\preview.bin", 1.3),
+        ]);
+    } else {
+        files.push(file(Videos, "D:\\Recordings\\Stream 2025-01-11.mkv", 31.5));
+    }
+    files.sort_by_key(|f| std::cmp::Reverse(f.size));
+    files
+}
+
 /// Fills in the made-up disk over a couple of seconds, like a real scan.
 pub fn start_demo_scan(layout: &Layout) -> ScanHandle {
     let handle = ScanHandle::new();
@@ -219,6 +240,7 @@ pub fn start_demo_scan(layout: &Layout) -> ScanHandle {
         }
         worker.update(|s| {
             s.developer = demo_developer(&drive);
+            s.largest = demo_largest(&drive);
             let rest = s.unmeasured();
             s.sizes[System.index()] += rest;
             s.current.clear();
