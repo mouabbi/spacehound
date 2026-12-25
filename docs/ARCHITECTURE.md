@@ -39,9 +39,9 @@ drives::list_drives ─► layout::layout_for(drive) ─► scan::start_scan(&la
 | `i18n` | English and French catalogs (`i18n/en.txt`, `i18n/fr.txt`), `t!` / `tn!` macros |
 | `demo` | the made-up PC behind `--demo`: reads and deletes nothing |
 
-**cli**: `main.rs` (flags), `app.rs` (state and actions, background threads, `tick`), `ui.rs` + `meter.rs` (drawing), `input.rs` (keys, mouse), `plain.rs` (`--plain` / `--json` / `--drives`, never deletes), `console.rs` (console window and glyphs).
+**cli**: `main.rs` (flags), `app.rs` + `app/` (state and actions, background threads, `tick`; the list, removing, clearing), `ui.rs` + `ui/` + `meter.rs` (drawing: top lines, left and right columns, bottom line), `input.rs` (keys, mouse), `plain.rs` (`--plain` / `--json` / `--drives`, never deletes), `console.rs` (console window and glyphs).
 
-**desktop**: `main.rs` (the Tauri commands the page may call), `engine.rs` + `engine/` (state and actions mirroring `cli/app.rs`; view, basket, search and sort), `settings.rs` (theme, language, tour), `ui/` (the page).
+**desktop**: `main.rs` (the Tauri commands the page may call), `engine.rs` + `engine/` (state and actions mirroring `cli/app.rs`; view, list, basket, removing, clearing, search and sort), `settings.rs` (theme, language, tour), `ui/` (the page).
 
 ## Safety layers
 
