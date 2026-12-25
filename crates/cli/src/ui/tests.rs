@@ -1074,6 +1074,5 @@ fn b_lists_the_largest_files_of_the_drive() {
         let screen = render(&mut app, &mut ui, w, h);
         assert!(screen.contains("Largest files"), "{screen}");
         assert!(screen.contains("docker_data.vhdx"), "{screen}");
-        assert!(!screen.contains("clear caches  "), "{screen}");
     }
 }

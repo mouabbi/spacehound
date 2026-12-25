@@ -350,13 +350,7 @@ struct Around {
 /// counts toward the folder's: a cache that changed today means the app
 /// was used today, though the cache folder's own date (Chromium writes into
 /// `Cache\Cache_Data`) may be years old.
-fn measure_without_roots(
-    path: &Path,
-    layout: &Layout,
-    held: &[(PathBuf, CategoryId)],
-    cancel: &AtomicBool,
-    notes: Notes,
-) -> Around {
+fn measure_without_roots(path: &Path, layout: &Layout, held: &[(PathBuf, CategoryId)], cancel: &AtomicBool, notes: Notes) -> Around {
     let mut bytes = 0;
     let mut newest = None;
     let mut folders = Vec::new();

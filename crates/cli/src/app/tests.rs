@@ -312,10 +312,10 @@ fn each_of_the_largest_files_follows_its_own_category() {
     app.toggle_mark();
     app.set_row(row(&app, CategoryId::Documents));
     app.toggle_mark();
-    assert_eq!(app.marks.iter().map(|m| (m.category, m.for_good)).collect::<Vec<_>>(), [
-        (CategoryId::Caches, true),
-        (CategoryId::Documents, false)
-    ]);
+    assert_eq!(
+        app.marks.iter().map(|m| (m.category, m.for_good)).collect::<Vec<_>>(),
+        [(CategoryId::Caches, true), (CategoryId::Documents, false)]
+    );
     // Removed from here, a file leaves its own category's list too.
     app.marks.clear();
     let item = app.entries()[app.row].clone();

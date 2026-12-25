@@ -467,7 +467,11 @@ impl Engine {
         if let Some(named) = self.layout.as_ref().and_then(|l| l.root_name(path)) {
             return named.to_string();
         }
-        if self.shown_in(path) == CategoryId::Trash && self.stack.is_empty() && !self.demo { recycle::display_name(path) } else { name(path) }
+        if self.shown_in(path) == CategoryId::Trash && self.stack.is_empty() && !self.demo {
+            recycle::display_name(path)
+        } else {
+            name(path)
+        }
     }
 
     fn drive_id(&self) -> String {

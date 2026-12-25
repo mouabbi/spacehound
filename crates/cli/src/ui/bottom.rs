@@ -65,7 +65,6 @@ pub(super) fn bottom_line(buf: &mut Buffer, ui: &mut Ui, app: &App, x0: u16, rig
         keys.push(("↑↓", t!("key.category"), Cmd::Down));
         keys.push(("→", t!("key.look_inside"), Cmd::Open));
         keys.push(("f", t!("ui.junk_only"), Cmd::Filter));
-        keys.push(("b", t!("key.largest"), Cmd::Largest));
         if app.can_clear(app.selected) || app.suggestion().is_some() {
             keys.push(("c", t!("key.clear"), Cmd::Clear));
         }
@@ -76,6 +75,8 @@ pub(super) fn bottom_line(buf: &mut Buffer, ui: &mut Ui, app: &App, x0: u16, rig
         if app.can_elevate() {
             keys.push(("a", t!("key.admin"), Cmd::Admin));
         }
+        // Last, so it gives way first when the window is narrow; ? lists it.
+        keys.push(("b", t!("key.largest"), Cmd::Largest));
     }
     keys.push(("q", t!("key.quit"), Cmd::Quit));
     keys.push(("?", t!("key.keys"), Cmd::Help));

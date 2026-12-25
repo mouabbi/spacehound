@@ -743,14 +743,19 @@ impl Engine {
             tier_kind: info.tier,
             tier_about: tier_about(info.tier),
             crumbs: self.stack.iter().enumerate().map(|(i, l)| self.crumb_name(i, &l.path)).collect(),
-            about: self.stack.last().map(|l| self.short(&l.path)).unwrap_or_else(|| if self.largest { t!("largest.about") } else { info.blurb() }.to_string()),
+            about: self
+                .stack
+                .last()
+                .map(|l| self.short(&l.path))
+                .unwrap_or_else(|| if self.largest { t!("largest.about") } else { info.blurb() }.to_string()),
             size: gb(scope),
             share: if total > 0 { t!("ui.share", pct = pct(scope, total)) } else { capitalize(t!("ui.share_unknown")) },
             junk: (junk >= 1_000_000).then(|| size(junk)),
             unused: (unused >= 1_000_000).then(|| size(unused)),
             junk_only: self.junk_only,
             listing: self.listing,
-            clear: (self.stack.is_empty() && !self.largest && self.fresh() && self.can_clear(id) && !self.busy()).then_some(safe_label(&[id])),
+            clear: (self.stack.is_empty() && !self.largest && self.fresh() && self.can_clear(id) && !self.busy())
+                .then_some(safe_label(&[id])),
             count: match &system {
                 Some(parts) => t!("desk.parts", n = parts.len()),
                 None => {

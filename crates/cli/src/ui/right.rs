@@ -160,11 +160,8 @@ fn list_lines(
                 _ => None,
             };
             let armed = app.confirm == Some(Confirm::Item(item.path.clone()));
-            let blocked = if !app.in_system() && app.removing.as_ref() != Some(&item.path) && !armed {
-                app.blocked(Some(item))
-            } else {
-                None
-            };
+            let blocked =
+                if !app.in_system() && app.removing.as_ref() != Some(&item.path) && !armed { app.blocked(Some(item)) } else { None };
             // Rows left once the item, the line under it and the actions are in.
             // Short of room, the label keeps one line and why it can't be
             // removed gets one, before either gets more.
@@ -282,7 +279,8 @@ pub(super) fn inside(buf: &mut Buffer, ui: &mut Ui, app: &mut App, area: Rect) {
         y += 1;
     } else {
         // The whole description, on as many lines as it needs, up to three.
-        let lines = wrap(&[(if app.largest { t!("largest.about") } else { info.blurb() }, style(FAINT))], text_limit.saturating_sub(area.x), 3);
+        let lines =
+            wrap(&[(if app.largest { t!("largest.about") } else { info.blurb() }, style(FAINT))], text_limit.saturating_sub(area.x), 3);
         for line in &lines {
             put_spans(buf, area.x, y, text_limit, line);
             y += 1;
