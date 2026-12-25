@@ -209,7 +209,8 @@ mod tests {
         assert_eq!(growth.short(at), "12.0 GB more used than 3 days ago");
         assert_eq!(growth.words(at), "12.0 GB more used than 3 days ago · Developer +8.0 GB, Documents +4.0 GB, System data +3.0 GB");
         // Less used: what shrank.
-        let freed = Growth::of(&since(scan(396, &[(Developer, 20), (Documents, 50), (Videos, 30), (Caches, 5), (System, 60)]), &then)).unwrap();
+        let freed =
+            Growth::of(&since(scan(396, &[(Developer, 20), (Documents, 50), (Videos, 30), (Caches, 5), (System, 60)]), &then)).unwrap();
         assert_eq!(freed.words(at), "4.0 GB less used than 3 days ago · Caches -4.0 GB");
         let same = Growth::of(&since(then.clone(), &then)).unwrap();
         assert_eq!(same.words(at), "about as much used as 3 days ago");

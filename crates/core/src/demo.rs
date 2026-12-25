@@ -216,10 +216,7 @@ pub fn demo_largest(drive: &Drive) -> Vec<LargeFile> {
 fn demo_before(scan: &ScanSnapshot, drive: &Drive) -> SavedScan {
     let mut before = SavedScan::new(scan, drive.letter, now_ms() - 23 * 24 * 3600 * 1000);
     let grew: &[(CategoryId, &str, u64)] = if drive.is_system() {
-        &[
-            (Developer, "C:\\Users\\you\\AppData\\Local\\Docker", 8_100_000_000),
-            (Videos, "C:\\Users\\you\\Videos\\Captures", 4_300_000_000),
-        ]
+        &[(Developer, "C:\\Users\\you\\AppData\\Local\\Docker", 8_100_000_000), (Videos, "C:\\Users\\you\\Videos\\Captures", 4_300_000_000)]
     } else {
         &[(Videos, "D:\\Recordings", 31_500_000_000)]
     };
