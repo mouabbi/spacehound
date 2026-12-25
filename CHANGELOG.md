@@ -13,6 +13,18 @@ number and date. [docs/RELEASING.md](docs/RELEASING.md) explains the steps.
 
 ### Added
 
+### Changed
+
+### Fixed
+
+### Removed
+
+## [0.2.0] - 2026-12-25
+
+Checked by automated tests and in a clean Windows sandbox, but not yet tried by hand on a real PC. In particular, nobody has looked at the desktop app's new button and lines on a screen yet. Please [report](https://github.com/mouabbi/spacehound/issues) anything odd.
+
+### Added
+
 - **Always keep**: choose folders or files spacehound must never remove (`p` in the terminal app, **Always keep** in the desktop app). They are refused everywhere, left alone by Clear caches, and not counted as space to win. One list for both apps.
 - **Largest files**: one list of the biggest files of the whole drive, wherever they are (`b` in the terminal app, under the categories in the desktop app, `largestFiles` in `--json`). Each keeps the label and the removal rules of its own category.
 - **What grew**: each scan is compared with the newest earlier one that is at least a day old (*12.4 GB more used than 3 days ago · Developer +8.1 GB*), for the drive, its categories and each item both scans list. Also `growth` in `--json`.
@@ -162,6 +174,7 @@ The first release.
     folders spacehound clears as caches.
   - `--dry-run` and `--demo` never touch the disk.
 
-[Unreleased]: https://github.com/mouabbi/spacehound/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/mouabbi/spacehound/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/mouabbi/spacehound/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/mouabbi/spacehound/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/mouabbi/spacehound/releases/tag/v0.1.0
