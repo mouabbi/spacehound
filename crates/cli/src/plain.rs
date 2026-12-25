@@ -156,6 +156,9 @@ pub fn to_json(scan: &ScanSnapshot, layout: &Layout) -> Result<String, String> {
         "available": scan.space.available,
         "measured": scan.measured,
         "categories": categories,
+        "largestFiles": scan.largest.iter().take(20).map(|f| {
+            json!({ "path": path_json(&f.path), "size": f.size, "category": f.category })
+        }).collect::<Vec<_>>(),
         "blocked": scan.blocked.iter().map(|p| path_json(p)).collect::<Vec<_>>(),
     });
     pretty(&value)

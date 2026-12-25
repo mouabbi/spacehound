@@ -1,13 +1,14 @@
 //! The list on screen: what is in it, and moving through folders.
 
-use std::path::PathBuf;
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
 
 use spacehound_core::browse;
 use spacehound_core::categories::CategoryId;
 use spacehound_core::classify::{Label, Usage, Verdict, classify, now_ms};
 use spacehound_core::i18n;
 use spacehound_core::kept::label_kept;
-use spacehound_core::scan::Item;
+use spacehound_core::scan::{Item, LargeFile};
 use spacehound_core::{demo, t};
 
 use super::find::{self, Find};
@@ -18,18 +19,53 @@ impl Engine {
 
     /// Shows a category in the detail panel, at its top level.
     pub fn select(&mut self, id: CategoryId) {
-        if id == self.selected && self.stack.is_empty() {
+        if id == self.selected && self.stack.is_empty() && !self.largest {
             return;
         }
         self.stop_listing();
         self.drop_culprit_work();
         self.selected = id;
+        self.largest = false;
         self.reset_view();
         self.dirty = true;
     }
 
+    /// Shows the largest files of the whole drive in the detail panel.
+    pub fn select_largest(&mut self) {
+        if self.largest {
+            return;
+        }
+        self.stop_listing();
+        self.drop_culprit_work();
+        self.largest = true;
+        self.reset_view();
+        self.dirty = true;
+    }
+
+    /// The category a listed item belongs to: the list on screen, or among
+    /// the largest files the one the scan counted that file in. What may be
+    /// done with an item, and what is said about it, goes by this. A file no
+    /// longer among them counts as System data, which nothing removes.
+    pub(super) fn shown_in(&self, path: &Path) -> CategoryId {
+        if !self.largest {
+            return self.selected;
+        }
+        self.scan.largest.iter().find(|f| f.path == path).map_or(CategoryId::System, |f| f.category)
+    }
+
+    /// The list on screen, before anything narrows it.
+    fn on_screen(&self) -> Cow<'_, [Item]> {
+        if !self.stack.is_empty() {
+            Cow::Borrowed(&self.children)
+        } else if self.largest {
+            Cow::Owned(self.scan.largest.iter().map(LargeFile::item).collect())
+        } else {
+            Cow::Borrowed(self.scan.items(self.selected))
+        }
+    }
+
     pub(super) fn label(&self, item: &Item) -> Label {
-        self.label_in(item, self.selected)
+        self.label_in(item, self.shown_in(&item.path))
     }
 
     pub(super) fn label_in(&self, item: &Item, category: CategoryId) -> Label {
@@ -48,7 +84,7 @@ impl Engine {
     /// Every entry of the list on screen the Junk & unused filter keeps, and
     /// the search and kinds too when `searched`, in the order measured.
     pub(super) fn found(&self, searched: bool) -> Vec<Item> {
-        let list = if self.stack.is_empty() { self.scan.items(self.selected) } else { &self.children };
+        let list = self.on_screen();
         let search = searched && self.find.narrows();
         list.iter()
             .filter(|i| !self.junk_only || matches!(self.label(i).verdict, Verdict::Junk | Verdict::Unused))
@@ -109,9 +145,9 @@ impl Engine {
 
     /// Bytes in the list on screen labelled junk, and labelled unused.
     pub(super) fn reclaimable(&self) -> (u64, u64) {
-        let list = if self.stack.is_empty() { self.scan.items(self.selected) } else { &self.children };
+        let list = self.on_screen();
         let (mut junk, mut unused) = (0, 0);
-        for item in list {
+        for item in list.iter() {
             match self.label(item).verdict {
                 Verdict::Junk => junk += item.size,
                 Verdict::Unused => unused += item.size,
@@ -123,7 +159,11 @@ impl Engine {
 
     /// Size of whatever the detail panel is looking at.
     pub(super) fn scope_size(&self) -> u64 {
-        self.stack.last().map(|l| l.size).unwrap_or_else(|| self.scan.size(self.selected))
+        match self.stack.last() {
+            Some(level) => level.size,
+            None if self.largest => self.scan.largest.iter().map(|f| f.size).sum(),
+            None => self.scan.size(self.selected),
+        }
     }
 
     pub fn set_junk_only(&mut self, on: bool) {

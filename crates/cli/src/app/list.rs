@@ -7,7 +7,7 @@ use spacehound_core::categories::CategoryId;
 use spacehound_core::classify::{Label, Usage, Verdict, classify_with, now_ms};
 use spacehound_core::kept::label_kept;
 use spacehound_core::paths::key;
-use spacehound_core::scan::Item;
+use spacehound_core::scan::{Item, LargeFile};
 use spacehound_core::system_data::{self, PartKind, SystemPart};
 use spacehound_core::{demo, t};
 
@@ -17,12 +17,28 @@ use super::{App, Confirm, CulpritState, Level, MAX_ROWS, Pane, capitalize, refre
 impl App {
     /// True while System data is shown part by part, instead of as items.
     pub fn system_view(&self) -> bool {
-        self.selected == CategoryId::System && self.stack.is_empty()
+        self.in_system() && self.stack.is_empty()
+    }
+
+    /// True while System data, or a folder of it, is on screen.
+    pub fn in_system(&self) -> bool {
+        self.selected == CategoryId::System && !self.largest
+    }
+
+    /// The category a listed item belongs to: the list on screen, or among
+    /// the largest files the one the scan counted that file in. What may be
+    /// done with an item, and what is said about it, goes by this. A file no
+    /// longer among them counts as System data, which nothing removes.
+    pub fn shown_in(&self, path: &Path) -> CategoryId {
+        if !self.largest {
+            return self.selected;
+        }
+        self.scan.largest.iter().find(|f| f.path == path).map_or(CategoryId::System, |f| f.category)
     }
 
     /// True while Developer is shown with its quick wins first.
     pub fn developer_view(&self) -> bool {
-        self.selected == CategoryId::Developer && self.stack.is_empty()
+        self.selected == CategoryId::Developer && !self.largest && self.stack.is_empty()
     }
 
     /// What System data is made of, biggest first, while it is on screen.
@@ -65,6 +81,9 @@ impl App {
         if self.system_view() {
             return Vec::new();
         }
+        if self.largest {
+            return self.scan.largest.iter().map(LargeFile::item).collect();
+        }
         let items = self.scan.items(self.selected);
         if !self.developer_view() {
             return items.to_vec();
@@ -80,7 +99,7 @@ impl App {
 
     /// The label for an item, with the given date.
     pub fn label_with(&self, item: &Item, usage: Option<&Usage>) -> Label {
-        let label = classify_with(item, self.selected, usage, now_ms(), &self.apps);
+        let label = classify_with(item, self.shown_in(&item.path), usage, now_ms(), &self.apps);
         match &self.layout {
             Some(layout) => label_kept(label, &item.path, layout.kept()),
             None => label,
@@ -224,7 +243,11 @@ impl App {
 
     /// Size of whatever the detail pane is looking at.
     pub fn scope_size(&self) -> u64 {
-        self.stack.last().map(|l| l.size).unwrap_or_else(|| self.scan.size(self.selected))
+        match self.stack.last() {
+            Some(level) => level.size,
+            None if self.largest => self.scan.largest.iter().map(|f| f.size).sum(),
+            None => self.scan.size(self.selected),
+        }
     }
 
     pub fn toggle_junk_only(&mut self) {
@@ -425,7 +448,7 @@ impl App {
 
     /// Why an item cannot be removed, or None.
     pub fn blocked(&self, item: Option<&Item>) -> Option<String> {
-        if self.selected == CategoryId::System {
+        if self.in_system() || item.is_some_and(|i| self.shown_in(&i.path) == CategoryId::System) {
             return Some(t!("refuse.system_data").into());
         }
         let Some(item) = item else { return Some(t!("note.nothing_selected").into()) };

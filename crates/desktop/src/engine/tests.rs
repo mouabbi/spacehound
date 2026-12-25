@@ -936,3 +936,52 @@ fn clearing_caches_leaves_and_does_not_count_what_is_kept() {
     assert!(engine.keep(&binned).is_err());
     assert!(engine.view().detail.items.iter().all(|i| i.keep.is_none()));
 }
+
+#[test]
+fn each_of_the_largest_files_follows_its_own_category() {
+    let mut engine = demo();
+    engine.select(CategoryId::Caches);
+    engine.select_largest();
+    let of = |e: &Engine, c: CategoryId| e.scan.largest.iter().find(|f| f.category == c).unwrap().path.to_string_lossy().into_owned();
+    let view = engine.view();
+    assert!(view.detail.largest && view.detail.clear.is_none() && view.categories.iter().all(|c| !c.selected));
+    assert_eq!(view.detail.items.len(), engine.scan.largest.len());
+    assert!(view.detail.items.windows(2).all(|w| w[0].bytes >= w[1].bytes), "largest first");
+    // Windows' own files, and an installed program's, are refused as in their lists.
+    for refused in [of(&engine, CategoryId::System), of(&engine, CategoryId::Apps)] {
+        assert!(engine.ask_remove(&refused).is_err(), "{refused}");
+        assert!(engine.pick(&refused, true).is_err(), "{refused}");
+        assert!(!engine.view().detail.items.iter().find(|i| i.path == refused).unwrap().removable, "{refused}");
+    }
+    // A path that is not among them is refused, though Caches was shown before.
+    assert!(engine.ask_remove("C:\\Windows\\explorer.exe").is_err());
+    assert_eq!(engine.shown_in(Path::new("C:\\Windows\\explorer.exe")), CategoryId::System);
+    // A cache file is deleted for good, a document goes to the Recycle Bin.
+    let (cache, document) = (of(&engine, CategoryId::Caches), of(&engine, CategoryId::Documents));
+    assert!(engine.ask_remove(&cache).unwrap().for_good);
+    let ask = engine.ask_remove(&document).unwrap();
+    assert!(!ask.for_good);
+    let before = engine.scan.size(CategoryId::Documents);
+    let bytes = engine.entry(&document).unwrap().size;
+    engine.confirm(ask.token).unwrap();
+    wait(&mut engine, |e| e.removing.is_none());
+    assert!(engine.entry(&document).is_err(), "gone from the largest files");
+    assert_eq!(engine.scan.size(CategoryId::Documents), before - bytes, "and from its category");
+    assert!(engine.scan.items(CategoryId::Documents).iter().all(|i| i.path.to_string_lossy() != document));
+    // Clearing caches takes theirs out too.
+    let ask = engine.ask_clear(&[CategoryId::Caches]).unwrap();
+    engine.confirm(ask.token).unwrap();
+    wait(&mut engine, |e| e.clearing.is_none());
+    assert!(engine.scan.largest.iter().all(|f| f.category != CategoryId::Caches));
+}
+
+#[test]
+fn a_kept_file_is_refused_among_the_largest_too() {
+    let mut engine = demo();
+    engine.select_largest();
+    let path = engine.scan.largest.iter().find(|f| f.category == CategoryId::Documents).unwrap().path.to_string_lossy().into_owned();
+    engine.keep(&path).unwrap();
+    assert!(engine.ask_remove(&path).is_err());
+    engine.select(CategoryId::Documents);
+    assert!(engine.ask_remove(&path).is_err());
+}

@@ -289,3 +289,48 @@ fn clearing_does_not_count_what_is_kept() {
     app.toggle_keep();
     assert_eq!(app.note.as_deref(), Some(t!("refuse.cannot_keep")), "not in the Recycle Bin");
 }
+
+#[test]
+fn each_of_the_largest_files_follows_its_own_category() {
+    let mut app = measured(false);
+    app.select(CategoryId::Caches, Pane::Sidebar);
+    app.toggle_largest();
+    assert_eq!(app.pane, Pane::List);
+    let row = |app: &App, c: CategoryId| app.entries().iter().position(|i| app.shown_in(&i.path) == c).unwrap();
+    for refused in [CategoryId::System, CategoryId::Apps] {
+        app.set_row(row(&app, refused));
+        app.remove_item();
+        assert!(app.confirm.is_none() && app.note.take().is_some(), "{refused:?}");
+        app.toggle_mark();
+        assert!(app.marks.is_empty(), "{refused:?}");
+    }
+    assert_eq!(app.shown_in(Path::new(r"C:\Windows\explorer.exe")), CategoryId::System, "unknown: nothing removes it");
+    // c would clear Caches, which is not what is on screen.
+    crate::input::run(&mut app, crate::input::Cmd::Clear);
+    assert!(app.confirm.is_none());
+    app.set_row(row(&app, CategoryId::Caches));
+    app.toggle_mark();
+    app.set_row(row(&app, CategoryId::Documents));
+    app.toggle_mark();
+    assert_eq!(app.marks.iter().map(|m| (m.category, m.for_good)).collect::<Vec<_>>(), [
+        (CategoryId::Caches, true),
+        (CategoryId::Documents, false)
+    ]);
+    // Removed from here, a file leaves its own category's list too.
+    app.marks.clear();
+    let item = app.entries()[app.row].clone();
+    let before = app.scan.size(CategoryId::Documents);
+    let job = Job::Removed {
+        item: item.clone(),
+        category: CategoryId::Documents,
+        for_good: false,
+        result: Ok(Landed::Gone),
+        space: None,
+        change: None,
+    };
+    app.finish(job);
+    assert!(app.scan.largest.iter().all(|f| f.path != item.path));
+    assert_eq!(app.scan.size(CategoryId::Documents), before - item.size);
+    app.toggle_largest();
+    assert_eq!((app.largest, app.selected), (false, CategoryId::Caches), "back where it was");
+}

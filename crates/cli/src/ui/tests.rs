@@ -1065,3 +1065,15 @@ fn q_quits_when_the_window_is_too_small_for_the_keys() {
     press(&mut app, KeyCode::Char('q'));
     assert!(app.quit);
 }
+
+#[test]
+fn b_lists_the_largest_files_of_the_drive() {
+    let (mut app, mut ui) = demo();
+    crate::input::key(&mut app, KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+    for (w, h) in [(120, 36), (80, 24)] {
+        let screen = render(&mut app, &mut ui, w, h);
+        assert!(screen.contains("Largest files"), "{screen}");
+        assert!(screen.contains("docker_data.vhdx"), "{screen}");
+        assert!(!screen.contains("clear caches  "), "{screen}");
+    }
+}

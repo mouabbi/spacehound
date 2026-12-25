@@ -24,7 +24,7 @@ impl Engine {
 
     /// Why an item on screen cannot be removed, or None.
     pub(super) fn blocked(&self, item: &Item) -> Option<String> {
-        self.blocked_in(item, self.selected)
+        self.blocked_in(item, self.shown_in(&item.path))
     }
 
     /// Why an item listed in a category cannot be removed, or None.
@@ -180,6 +180,7 @@ impl Engine {
             Landed::Gone => Fate::Lost,
         };
         browse::forget_sizes(&item.path);
+        self.scan.forget_largest(&item.path);
         let item_key = key(&item.path);
         self.culprits.retain(|path, _| {
             let path_key = key(path);

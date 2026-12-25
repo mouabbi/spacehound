@@ -21,7 +21,8 @@ impl App {
     /// is listed (CapCut's cache, opened from Apps), as moving it to the
     /// Recycle Bin would free nothing; anything else goes by its list.
     pub fn removal_category(&self, path: &Path) -> CategoryId {
-        self.layout.as_ref().map_or(self.selected, |l| browse::removal_category(path, self.selected, l))
+        let shown = self.shown_in(path);
+        self.layout.as_ref().map_or(shown, |l| browse::removal_category(path, shown, l))
     }
 
     /// True when removing the item deletes it for good, rather than moving it to the Recycle Bin.
@@ -163,6 +164,7 @@ impl App {
         let unsure = matches!(landed, Landed::Unsure);
 
         browse::forget_sizes(&item.path);
+        self.scan.forget_largest(&item.path);
         let item_key = key(&item.path);
         self.culprits.retain(|path, _| {
             let path_key = key(path);

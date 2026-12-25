@@ -81,6 +81,13 @@ fn select(state: Shared<'_>, category: String) -> Result<(), String> {
     Ok(())
 }
 
+/// Shows the largest files of the whole drive.
+#[tauri::command(async)]
+fn largest(state: Shared<'_>) -> Result<(), String> {
+    engine(&state).select_largest();
+    Ok(())
+}
+
 #[tauri::command(async)]
 fn open(state: Shared<'_>, path: String) -> Result<(), String> {
     engine(&state).open(&path)
@@ -294,6 +301,7 @@ fn main() {
             open_drive,
             rescan,
             select,
+            largest,
             open,
             crumb,
             culprit,

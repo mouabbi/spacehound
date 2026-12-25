@@ -32,6 +32,7 @@ spacehound --version    # the version
 | `←` / `h` / `Esc` | | up a level |
 | `g` | | jump to the culprit |
 | `f` | only junk and unused | only junk and unused |
+| `b` | the largest files of the drive, or back | the same |
 | `/` | | search names: type, `Enter` keeps it, `Esc` clears it |
 | `s` | | sort by size, last used (oldest first) or name |
 | `t` | | one type only: videos, archives, installers, disk images or folders |
@@ -69,6 +70,7 @@ Run the setup `.exe` and open **spacehound** from the Start menu. Same scan as t
 - Actions: **Show in Explorer**, **Open** (folders), **Move to Recycle Bin**, or **Delete for good** in Caches and the Recycle Bin. **Junk & unused** hides everything else; the green button at the top clears everything safe to clear.
 - Tick items in any list to put them in the basket. **Review and remove** lists each item, where it goes and the total, removes them after one confirmation, and says how much space came back.
 - **Always keep** on an item: spacehound will not remove it, what is in it, or a folder holding it. The list is under **Settings**, with **Stop keeping** for each.
+- **Largest files**, under the categories: the 150 biggest files of the drive, from every category. Each follows its own category's rules: Windows' files stay, a cache file is deleted for good, yours go to the Recycle Bin.
 - Installed apps have **Uninstall**: their own uninstaller (or *Settings › Apps*) after you confirm. Rescan once it is done.
 - **System data** shows its parts, each with what it is and how to shrink it, and a Storage Sense or Disk Cleanup button where they help.
 - **Developer** shows quick wins first: project folders that rebuild, to tick, and WSL and Docker disks with **How to shrink**.

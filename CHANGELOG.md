@@ -14,6 +14,7 @@ number and date. [docs/RELEASING.md](docs/RELEASING.md) explains the steps.
 ### Added
 
 - **Always keep**: choose folders or files spacehound must never remove (`p` in the terminal app, **Always keep** in the desktop app). They are refused everywhere, left alone by Clear caches, and not counted as space to win. One list for both apps.
+- **Largest files**: one list of the biggest files of the whole drive, wherever they are (`b` in the terminal app, under the categories in the desktop app, `largestFiles` in `--json`). Each keeps the label and the removal rules of its own category.
 
 ## [0.1.1] - 2026-12-12
 

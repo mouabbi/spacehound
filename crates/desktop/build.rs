@@ -7,6 +7,7 @@ const COMMANDS: &[&str] = &[
     "open_drive",
     "rescan",
     "select",
+    "largest",
     "open",
     "crumb",
     "culprit",

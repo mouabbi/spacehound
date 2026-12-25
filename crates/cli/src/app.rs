@@ -209,6 +209,8 @@ pub struct App {
     pub layout: Option<Layout>,
     pub scan: ScanSnapshot,
     pub selected: CategoryId,
+    /// The largest files of the drive are listed, instead of a category.
+    pub largest: bool,
     /// Category under the mouse in the meter or the list.
     pub hover: Option<CategoryId>,
     pub pane: Pane,
@@ -295,6 +297,7 @@ impl App {
             layout: None,
             scan: ScanSnapshot::default(),
             selected: CategoryId::Apps,
+            largest: false,
             hover: None,
             pane: Pane::Sidebar,
             row: 0,
@@ -374,7 +377,7 @@ impl App {
     /// The name to show for an item: its original name in the Recycle Bin,
     /// and what a cache listed as one item belongs to ("CapCut cache").
     pub fn display_name(&self, path: &Path) -> String {
-        if self.selected == CategoryId::Trash && self.stack.is_empty() { recycle::display_name(path) } else { self.folder_name(path) }
+        if self.shown_in(path) == CategoryId::Trash && self.stack.is_empty() { recycle::display_name(path) } else { self.folder_name(path) }
     }
 
     /// A folder's name, or the name of the cache it is ("CapCut cache"):
@@ -840,7 +843,7 @@ impl App {
 
     /// Shows a category in the detail pane, at its top level.
     pub fn select(&mut self, id: CategoryId, pane: Pane) {
-        if id == self.selected && self.stack.is_empty() {
+        if id == self.selected && self.stack.is_empty() && !self.largest {
             self.set_pane(pane);
             return;
         }
@@ -848,8 +851,23 @@ impl App {
         self.drop_culprit_work();
         self.confirm = None;
         self.selected = id;
+        self.largest = false;
         self.reset_view();
         self.pane = pane;
+        self.touch();
+    }
+
+    /// Lists the largest files of the whole drive, or goes back to the category.
+    pub fn toggle_largest(&mut self) {
+        if self.action.is_some() {
+            return;
+        }
+        self.stop_listing();
+        self.drop_culprit_work();
+        self.confirm = None;
+        self.largest = !self.largest;
+        self.reset_view();
+        self.pane = Pane::List;
         self.touch();
     }
 
@@ -887,7 +905,7 @@ impl App {
     /// with its own uninstaller when Windows lists one for its folder, else
     /// from Settings › Apps.
     pub fn uninstall_for(&self, item: &Item) -> Option<Uninstall> {
-        if !item.dir || self.selected == CategoryId::System {
+        if !item.dir || self.in_system() {
             return None;
         }
         let shown = self.display_name(&item.path);
